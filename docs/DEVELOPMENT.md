@@ -43,9 +43,9 @@ All three controller binaries on the storage partition now reproduce byte for by
 
 ## USB image and Dolby module / 镜像与杜比模块
 
-The installed, enabled [preload service](../src/system-base/usr/lib/systemd/system/opentee_linuxdriver.service) calls the [CoreELEC Dolby loader](../src/system-base/usr/lib/coreelec/dovi-loader) at boot. This establishes a real use for the file in the tested image. A successful module registration on each individual playback route has not been measured. The XDA link is verified as the installation thread; a module download specific to this build in that thread has not been verified.
+The enabled preload service calls the CoreELEC Dolby loader at boot. The module on the tested Candidate-03 USB drive matches the 471,896-byte `5.15_2.6_dovi_patched_fix_fel.ko` attachment on the CoreELEC forum. After Rufus finishes, rename the attachment to `dovi.ko` and copy it beside `kernel.img`. [Direct download](https://discourse.coreelec.org/uploads/short-url/wJROeCGU0FOTRm8FsZ0MoO9ZF5G.ko) · [USB instructions and SHA-256](NIGHT-ARC-Candidate-03-README.md) · [Boot service](../src/system-base/usr/lib/systemd/system/opentee_linuxdriver.service) · [Loader](../src/system-base/usr/lib/coreelec/dovi-loader)
 
-成品镜像启用了上面的预加载服务，开机时会实际调用杜比加载器尝试载入模块。各条播放路径是否必须依赖模块，尚未逐条做有／无模块对照。XDA 链接已确认为三代设备的安装原帖，尚未核实其中是否提供与本构建匹配的模块下载。
+实测原盘所用模块已与 CoreELEC 论坛首帖的 `5.15_2.6_dovi_patched_fix_fel.ko` 附件逐字节核对。Rufus 写盘完成后改名为 `dovi.ko`，复制到 U 盘启动分区，与 `kernel.img` 放在一起。加载器会在开机时尝试载入。[直接下载](https://discourse.coreelec.org/uploads/short-url/wJROeCGU0FOTRm8FsZ0MoO9ZF5G.ko) · [刷盘后操作与 SHA-256](NIGHT-ARC-Candidate-03-README.md)
 
 Candidate-03 was tested with a `dovi.ko` on the boot partition. Its embedded license identifier is `AML`. The CoreELEC loader in this image tries `/storage/.config/dovi.ko`, `/flash/dovi.ko` and `/storage/dovi.ko` before its device-firmware fallback. For a legally obtained module compatible with this Cube and kernel, the USB boot partition root corresponds to `/flash`. See the third-generation device guide for prerequisites. This project does not host the module. TV-led passthrough and LLDV mapping without it have not been established by an A/B hardware test.
 

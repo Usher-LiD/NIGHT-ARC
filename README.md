@@ -23,7 +23,7 @@ NIGHT ARC turns the HDMI input of a third-generation Amazon Fire TV Cube (gazell
 
 The 4K movie path uses libplacebo scene statistics and an 81³ lookup table. The GPU reads the capture buffer and releases it after its fence completes. The displayed OSD stays above the film. An HDMI 12-bit mode describes the signal on that link; it does not certify the precision of a display panel. The project targets 4K home-theater displays. Automatic gamut reduction and support for legacy 1080p/8-bit/BT.709 displays are planned for the next version. Feedback on how to select output capabilities is welcome.
 
-**Dolby module.** The reference image starts the CoreELEC Dolby module loader. Anyone preparing a USB stick can consult the [module and USB notes](docs/DEVELOPMENT.md#dolby-module).
+**Dolby module.** After Rufus finishes, rename the linked file to `dovi.ko` and copy it beside `kernel.img` on the USB boot partition. The download matches the Candidate-03 reference module byte for byte. [Download dovi.ko from CoreELEC](https://discourse.coreelec.org/uploads/short-url/wJROeCGU0FOTRm8FsZ0MoO9ZF5G.ko) · [USB instructions and SHA-256](docs/NIGHT-ARC-Candidate-03-README.md)
 
 ## Recommended first run
 

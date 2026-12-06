@@ -23,7 +23,7 @@ NIGHT ARC 把第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入用作家�
 
 4K 电影映射采用 libplacebo 场景统计和 81³ 色表。GPU 完成读帧并收到围栏确认后才归还采集槽，OSD 叠在影片上。HDMI 显示的 12-bit 指链路传输格式，面板自身精度需要另行确认。当前优先适配 4K 家庭影院设备。下一版计划增加色域缩限与老设备支持，重点是 1080p、8-bit、BT.709。欢迎就如何按末端能力选择输出提建议。
 
-**杜比模块。** 已验收版本会在启动时调用 CoreELEC 的杜比模块加载器。有关自备模块的放置位置、兼容条件和 XDA 原帖，请见[镜像与杜比模块](docs/DEVELOPMENT.md#dolby-module)。
+**杜比模块。** Rufus 写盘完成后，将下面的附件重命名为 `dovi.ko`，复制到 U 盘启动分区，与 `kernel.img` 放在同一层。已确认下载文件与 Candidate-03 实测原盘里的模块逐字节一致。[从 CoreELEC 下载 dovi.ko](https://discourse.coreelec.org/uploads/short-url/wJROeCGU0FOTRm8FsZ0MoO9ZF5G.ko) · [刷盘后安装步骤和 SHA-256](docs/NIGHT-ARC-Candidate-03-README.md)
 
 ## 推荐使用方式
 
