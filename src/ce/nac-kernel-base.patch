@@ -1,0 +1,2309 @@
+--- /dev/null
++++ b/common_drivers/drivers/media/nac_core/nac_core_owner.c
+@@ -0,0 +1,586 @@
++// SPDX-License-Identifier: GPL-2.0
++/* A12B140M: NAC Core, not built-in VDIN, uniquely owns all primary DMA-BUF
++ * backing, UVM wrappers, identity table and lifetime. This component is build
++ * only: no module load, source DMA access, VFRAME route or GPU reads.
++ */
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/mutex.h>
++#include <linux/dma-buf.h>
++#include <linux/device.h>
++#include <linux/dma-mapping.h>
++#include <linux/dma-map-ops.h>
++#include <linux/scatterlist.h>
++#include <linux/mm.h>
++#include <linux/err.h>
++#include <linux/atomic.h>
++#include <linux/amlogic/meson_uvm_core.h>
++#include <linux/amlogic/media/codec_mm/codec_mm.h>
++#include "../vin/tvin/vdin/vdin_drv.h" /* existing VDIN0 external adapter ABI */
++#include "nac_core_owner.h"
++
++struct nac_core_owner_pool;
++static DEFINE_MUTEX(nac_core_owner_lock);
++static struct nac_core_owner_pool *nac_core_owner_active;
++/* A12B100: NAC owns physically contiguous FRAME BACKING, not VDIN.
++ * Explicit in-kernel allocation API only; no ioctl, sysfs, heap name or
++ * userspace buffer allocation. DMA-BUF is exported for the existing VDIN0
++ * importer and later a *separate* UVM/Mali wrapper, once producer lifetime
++ * and visibility have been solved. START IS ALWAYS BLOCKED FOR NAC.
++ *
++ * The coherent DMA allocation is accepted only if the DMA API produces a
++ * single physical SG segment with 1:1 VDIN bus/physical address. A device
++ * using IOMMU remapping, IOVA, bounce buffering or fragmented SG fails closed.
++ */
++#define NAC_CORE_OWNER_SLOTS 10U
++#define NAC_CORE_OWNER_STRIDE 9600U
++#define NAC_CORE_OWNER_HEIGHT 2160U
++#define NAC_CORE_OWNER_BYTES PAGE_ALIGN(NAC_CORE_OWNER_STRIDE * NAC_CORE_OWNER_HEIGHT)
++
++/* A12B116: allocate independent NAC backing from the original CodecMM CMA
++ * allocator. This is NOT vf_codec_mem[] and must never borrow a live VDIN
++ * allocation. The existing prestart writer-start HOLD remains unchanged.
++ */
++#define NAC_CORE_CODEC_OWNER "nac-core-owner"
++#define NAC_CORE_CODEC_FLAGS (CODEC_MM_FLAGS_CMA_FIRST | \
++                               CODEC_MM_FLAGS_CMA_CLEAR | CODEC_MM_FLAGS_DMA)
++struct nac_core_export_slot {
++    struct device *dev;
++    struct codec_mm_s *codec_mem;
++    dma_addr_t dma_addr;
++    struct page *first_page;
++    size_t size;
++    int mem_id;
++};
++
++struct nac_core_export_attachment {
++    struct sg_table table;
++    bool mapped;
++};
++
++struct nac_core_owner_pool {
++    struct device *dev; /* owned get_device reference from VDIN0 */
++    struct dma_buf *dmabufs[NAC_CORE_OWNER_SLOTS];
++    struct dma_buf *uvm_dmabufs[NAC_CORE_OWNER_SLOTS];
++    u64 allocation_ids[NAC_CORE_OWNER_SLOTS];
++    u32 generations[NAC_CORE_OWNER_SLOTS];
++    u64 epoch;
++    bool bound;
++};
++
++static atomic64_t nac_core_allocation_seq = ATOMIC64_INIT(0);
++
++static int nac_core_export_attach(struct dma_buf *db,
++                                   struct dma_buf_attachment *attachment)
++{
++    struct nac_core_export_slot *slot = db->priv;
++    struct nac_core_export_attachment *a;
++    int ret;
++
++    a = kzalloc(sizeof(*a), GFP_KERNEL);
++    if (!a)
++        return -ENOMEM;
++    ret = sg_alloc_table(&a->table, 1, GFP_KERNEL);
++    if (ret) {
++        kfree(a);
++        return ret;
++    }
++    sg_set_page(a->table.sgl, slot->first_page, slot->size, 0);
++    attachment->priv = a;
++    return 0;
++}
++
++static void nac_core_export_detach(struct dma_buf *db,
++                                    struct dma_buf_attachment *attachment)
++{
++    struct nac_core_export_attachment *a = attachment->priv;
++
++    if (!a)
++        return;
++    WARN_ON(a->mapped); /* A mapped attachment must not be detached. */
++    sg_free_table(&a->table);
++    kfree(a);
++    attachment->priv = NULL;
++}
++
++static struct sg_table *nac_core_export_map(struct dma_buf_attachment *attachment,
++                                             enum dma_data_direction direction)
++{
++    struct nac_core_export_attachment *a = attachment->priv;
++    int ret;
++
++    if (!a || a->mapped)
++        return ERR_PTR(-EBUSY);
++    ret = dma_map_sgtable(attachment->dev, &a->table, direction, 0);
++    if (ret)
++        return ERR_PTR(ret);
++    a->mapped = true;
++    return &a->table;
++}
++
++static void nac_core_export_unmap(struct dma_buf_attachment *attachment,
++                                   struct sg_table *sgt,
++                                   enum dma_data_direction direction)
++{
++    struct nac_core_export_attachment *a = attachment->priv;
++
++    if (WARN_ON(!a || !a->mapped || sgt != &a->table))
++        return;
++    dma_unmap_sgtable(attachment->dev, sgt, direction, 0);
++    a->mapped = false;
++}
++
++static int nac_core_export_mmap(struct dma_buf *db,
++                                 struct vm_area_struct *vma)
++{
++    return -EOPNOTSUPP;
++}
++
++static void nac_core_export_release(struct dma_buf *db)
++{
++    struct nac_core_export_slot *slot = db->priv;
++
++    /* This private reference owns the CodecMM allocation. No legacy VDIN
++     * vf_codec_mem[] reference is acquired or released by this exporter.
++     * dma_buf release occurs only after all mapping attachments have gone.
++     */
++    if (slot->codec_mem) {
++        pr_debug("vdin0 NAC CodecMM release mem_id=%d\n", slot->mem_id);
++        codec_mm_release(slot->codec_mem, NAC_CORE_CODEC_OWNER);
++        slot->codec_mem = NULL;
++    }
++    put_device(slot->dev);
++    kfree(slot);
++}
++
++static const struct dma_buf_ops nac_core_export_ops = {
++    .attach = nac_core_export_attach,
++    .detach = nac_core_export_detach,
++    .map_dma_buf = nac_core_export_map,
++    .unmap_dma_buf = nac_core_export_unmap,
++    .mmap = nac_core_export_mmap,
++    .release = nac_core_export_release,
++};
++
++static struct dma_buf *nac_core_export_alloc(struct device *dev)
++{
++    struct nac_core_export_slot *slot;
++    struct dma_buf *db;
++    DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
++    u64 dma_end;
++    int ret;
++
++    slot = kzalloc(sizeof(*slot), GFP_KERNEL);
++    if (!slot)
++        return ERR_PTR(-ENOMEM);
++    slot->size = NAC_CORE_OWNER_BYTES;
++    slot->dev = get_device(dev);
++    if (!slot->dev) {
++        ret = -ENODEV;
++        goto err_slot;
++    }
++    /* Unlike A12B107 dma_alloc_coherent(devp->dev), the exact native VDIN
++     * path uses codec_mm_alloc() with the codec manager's CMA-bound device.
++     * The allocation is new, independent and prestart-only; no native frame
++     * / vf_codec_mem[] / GPU ownership is involved.
++     */
++    slot->codec_mem = codec_mm_alloc(NAC_CORE_CODEC_OWNER,
++                                      (int)slot->size, 0,
++                                      NAC_CORE_CODEC_FLAGS);
++    if (!slot->codec_mem) {
++        ret = -ENOMEM;
++        goto err_dev;
++    }
++    slot->mem_id = slot->codec_mem->mem_id;
++    /* CODEC_MM_FLAGS_CMA_FIRST may still fall back to a reserved carveout.
++     * Export only a genuinely CMA-backed struct page allocation, never TVP,
++     * carved-out memory, system pages, or guessed PFNs.
++     */
++    if (slot->codec_mem->from_flags !=
++            AMPORTS_MEM_FLAGS_FROM_GET_FROM_CMA ||
++        !slot->codec_mem->mem_handle ||
++        slot->codec_mem->buffer_size < slot->size ||
++        slot->codec_mem->page_count < (slot->size >> PAGE_SHIFT)) {
++        ret = -ERANGE;
++        goto err_codec;
++    }
++    slot->first_page = (struct page *)slot->codec_mem->mem_handle;
++    slot->dma_addr = (dma_addr_t)slot->codec_mem->phy_addr;
++    dma_end = (u64)slot->dma_addr + slot->size - 1;
++    if (!slot->dma_addr || (slot->dma_addr & 63) ||
++        (dma_end < (u64)slot->dma_addr) ||
++        dma_end > DMA_BIT_MASK(36) ||
++        page_to_phys(slot->first_page) != (phys_addr_t)slot->dma_addr) {
++        ret = -ERANGE;
++        goto err_codec;
++    }
++    exp_info.exp_name = "nac-vdin-frame";
++    exp_info.ops = &nac_core_export_ops;
++    exp_info.owner = THIS_MODULE; /* pin exporter callbacks while DMA-BUF lives */
++    exp_info.size = slot->size;
++    exp_info.flags = O_RDWR;
++    exp_info.priv = slot;
++    db = dma_buf_export(&exp_info);
++    if (IS_ERR(db)) {
++        ret = PTR_ERR(db);
++        goto err_codec;
++    }
++    return db;
++
++err_codec:
++    codec_mm_release(slot->codec_mem, NAC_CORE_CODEC_OWNER);
++    slot->codec_mem = NULL;
++err_dev:
++    put_device(slot->dev);
++err_slot:
++    kfree(slot);
++    return ERR_PTR(ret);
++}
++
++/* A12B124I: exact native UVM two-handle handoff, prestart only.
++ * A12B88 historical contract: VDIN keeps its own primary DMA-BUF/attachment;
++ * Mali will eventually see a DIFFERENT native UVM DMA-BUF with copied SG.
++ * UVM_SKIP_REALLOC is mandatory: the backing must NEVER be substituted.
++ * The UVM free hook is the only place that returns its pin on primary backing.
++ * Nothing here maps to GPU, marks producer completion, or exports an fd.
++ */
++struct nac_core_uvm_pin {
++    struct uvm_buf_obj base;
++    struct dma_buf *primary; /* referenced for the UVM handle lifetime */
++};
++
++static void nac_core_uvm_pin_release(struct uvm_buf_obj *obj)
++{
++    struct nac_core_uvm_pin *pin =
++        container_of(obj, struct nac_core_uvm_pin, base);
++
++    if (pin->primary)
++        dma_buf_put(pin->primary);
++    kfree(pin);
++}
++
++static struct dma_buf *nac_core_uvm_wrap_backing(struct dma_buf *primary)
++{
++    struct nac_core_export_slot *slot;
++    struct nac_core_uvm_pin *pin;
++    struct sg_table source_sgt;
++    struct uvm_alloc_info info = { 0 };
++    struct dma_buf *uvm;
++    struct uvm_handle *uvm_handle;
++    struct uvm_alloc *uvm_alloc;
++    bool pin_owned_by_uvm;
++    int ret;
++
++    if (!primary || primary->ops != &nac_core_export_ops)
++        return ERR_PTR(-EINVAL);
++    slot = primary->priv;
++    if (!slot || !slot->codec_mem || !slot->first_page ||
++        slot->size != NAC_CORE_OWNER_BYTES ||
++        page_to_phys(slot->first_page) != (phys_addr_t)slot->dma_addr)
++        return ERR_PTR(-ERANGE);
++    pin = kzalloc(sizeof(*pin), GFP_KERNEL);
++    if (!pin)
++        return ERR_PTR(-ENOMEM);
++    get_dma_buf(primary);
++    pin->primary = primary;
++    pin->base.dev = slot->dev;
++    ret = sg_alloc_table(&source_sgt, 1, GFP_KERNEL);
++    if (ret)
++        goto fail_pin;
++    sg_set_page(source_sgt.sgl, slot->first_page, slot->size, 0);
++    sg_dma_address(source_sgt.sgl) = slot->dma_addr;
++    sg_dma_len(source_sgt.sgl) = slot->size;
++
++    uvm = uvm_alloc_dmabuf(slot->size, PAGE_SIZE,
++                            BIT(UVM_IMM_ALLOC) | BIT(UVM_SKIP_REALLOC));
++    if (IS_ERR(uvm)) {
++        ret = PTR_ERR(uvm);
++        goto fail_sg;
++    }
++    if (!dmabuf_is_uvm(uvm)) {
++        /* Unexpected incompatible CE UVM provider. Fail closed. */
++        dma_buf_put(uvm);
++        ret = -EINVAL;
++        goto fail_sg;
++    }
++    info.size = slot->size;
++    info.flags = BIT(UVM_IMM_ALLOC) | BIT(UVM_SKIP_REALLOC);
++    info.sgt = &source_sgt; /* CE UVM creates its own SG copy here */
++    info.obj = &pin->base;
++    info.free = nac_core_uvm_pin_release;
++    info.gpu_realloc = NULL; /* strictly disabled; skip realloc also set */
++    ret = dmabuf_bind_uvm_alloc(uvm, &info);
++    sg_free_table(&source_sgt);
++    /* A12B125IC: target CE UVM may return 0 when the SG clone is
++     * ERR_PTR(-ENOMEM). Inspect array slot [0], and sanitize [0] / [1]
++     * before native destruction or any future GPU import.
++     */
++    uvm_handle = uvm->priv;
++    uvm_alloc = uvm_handle ? uvm_handle->ua : NULL;
++    if (WARN_ON_ONCE(!uvm_alloc)) {
++        /* Corrupt or unsupported CE UVM allocation contract: quarantine
++         * rather than trigger a release callback with unknown lifetime.
++         * The build preflight forbids an unrecognized native source.
++         */
++        pr_err("vdin0 NAC UVM missing alloc state, quarantined\n");
++        return ERR_PTR(-EIO);
++    }
++    pin_owned_by_uvm =
++        uvm_alloc->obj == &pin->base &&
++        uvm_alloc->free == nac_core_uvm_pin_release;
++    if (!ret && !pin_owned_by_uvm)
++        ret = -EPROTO;
++    /* A12B125IC: CE 5.15 native uvm_alloc::sgt is an array of TWO
++     * sg_table pointers. Immediate binding fills index 0; index 1 is
++     * reserved for delayed/reallocated mapping and must stay NULL here.
++     * The native destructor tries to free BOTH non-NULL pointers.  It
++     * does not test IS_ERR(), so quarantine either ERR_PTR before put().
++     */
++    if (IS_ERR(uvm_alloc->sgt[0])) {
++        if (!ret)
++            ret = PTR_ERR(uvm_alloc->sgt[0]);
++        uvm_alloc->sgt[0] = NULL;
++    }
++    if (IS_ERR(uvm_alloc->sgt[1])) {
++        if (!ret)
++            ret = PTR_ERR(uvm_alloc->sgt[1]);
++        uvm_alloc->sgt[1] = NULL;
++    }
++    if (!ret && !uvm_alloc->sgt[0])
++        ret = -ENOMEM;
++    if (!ret && uvm_alloc->sgt[1])
++        ret = -EPROTO; /* Unexpected second allocation: no realloc allowed */
++    if (!ret && (!uvm_alloc->sgt[0]->sgl ||
++                 uvm_alloc->sgt[0]->nents != 1 ||
++                 sg_phys(uvm_alloc->sgt[0]->sgl) != slot->dma_addr ||
++                 sg_dma_len(uvm_alloc->sgt[0]->sgl) != slot->size))
++        ret = -ERANGE;
++    if (ret) {
++        /* Both pointers above are already sanitized for the native
++         * uvm_handle_destroy() path. Never allow UVM to free an ERR_PTR.
++         */
++        if (!pin_owned_by_uvm) {
++            /* This is a brand-new wrapper; no other participant may own
++             * pin until the native callback matches our exact function.
++             */
++            uvm_alloc->obj = NULL;
++            uvm_alloc->free = NULL;
++        }
++        pr_warn("vdin0 NAC UVM invalid copied SG, rc=%d; no GPU read\n",
++                ret);
++        dma_buf_put(uvm);
++        if (!pin_owned_by_uvm) {
++            dma_buf_put(primary);
++            kfree(pin);
++        }
++        return ERR_PTR(ret);
++    }
++    return uvm;
++fail_sg:
++    sg_free_table(&source_sgt);
++fail_pin:
++    dma_buf_put(primary);
++    kfree(pin);
++    return ERR_PTR(ret);
++}
++
++static void nac_core_owner_free(struct nac_core_owner_pool *owner)
++{
++    unsigned int i;
++
++    if (!owner)
++        return;
++    for (i = 0; i < NAC_CORE_OWNER_SLOTS; i++) {
++        /* UVM pins primary backing: drop wrapper BEFORE owner primary ref. */
++        if (owner->uvm_dmabufs[i])
++            dma_buf_put(owner->uvm_dmabufs[i]);
++    }
++    for (i = 0; i < NAC_CORE_OWNER_SLOTS; i++) {
++        if (owner->dmabufs[i])
++            dma_buf_put(owner->dmabufs[i]);
++    }
++    if (owner->dev)
++        put_device(owner->dev);
++    kfree(owner);
++}
++
++
++/* No VDIN -> module symbol dependency. Built-in VDIN merely accepts an
++ * externally supplied DMA-BUF array via its existing attach/map adapter.
++ * This stage does not expose an activation control. No runtime caller yet.
++ */
++static int nac_core_owner_open_unstarted_mode(u64 epoch, bool trial_only)
++{
++    struct nac_core_owner_pool *owner = NULL;
++    struct vdin_nac_pool_request *req = NULL;
++    struct device *dev;
++    unsigned int i;
++    int ret = 0;
++
++    if (!epoch)
++        return -EINVAL;
++    mutex_lock(&nac_core_owner_lock);
++    if (nac_core_owner_active) {
++        ret = -EBUSY;
++        goto unlock;
++    }
++    dev = vdin_nac_get_vdin0_device();
++    if (!dev) {
++        ret = -ENODEV;
++        goto unlock;
++    }
++    owner = kzalloc(sizeof(*owner), GFP_KERNEL);
++    req = kzalloc(sizeof(*req), GFP_KERNEL);
++    if (!owner || !req) {
++        ret = -ENOMEM;
++        if (owner)
++            owner->dev = dev;
++        else
++            put_device(dev);
++        goto free_owner;
++    }
++    owner->dev = dev;
++    owner->epoch = epoch;
++    req->epoch = epoch;
++    req->prestart_trial_only = trial_only;
++    req->num_slots = NAC_CORE_OWNER_SLOTS;
++    req->stride_bytes = NAC_CORE_OWNER_STRIDE;
++    req->height = NAC_CORE_OWNER_HEIGHT;
++    req->frame_bytes = NAC_CORE_OWNER_BYTES;
++    for (i = 0; i < NAC_CORE_OWNER_SLOTS; i++) {
++        owner->dmabufs[i] = nac_core_export_alloc(owner->dev);
++        if (IS_ERR(owner->dmabufs[i])) {
++            ret = PTR_ERR(owner->dmabufs[i]);
++            owner->dmabufs[i] = NULL;
++            goto free_owner;
++        }
++        owner->allocation_ids[i] =
++            (u64)atomic64_inc_return(&nac_core_allocation_seq);
++        owner->generations[i] = 1;
++        req->slots[i].dmabuf = owner->dmabufs[i];
++        req->slots[i].allocation_id = owner->allocation_ids[i];
++        req->slots[i].generation = owner->generations[i];
++        owner->uvm_dmabufs[i] = nac_core_uvm_wrap_backing(owner->dmabufs[i]);
++        if (IS_ERR(owner->uvm_dmabufs[i])) {
++            ret = PTR_ERR(owner->uvm_dmabufs[i]);
++            owner->uvm_dmabufs[i] = NULL;
++            goto free_owner;
++        }
++    }
++    /* Binding is the final fallible step. On success Core owns lifetime.
++     * This cannot be called from VDIN and has no device activation side effect
++     * in the shipped, build-only module (no caller is registered).
++     */
++    ret = vdin_nac_pool_bind_vdin0(req);
++    if (ret)
++        goto free_owner;
++    owner->bound = true;
++    nac_core_owner_active = owner;
++    kfree(req);
++    mutex_unlock(&nac_core_owner_lock);
++    return 0;
++free_owner:
++    kfree(req);
++    nac_core_owner_free(owner);
++unlock:
++    mutex_unlock(&nac_core_owner_lock);
++    return ret;
++}
++
++int nac_core_owner_close_unstarted(void)
++{
++    struct nac_core_owner_pool *owner;
++    int ret;
++
++    mutex_lock(&nac_core_owner_lock);
++    owner = nac_core_owner_active;
++    if (!owner) {
++        ret = -ENOENT;
++        goto unlock;
++    }
++    /* NO release after even one native MIF-start attempt: VDIN abort will
++     * refuse it; retain all backing instead of risking stale DMA addresses.
++     */
++    ret = vdin_nac_pool_abort_vdin0_unstarted();
++    if (ret)
++        goto unlock;
++    nac_core_owner_active = NULL;
++    nac_core_owner_free(owner);
++unlock:
++    mutex_unlock(&nac_core_owner_lock);
++    return ret;
++}
++
++struct dma_buf *nac_core_owner_get_uvm(const struct nac_core_token *token)
++{
++    struct nac_core_owner_pool *owner;
++    struct dma_buf *uvm = NULL;
++    unsigned int i;
++
++    if (!token || !token->epoch || !token->allocation_id ||
++        !token->generation || token->slot_id >= NAC_CORE_OWNER_SLOTS ||
++        token->frame_bytes != NAC_CORE_OWNER_BYTES ||
++        token->producer_done || token->gpu_read_allowed)
++        return ERR_PTR(-EINVAL);
++    mutex_lock(&nac_core_owner_lock);
++    owner = nac_core_owner_active;
++    i = token->slot_id;
++    if (owner && owner->bound && owner->epoch == token->epoch &&
++        owner->allocation_ids[i] == token->allocation_id &&
++        owner->generations[i] == token->generation &&
++        owner->uvm_dmabufs[i] &&
++        dmabuf_is_uvm(owner->uvm_dmabufs[i])) {
++        uvm = owner->uvm_dmabufs[i];
++        get_dma_buf(uvm);
++    }
++    mutex_unlock(&nac_core_owner_lock);
++    return uvm ? uvm : ERR_PTR(-ESTALE);
++}
++
++/* A140Q: deliberately non-persistent, isolated prestart validation.
++ * The VDIN device lock serializes with normal driver unbind/remove while
++ * this single operation allocates, attaches, then detaches the ten slots.
++ * This is never a VDIN start, never a native frame acquisition and never a
++ * GPU import/read. The private VDIN binding has an immutable start deny bit.
++ * On abort failure the Core backing remains quarantined, never freed.
++ */
++int nac_core_owner_open_unstarted(u64 epoch)
++{
++    return nac_core_owner_open_unstarted_mode(epoch, false);
++}
++
++int nac_core_owner_prestart_trial(u64 epoch)
++{
++    struct device *dev;
++    int ret;
++    int close_ret;
++
++    if (!epoch)
++        return -EINVAL;
++    /* Lock the actual bound VDIN platform device. The class device used for
++     * DMA attachments has no driver binding and cannot serialize remove.
++     * Existing open/close still uses its original class-device DMA handle.
++     */
++    dev = vdin_nac_get_vdin0_platform_device();
++    if (!dev)
++        return -ENODEV;
++    device_lock(dev);
++    if (!dev->driver) {
++        ret = -ENODEV;
++        goto unlock;
++    }
++    ret = nac_core_owner_open_unstarted_mode(epoch, true);
++    if (ret)
++        goto unlock;
++    close_ret = nac_core_owner_close_unstarted();
++    if (close_ret) {
++        pr_err("NAC Core prestart trial close failed rc=%d: owner retained, no further access\n",
++               close_ret);
++        ret = close_ret;
++    }
++unlock:
++    device_unlock(dev);
++    put_device(dev);
++    return ret;
++}
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -44,10 +44,13 @@
+ #include <linux/of_irq.h>
+ #include <linux/cma.h>
+ #include <linux/dma-buf.h>
++#include <linux/amlogic/meson_uvm_core.h> /* A12B124I: native CE UVM interface; verified by Kbuild preflight */
+ #include <linux/scatterlist.h>
+ #include <linux/mm_types.h>
+ #include <linux/amlogic/media/codec_mm/codec_mm.h>
+ #include <linux/dma-map-ops.h>
++#include <linux/dma-mapping.h>
++#include <linux/atomic.h>
+ #include <linux/sched/clock.h>
+ /*#include <linux/amlogic/iomap.h>*/
+ /*#include <linux/amlogic/media/registers/register_map.h>*/
+@@ -74,6 +77,7 @@
+ #include "../tvin_global.h"
+ #include "vdin_regs.h"
+ #include "vdin_drv.h"
++#include "nac_core_token.h" /* A139I shared, metadata-only ABI */
+ #include "vdin_ctl.h"
+ #include "vdin_sm.h"
+ #include "vdin_vf.h"
+@@ -103,10 +107,443 @@
+ static struct class *vdin_class;
+ static unsigned int vdin_addr_offset[VDIN_MAX_DEVS] = {0, 0x80, 0x400};
+ static struct vdin_dev_s *vdin_devp[VDIN_MAX_DEVS];
++/* A12B140O: NAC-only readiness and lookup gate. The legacy vdin_devp[]
++ * remains untouched for non-NAC callers. We do not publish this pointer to
++ * NAC Core until probe has completed and must stop new NAC API calls
++ * before remove can free vdin_dev_s/fe_lock.
++ *
++ * This protects the VDIN0 Adapter entrypoint against probe/remove UAF; it is
++ * NOT authorization for owner activation, device hot-unbind with an active
++ * binding, producer completion or GPU access.
++ */
++static DEFINE_MUTEX(vdin_nac_api_lock);
++static struct vdin_dev_s *vdin_nac_ready_devp;
++
++/* A12B140D: declaration required by earlier stop/unregister call sites. */
++static void vdin_nac_provider_unreg(struct vdin_dev_s *devp,
++                                     struct vframe_provider_s *provider);
+ static unsigned long mem_start, mem_end;
+ static unsigned int use_reserved_mem;
+ 
+ struct vdin_set_canvas_addr_s vdin_set_canvas_addr[VDIN_CANVAS_MAX_CNT];
++/* A12B98: per-device NAC VDIN0 DMA-BUF importer.  */
++struct vdin_nac_attachment {
++    struct dma_buf *dmabuf;
++    struct dma_buf_attachment *attach;
++    struct sg_table *sgt;
++};
++
++struct vdin_nac_binding {
++    struct vdin_nac_ext_pool view;
++    struct vdin_nac_attachment slots[VDIN_CANVAS_MAX_CNT];
++    bool ever_start_attempted;
++    bool prestart_trial_only; /* A140Q: immutable until unbind */
++};
++
++static void vdin_nac_discard_unstarted(struct vdin_nac_binding *binding)
++{
++    int i;
++
++    if (!binding)
++        return;
++    for (i = VDIN_CANVAS_MAX_CNT - 1; i >= 0; --i) {
++        struct vdin_nac_attachment *slot = &binding->slots[i];
++
++        if (slot->sgt)
++            dma_buf_unmap_attachment(slot->attach, slot->sgt,
++                                     DMA_FROM_DEVICE);
++        if (slot->attach)
++            dma_buf_detach(slot->dmabuf, slot->attach);
++        if (slot->dmabuf)
++            dma_buf_put(slot->dmabuf);
++    }
++    kfree(binding);
++}
++
++/*
++ * Binds only physically contiguous, DMA-mapped (1:1) 36-bit buffers. This
++ * does not prove any producer write has completed. Source GPU read stays HOLD.
++ * Caller must not already hold fe_lock; it serializes with the frontend path.
++ * The in-kernel NAC owner must retain the allocation for the binding lifetime.
++ */
++static int vdin_nac_pool_bind_core(struct vdin_dev_s *devp,
++                        const struct vdin_nac_pool_request *req)
++{
++    struct vdin_nac_binding *binding;
++    u64 max_addr = DMA_BIT_MASK(36);
++    unsigned int i, j;
++    int ret = -EINVAL;
++
++    if (!devp || !req || !devp->dev || !devp->dtdata ||
++        devp->index != 0 || devp->dtdata->hw_ver != VDIN_HW_T7 ||
++        req->epoch == 0 || req->num_slots != 10 ||
++        req->num_slots > VDIN_CANVAS_MAX_CNT ||
++        req->stride_bytes != 9600 || req->height != 2160 ||
++        req->frame_bytes != PAGE_ALIGN(9600U * 2160U))
++        return -EINVAL;
++
++#ifndef CONFIG_CMA
++    return -EOPNOTSUPP;
++#endif
++    binding = kzalloc(sizeof(*binding), GFP_KERNEL);
++    if (!binding)
++        return -ENOMEM;
++    binding->view.epoch = req->epoch;
++    binding->view.num_slots = req->num_slots;
++    binding->view.stride_bytes = req->stride_bytes;
++    binding->view.height = req->height;
++    binding->view.frame_bytes = req->frame_bytes;
++    binding->prestart_trial_only = req->prestart_trial_only;
++
++    mutex_lock(&devp->fe_lock);
++    if (devp->nac_ext_pool || devp->nac_binding ||
++        (devp->flags & (VDIN_FLAG_DEC_STARTED | VDIN_FLAG_DEC_OPENED))) {
++        ret = -EBUSY;
++        goto fail;
++    }
++    for (i = 0; i < req->num_slots; ++i) {
++        const struct vdin_nac_slot_request *in = &req->slots[i];
++        struct vdin_nac_attachment *slot = &binding->slots[i];
++        struct vdin_nac_ext_slot *view = &binding->view.slots[i];
++        dma_addr_t dma_addr;
++        phys_addr_t physical_addr;
++
++        if (!in->dmabuf || !in->allocation_id || !in->generation ||
++            in->dmabuf->size < req->frame_bytes) {
++            ret = -EINVAL;
++            goto fail;
++        }
++        for (j = 0; j < i; ++j) {
++            if (in->dmabuf == binding->slots[j].dmabuf ||
++                in->allocation_id == binding->view.slots[j].allocation_id) {
++                ret = -EINVAL;
++                goto fail;
++            }
++        }
++        get_dma_buf(in->dmabuf);
++        slot->dmabuf = in->dmabuf;
++        slot->attach = dma_buf_attach(slot->dmabuf, devp->dev);
++        if (IS_ERR(slot->attach)) {
++            ret = PTR_ERR(slot->attach);
++            slot->attach = NULL;
++            goto fail;
++        }
++        slot->sgt = dma_buf_map_attachment(slot->attach, DMA_FROM_DEVICE);
++        if (IS_ERR(slot->sgt)) {
++            ret = PTR_ERR(slot->sgt);
++            slot->sgt = NULL;
++            goto fail;
++        }
++        /* Device canvas programs physical bus addresses, not a generic IOVA.
++         * Do not silently accept IOMMU-remapped or fragmented SG mappings.
++         */
++        if (!slot->sgt->sgl || slot->sgt->orig_nents != 1 ||
++            slot->sgt->nents != 1 ||
++            sg_dma_len(slot->sgt->sgl) < req->frame_bytes ||
++            slot->sgt->sgl->length < req->frame_bytes) {
++            ret = -ERANGE;
++            goto fail;
++        }
++        dma_addr = sg_dma_address(slot->sgt->sgl);
++        physical_addr = sg_phys(slot->sgt->sgl);
++        if (!dma_addr || dma_addr != physical_addr ||
++            (dma_addr & 63) ||
++            req->frame_bytes - 1 > max_addr ||
++            dma_addr > max_addr - (req->frame_bytes - 1)) {
++            ret = -ERANGE;
++            goto fail;
++        }
++        for (j = 0; j < i; ++j) {
++            u64 begin = binding->view.slots[j].mif_paddr;
++            u64 end = begin + req->frame_bytes;
++            if ((u64)dma_addr < end && begin < (u64)dma_addr + req->frame_bytes) {
++                ret = -ERANGE;
++                goto fail;
++            }
++        }
++        view->mif_paddr = (phys_addr_t)dma_addr;
++        view->mapped_bytes = sg_dma_len(slot->sgt->sgl);
++        view->allocation_id = in->allocation_id;
++        view->generation = in->generation;
++    }
++    devp->nac_binding = binding;
++    devp->nac_ext_pool = &binding->view;
++    mutex_unlock(&devp->fe_lock);
++    return 0;
++fail:
++    mutex_unlock(&devp->fe_lock);
++    vdin_nac_discard_unstarted(binding);
++    return ret;
++}
++
++/* Only an import which has NEVER entered start may be unmapped. After the
++ * first start attempt, every attachment is quarantined until a new trusted
++ * per-slot producer retirement contract is implemented and verified.
++ */
++static int vdin_nac_pool_abort_core(struct vdin_dev_s *devp)
++{
++    struct vdin_nac_binding *binding;
++
++    if (!devp)
++        return -EINVAL;
++    mutex_lock(&devp->fe_lock);
++    binding = devp->nac_binding;
++    if (!binding) {
++        mutex_unlock(&devp->fe_lock);
++        return -ENOENT;
++    }
++    if (READ_ONCE(binding->ever_start_attempted) ||
++        (devp->flags & VDIN_FLAG_DEC_STARTED)) {
++        mutex_unlock(&devp->fe_lock);
++        return -EBUSY;
++    }
++    devp->nac_mif_armed = false;
++    devp->nac_mif_arm_epoch = 0;
++    devp->nac_ext_pool = NULL;
++    devp->nac_binding = NULL;
++    memset(devp->nac_vfe, 0, sizeof(devp->nac_vfe));
++    mutex_unlock(&devp->fe_lock);
++    vdin_nac_discard_unstarted(binding);
++    return 0;
++}
++
++/* A140M: public adapter APIs are called one-way by NAC Core. The module
++ * never receives the private vdin_dev_s pointer or accesses VDIN structs.
++ */
++/* A12B140O: all three Core->VDIN adapter calls are serialized with
++ * probe-ready publication and remove. A get_device() pin protects the device
++ * itself during Core's prestart allocation; it does not pin vdin_dev_s.
++ * Therefore bind/abort MUST re-resolve vdin_nac_ready_devp under this lock.
++ */
++struct device *vdin_nac_get_vdin0_device(void)
++{
++    struct vdin_dev_s *devp;
++    struct device *device = NULL;
++
++    mutex_lock(&vdin_nac_api_lock);
++    devp = vdin_nac_ready_devp;
++    if (devp && devp->dev && devp->dtdata &&
++        devp->index == 0 && devp->dtdata->hw_ver == VDIN_HW_T7)
++        device = get_device(devp->dev);
++    mutex_unlock(&vdin_nac_api_lock);
++    return device;
++}
++EXPORT_SYMBOL_GPL(vdin_nac_get_vdin0_device);
++
++/* A140U: lifecycle synchronization belongs to the parent platform device,
++ * NOT to the class device produced by device_create(). Keep the existing
++ * class-device getter for DMA-BUF attachment/backing (no DMA topology change).
++ * VDIN0 publication/removal is serialized by vdin_nac_api_lock.
++ */
++struct device *vdin_nac_get_vdin0_platform_device(void)
++{
++    struct vdin_dev_s *devp;
++    struct device *pdev_dev = NULL;
++    struct device *parent;
++
++    mutex_lock(&vdin_nac_api_lock);
++    devp = vdin_nac_ready_devp;
++    if (devp && devp->index == 0 && devp->dev && devp->dtdata &&
++        devp->dtdata->hw_ver == VDIN_HW_T7) {
++        parent = devp->dev->parent;
++        if (parent && parent->driver && dev_get_drvdata(parent) == devp)
++            pdev_dev = get_device(parent);
++    }
++    mutex_unlock(&vdin_nac_api_lock);
++    return pdev_dev;
++}
++EXPORT_SYMBOL_GPL(vdin_nac_get_vdin0_platform_device);
++
++int vdin_nac_pool_bind_vdin0(const struct vdin_nac_pool_request *req)
++{
++    struct vdin_dev_s *devp;
++    int ret = -ENODEV;
++
++    mutex_lock(&vdin_nac_api_lock);
++    devp = vdin_nac_ready_devp;
++    if (devp && devp->dev && devp->index == 0 && devp->dtdata &&
++        devp->dtdata->hw_ver == VDIN_HW_T7)
++        ret = vdin_nac_pool_bind_core(devp, req);
++    mutex_unlock(&vdin_nac_api_lock);
++    return ret;
++}
++EXPORT_SYMBOL_GPL(vdin_nac_pool_bind_vdin0);
++
++int vdin_nac_pool_abort_vdin0_unstarted(void)
++{
++    struct vdin_dev_s *devp;
++    int ret = -ENODEV;
++
++    mutex_lock(&vdin_nac_api_lock);
++    devp = vdin_nac_ready_devp;
++    if (devp && devp->dev && devp->index == 0 && devp->dtdata &&
++        devp->dtdata->hw_ver == VDIN_HW_T7)
++        ret = vdin_nac_pool_abort_core(devp);
++    mutex_unlock(&vdin_nac_api_lock);
++    return ret;
++}
++EXPORT_SYMBOL_GPL(vdin_nac_pool_abort_vdin0_unstarted);
++
++
++/* A12B140M: exporter, backing Owner and UVM wrappers now live
++ * exclusively in NAC Core; VDIN retains only its DMA-BUF importer. */
++
++/* A12B140M: VDIN exposes only a read-only external adapter snapshot.
++ * Owner alloc/free and UVM wrappers are exclusively implemented in Core.
++ */
++static ssize_t nac_pool_session_show(struct device *dev,
++                                      struct device_attribute *attr,
++                                      char *buf)
++{
++    struct vdin_dev_s *devp = dev_get_drvdata(dev);
++    const struct vdin_nac_ext_pool *pool;
++    ssize_t ret;
++
++    if (!devp || devp->index != 0 || !devp->dtdata ||
++        devp->dtdata->hw_ver != VDIN_HW_T7)
++        return -ENODEV;
++    mutex_lock(&devp->fe_lock);
++    pool = devp->nac_ext_pool;
++    ret = scnprintf(buf, PAGE_SIZE,
++                    "active=%u epoch=%llu slots=%u writer_enabled=%u\n",
++                    !!(pool && devp->nac_binding),
++                    (unsigned long long)(pool ? pool->epoch : 0),
++                    pool ? pool->num_slots : 0,
++                    !!(devp->flags & VDIN_FLAG_DEC_STARTED));
++    mutex_unlock(&devp->fe_lock);
++    return ret;
++}
++
++static ssize_t nac_pool_slots_show(struct device *dev,
++                                    struct device_attribute *attr,
++                                    char *buf)
++{
++    struct vdin_dev_s *devp = dev_get_drvdata(dev);
++    const struct vdin_nac_ext_pool *pool;
++    ssize_t len = 0;
++    unsigned int i;
++
++    if (!devp || devp->index != 0 || !devp->dtdata ||
++        devp->dtdata->hw_ver != VDIN_HW_T7)
++        return -ENODEV;
++    mutex_lock(&devp->fe_lock);
++    pool = devp->nac_ext_pool;
++    if (!pool || !devp->nac_binding) {
++        len = scnprintf(buf, PAGE_SIZE, "active=0\n");
++        goto out;
++    }
++    len += scnprintf(buf + len, PAGE_SIZE - len,
++                     "active=1 epoch=%llu slots=%u stride=%u height=%u frame_bytes=%u\n",
++                     (unsigned long long)pool->epoch, pool->num_slots,
++                     pool->stride_bytes, pool->height, pool->frame_bytes);
++    for (i = 0; i < pool->num_slots && i < VDIN_CANVAS_MAX_CNT &&
++                len < PAGE_SIZE; ++i) {
++        const struct vdin_nac_ext_slot *slot = &pool->slots[i];
++        len += scnprintf(buf + len, PAGE_SIZE - len,
++                         "slot=%u alloc=%llu epoch=%llu gen=%u paddr=%pa mapped=%zu\n",
++                         i, (unsigned long long)slot->allocation_id,
++                         (unsigned long long)pool->epoch, slot->generation,
++                         &slot->mif_paddr, slot->mapped_bytes);
++    }
++out:
++    mutex_unlock(&devp->fe_lock);
++    return len;
++}
++
++static DEVICE_ATTR(nac_pool_session, 0400, nac_pool_session_show, NULL);
++static DEVICE_ATTR(nac_pool_slots, 0400, nac_pool_slots_show, NULL);
++
++/* A12B122: explicit opt-in for a SINGLE native VDIN0 external-MIF start.
++ * This is not a producer fence, and it never permits UVM/GPU reading.
++ * Arming has no DMA side effects. A consumed arm makes the entire binding
++ * permanently non-abortable for this boot, including if native start fails:
++ * the single USB kernel rollback/reboot is then the safe reset boundary.
++ */
++static ssize_t nac_mif_arm_show(struct device *dev,
++                                struct device_attribute *attr, char *buf)
++{
++    struct vdin_dev_s *devp = dev_get_drvdata(dev);
++    const struct vdin_nac_ext_pool *pool;
++    bool active, attempted;
++    u64 epoch;
++    ssize_t len;
++
++    if (!devp || devp->index != 0 || !devp->dtdata ||
++        devp->dtdata->hw_ver != VDIN_HW_T7)
++        return -ENODEV;
++    mutex_lock(&devp->fe_lock);
++    pool = devp->nac_ext_pool;
++    active = !!(pool && devp->nac_binding);
++    epoch = active ? pool->epoch : 0;
++    attempted = devp->nac_binding &&
++        READ_ONCE(devp->nac_binding->ever_start_attempted);
++    len = scnprintf(buf, PAGE_SIZE,
++                    "active=%d epoch=%llu armed=%d arm_epoch=%llu "
++                    "attempted=%d writer_started=%d gpu_read=0\n",
++                    active ? 1 : 0, (unsigned long long)epoch,
++                    devp->nac_mif_armed ? 1 : 0,
++                    (unsigned long long)devp->nac_mif_arm_epoch,
++                    attempted ? 1 : 0,
++                    !!(devp->flags & VDIN_FLAG_DEC_STARTED));
++    mutex_unlock(&devp->fe_lock);
++    return len;
++}
++
++static ssize_t nac_mif_arm_store(struct device *dev,
++                                 struct device_attribute *attr,
++                                 const char *buf, size_t count)
++{
++    struct vdin_dev_s *devp = dev_get_drvdata(dev);
++    bool arm;
++    int ret = 0;
++
++    if (sysfs_streq(buf, "arm"))
++        arm = true;
++    else if (sysfs_streq(buf, "disarm"))
++        arm = false;
++    else
++        return -EINVAL;
++    if (!devp || devp->index != 0 || !devp->dtdata ||
++        devp->dtdata->hw_ver != VDIN_HW_T7)
++        return -ENODEV;
++    mutex_lock(&devp->fe_lock);
++    if (devp->flags & (VDIN_FLAG_DEC_STARTED | VDIN_FLAG_DEC_OPENED)) {
++        ret = -EBUSY;
++        goto out;
++    }
++    if (devp->nac_binding &&
++        READ_ONCE(devp->nac_binding->ever_start_attempted)) {
++        ret = -EBUSY;
++        goto out;
++    }
++    if (arm) {
++        /* A140Q: even root must not arm a one-shot prestart trial. */
++        if (devp->nac_binding &&
++            devp->nac_binding->prestart_trial_only) {
++            ret = -EPERM;
++            goto out;
++        }
++        if (!devp->nac_binding || !devp->nac_ext_pool ||
++            devp->nac_ext_pool->num_slots != 10 ||
++            !devp->nac_ext_pool->epoch) {
++            ret = -EINVAL;
++            goto out;
++        }
++        devp->nac_mif_arm_epoch = devp->nac_ext_pool->epoch;
++        devp->nac_mif_armed = true;
++        pr_warn("vdin0 NAC external NORMAL MIF single-start ARMED; no GPU read\n");
++    } else {
++        devp->nac_mif_armed = false;
++        devp->nac_mif_arm_epoch = 0;
++    }
++out:
++    mutex_unlock(&devp->fe_lock);
++    return ret ? ret : count;
++}
++
++static DEVICE_ATTR(nac_mif_arm, 0600,
++                   nac_mif_arm_show, nac_mif_arm_store);
++
+ static DECLARE_WAIT_QUEUE_HEAD(vframe_waitq);
+ /*
+  * canvas_configure_mode
+@@ -230,6 +667,269 @@
+ 	devp->timer.expires = jiffies + VDIN_PUT_INTERVAL;
+ 	add_timer(&devp->timer);
+ }
++
++/* A12B123I: PASSIVE in-place descriptor bridge. No second vf_get,
++ * no new VFRAME receiver, no change to native display ownership and no
++ * assertion of DMA producer completion. Only the existing receiver get/put
++ * callbacks are wrapped for VDIN0/T7. All GPU source reads remain disabled.
++ */
++static void vdin_nac_bridge_observe_get(struct vf_pool *p,
++                                          struct vframe_s *vf)
++{
++    struct vdin_dev_s *devp;
++    const struct vdin_nac_ext_pool *pool;
++    const struct vdin_nac_vfe_sidecar *side = NULL;
++    struct vdin_nac_bridge_desc desc = { 0 };
++    unsigned long flags;
++    unsigned int index;
++    bool valid = false;
++
++    if (!p || !vf)
++        return;
++    devp = READ_ONCE(p->priv);
++    if (!devp || devp->index != 0 || !devp->dtdata ||
++        devp->dtdata->hw_ver != VDIN_HW_T7 ||
++        !(READ_ONCE(devp->flags) & VDIN_FLAG_DEC_STARTED))
++        return;
++    /* Once hardware start is attempted, the imported binding is permanently
++     * quarantined until reboot. No dereference of owner or binding here.
++     */
++    pool = READ_ONCE(devp->nac_ext_pool);
++    if (!pool || !READ_ONCE(devp->nac_binding))
++        return;
++    index = vf->index;
++    if (index < pool->num_slots && index < VDIN_CANVAS_MAX_CNT) {
++        const struct vdin_nac_ext_slot *slot = &pool->slots[index];
++
++        side = &devp->nac_vfe[index];
++        if (side->vfe && &side->vfe->vf == vf &&
++            side->epoch == pool->epoch &&
++            side->slot_id == index &&
++            side->allocation_id == slot->allocation_id &&
++            side->generation == slot->generation &&
++            slot->mapped_bytes >= pool->frame_bytes &&
++            (u64)READ_ONCE(devp->vf_mem_start[index]) ==
++                (u64)slot->mif_paddr &&
++            (u64)vf->canvas0_config[0].phy_addr ==
++                (u64)slot->mif_paddr &&
++            pool->epoch && slot->allocation_id && side->generation) {
++            desc.epoch = side->epoch;
++            desc.allocation_id = side->allocation_id;
++            desc.slot_id = side->slot_id;
++            desc.generation = side->generation;
++            desc.mif_paddr = slot->mif_paddr;
++            desc.frame_bytes = pool->frame_bytes;
++            valid = true;
++        }
++    }
++    spin_lock_irqsave(&devp->nac_bridge_lock, flags);
++    devp->nac_bridge_get_count++;
++    if (valid && !(devp->nac_bridge_held_mask & BIT(index))) {
++        /* An actual native GET holds this VFRAME until the same native
++         * receiver returns it. One upstream get, never a shadow get.
++         * This ledger is NOT producer completion / GPU authorization.
++         */
++        devp->nac_bridge_held_mask |= BIT(index);
++        devp->nac_bridge_held_desc[index] = desc;
++        devp->nac_bridge_lease_get_count++;
++        devp->nac_bridge_valid_count++;
++        devp->nac_bridge_last = desc;
++        devp->nac_bridge_last_valid = true;
++    } else {
++        /* A bad descriptor or duplicate loan is observable, not handed
++         * to NAC GPU. Preserve native put ownership for this experiment.
++         */
++        devp->nac_bridge_rejected_count++;
++        if (valid)
++            devp->nac_bridge_duplicate_get_count++;
++    }
++    spin_unlock_irqrestore(&devp->nac_bridge_lock, flags);
++}
++
++static struct vframe_s *vdin_nac_bridge_passthrough_get(void *op_arg)
++{
++    struct vframe_s *vf = vdin_vf_get(op_arg); /* EXACTLY ONE native get */
++
++    if (vf)
++        vdin_nac_bridge_observe_get(op_arg, vf);
++    return vf; /* unchanged vframe and native receiver ownership */
++}
++
++static void vdin_nac_bridge_passthrough_put(struct vframe_s *vf,
++                                              void *op_arg)
++{
++    struct vf_pool *p = op_arg;
++    struct vdin_dev_s *devp = p ? READ_ONCE(p->priv) : NULL;
++    unsigned long flags;
++
++    if (devp && devp->index == 0 && devp->dtdata &&
++        devp->dtdata->hw_ver == VDIN_HW_T7 &&
++        READ_ONCE(devp->nac_ext_pool)) {
++        const struct vdin_nac_ext_pool *pool =
++            READ_ONCE(devp->nac_ext_pool);
++        unsigned int index = vf ? vf->index : VDIN_CANVAS_MAX_CNT;
++        bool match = false;
++
++        /* The GET's descriptor token, actual VFRAME backing and PUT
++         * must all identify the same slot. Never clear an unmatched lease.
++         */
++        spin_lock_irqsave(&devp->nac_bridge_lock, flags);
++        devp->nac_bridge_put_count++;
++        if (index < pool->num_slots && index < VDIN_CANVAS_MAX_CNT &&
++            (devp->nac_bridge_held_mask & BIT(index)) &&
++            devp->nac_vfe[index].vfe &&
++            &devp->nac_vfe[index].vfe->vf == vf &&
++            devp->nac_bridge_held_desc[index].epoch == pool->epoch &&
++            devp->nac_bridge_held_desc[index].slot_id == index &&
++            devp->nac_bridge_held_desc[index].allocation_id ==
++                pool->slots[index].allocation_id &&
++            devp->nac_bridge_held_desc[index].generation ==
++                pool->slots[index].generation &&
++            (u64)vf->canvas0_config[0].phy_addr ==
++                (u64)devp->nac_bridge_held_desc[index].mif_paddr) {
++            match = true;
++        }
++        if (match) {
++            devp->nac_bridge_held_mask &= ~BIT(index);
++            devp->nac_bridge_balanced_put_count++;
++        } else {
++            devp->nac_bridge_mismatched_put_count++;
++        }
++        spin_unlock_irqrestore(&devp->nac_bridge_lock, flags);
++    }
++    vdin_vf_put(vf, op_arg); /* EXACTLY ONE native put; never a second get */
++}
++
++/* A139I: identity-only, zero-copy metadata bridge for the EXCLUSIVE
++ * NAC VFM receiver. This function does not get/put the VFRAME; it must
++ * be called WHILE that receiver holds its single native vf_get reference.
++ * It never returns a DMA-BUF/fd/pointer to pixels or completion signal.
++ * A138I's held ledger remains observational, not a Writer exclusion fence.
++ */
++int vdin_nac_bridge_borrow_token(const struct vframe_s *vf,
++                                  struct nac_core_token *out)
++{
++    struct vdin_dev_s *devp;
++    const struct vdin_nac_ext_pool *pool;
++    const struct vdin_nac_bridge_desc *held;
++    unsigned long irqflags;
++    unsigned int index;
++    int ret = -EAGAIN;
++
++    if (!vf || !out)
++        return -EINVAL;
++    memset(out, 0, sizeof(*out));
++    mutex_lock(&vdin_nac_api_lock);
++    devp = vdin_nac_ready_devp;
++    if (!devp || !devp->dtdata ||
++        devp->dtdata->hw_ver != VDIN_HW_T7 ||
++        !(READ_ONCE(devp->flags) & VDIN_FLAG_DEC_STARTED)) {
++        ret = -ENODEV;
++        goto out_unlock_api;
++    }
++    index = vf->index;
++    if (index >= VDIN_CANVAS_MAX_CNT) {
++        ret = -ERANGE;
++        goto out_unlock_api;
++    }
++
++    spin_lock_irqsave(&devp->nac_bridge_lock, irqflags);
++    pool = READ_ONCE(devp->nac_ext_pool);
++    if (!pool || !READ_ONCE(devp->nac_binding) ||
++        index >= pool->num_slots ||
++        !(devp->nac_bridge_held_mask & BIT(index)))
++        goto out_unlock;
++    held = &devp->nac_bridge_held_desc[index];
++    if (!devp->nac_vfe[index].vfe ||
++        &devp->nac_vfe[index].vfe->vf != vf ||
++        held->slot_id != index || held->epoch != pool->epoch ||
++        held->allocation_id != pool->slots[index].allocation_id ||
++        held->generation != pool->slots[index].generation ||
++        held->frame_bytes != pool->frame_bytes ||
++        held->mif_paddr != pool->slots[index].mif_paddr ||
++        (u64)vf->canvas0_config[0].phy_addr != (u64)held->mif_paddr)
++        goto out_unlock;
++    out->epoch = held->epoch;
++    out->allocation_id = held->allocation_id;
++    out->slot_id = held->slot_id;
++    out->generation = held->generation;
++    out->frame_bytes = held->frame_bytes;
++    /* Deliberate fail closed. No native DDR producer-finish or
++     * backing-specific GPU visibility contract has been established. */
++    out->producer_done = 0;
++    out->gpu_read_allowed = 0;
++    ret = 0;
++out_unlock:
++    spin_unlock_irqrestore(&devp->nac_bridge_lock, irqflags);
++out_unlock_api:
++    mutex_unlock(&vdin_nac_api_lock);
++    return ret;
++}
++EXPORT_SYMBOL_GPL(vdin_nac_bridge_borrow_token);
++
++/* A140M: UVM reference resolution belongs to NAC Core Owner. */
++
++static const struct vframe_operations_s vdin_nac_vf_ops = {
++    .peek = vdin_vf_peek,
++    .get = vdin_nac_bridge_passthrough_get,
++    .put = vdin_nac_bridge_passthrough_put,
++    .event_cb = vdin_event_cb,
++    .vf_states = vdin_vf_states,
++};
++
++static ssize_t nac_bridge_state_show(struct device *dev,
++                                     struct device_attribute *attr, char *buf)
++{
++    struct vdin_dev_s *devp = dev_get_drvdata(dev);
++    struct vdin_nac_bridge_desc last;
++    unsigned long flags;
++    u64 gets, valid, rejected, puts, lease_gets, balanced, dup, mismatch;
++    unsigned long held_mask;
++    bool last_valid, active;
++
++    if (!devp || devp->index != 0 || !devp->dtdata ||
++        devp->dtdata->hw_ver != VDIN_HW_T7)
++        return -ENODEV;
++    mutex_lock(&devp->fe_lock);
++    active = !!(devp->nac_ext_pool && devp->nac_binding);
++    spin_lock_irqsave(&devp->nac_bridge_lock, flags);
++    gets = devp->nac_bridge_get_count;
++    valid = devp->nac_bridge_valid_count;
++    rejected = devp->nac_bridge_rejected_count;
++    puts = devp->nac_bridge_put_count;
++    held_mask = devp->nac_bridge_held_mask;
++    lease_gets = devp->nac_bridge_lease_get_count;
++    balanced = devp->nac_bridge_balanced_put_count;
++    dup = devp->nac_bridge_duplicate_get_count;
++    mismatch = devp->nac_bridge_mismatched_put_count;
++    last_valid = devp->nac_bridge_last_valid;
++    last = devp->nac_bridge_last;
++    spin_unlock_irqrestore(&devp->nac_bridge_lock, flags);
++    mutex_unlock(&devp->fe_lock);
++
++    /* valid_get means ONLY descriptor identity validated, NOT a DMA fence.
++     * No GPU read, no CPU dereference, no claimed producer completion.
++     */
++    return scnprintf(buf, PAGE_SIZE,
++         "active=%d observed_get=%llu valid_get=%llu rejected_get=%llu "
++         "observed_put=%llu last_valid=%d epoch=%llu alloc=%llu "
++         "slot=%u gen=%u paddr=%pa bytes=%u "
++          "held_mask=0x%lx lease_get=%llu balanced_put=%llu "
++          "duplicate_get=%llu mismatch_put=%llu producer_done=0 gpu_read=0\n",
++         active ? 1 : 0,
++         (unsigned long long)gets, (unsigned long long)valid,
++         (unsigned long long)rejected, (unsigned long long)puts,
++         last_valid ? 1 : 0,
++         (unsigned long long)(last_valid ? last.epoch : 0),
++         (unsigned long long)(last_valid ? last.allocation_id : 0),
++         last_valid ? last.slot_id : 0,
++         last_valid ? last.generation : 0,
++         &last.mif_paddr, last_valid ? last.frame_bytes : 0,
++          held_mask, (unsigned long long)lease_gets,
++          (unsigned long long)balanced, (unsigned long long)dup,
++          (unsigned long long)mismatch);
++}
++static DEVICE_ATTR(nac_bridge_state, 0400, nac_bridge_state_show, NULL);
+ 
+ static const struct vframe_operations_s vdin_vf_ops = {
+ 	.peek = vdin_vf_peek,
+@@ -868,8 +1568,20 @@
+ 		pr_info("vdin.%d vframe initial information table: (%d of %d)\n",
+ 			index, p->size, p->max_size);
+ 
++	/* Sidecar records only identity; never implies producer completion. */
++	memset(devp->nac_vfe, 0, sizeof(devp->nac_vfe));
+ 	for (i = 0; i < p->size; ++i) {
+ 		master = vf_get_master(p, i);
++		if (devp->nac_ext_pool && i < devp->nac_ext_pool->num_slots) {
++			const struct vdin_nac_ext_slot *slot =
++				&devp->nac_ext_pool->slots[i];
++
++			devp->nac_vfe[i].vfe = master;
++			devp->nac_vfe[i].epoch = devp->nac_ext_pool->epoch;
++			devp->nac_vfe[i].slot_id = i;
++			devp->nac_vfe[i].allocation_id = slot->allocation_id;
++			devp->nac_vfe[i].generation = slot->generation;
++		}
+ 		master->flag |= VF_FLAG_NORMAL_FRAME;
+ 		vf = &master->vf;
+ 		memset(vf, 0, sizeof(struct vframe_s));
+@@ -962,13 +1674,6 @@
+ 			}
+ 			master->phy_y_addr_bak = vf->canvas0_config[0].phy_addr;
+ 			master->phy_c_addr_bak = vf->canvas0_config[1].phy_addr;
+-			if (devp->index == 0 && devp->work_mode == VDIN_WORK_MD_V4L && i < 3)
+-				pr_info("Cube3V6H VF_INIT vf=%d vf_Y=0x%llx vf_UV=0x%llx mem_Y=0x%lx canvas=%ux%u\n",
+-					i,
+-					(unsigned long long)vf->canvas0_config[0].phy_addr,
+-					(unsigned long long)vf->canvas0_config[1].phy_addr,
+-					(unsigned long)devp->vf_mem_start[i],
+-					devp->canvas_w, devp->canvas_h);
+ 		} else {
+ 			vf->canvas0Addr = addr;
+ 			vf->canvas1Addr = addr;
+@@ -1157,6 +1862,8 @@
+ 	struct tvin_state_machine_ops_s *sm_ops;
+ 	struct vf_entry *vfe;
+ 	u32 sts;
++	/* A12B132I: a local token consumed by the existing root/epoch one-shot. */
++	bool nac_e4l_start = false;
+ 
+ 	/* avoid null pointer oops */
+ 	if (IS_ERR_OR_NULL(devp->fmt_info_p)) {
+@@ -1181,6 +1888,39 @@
+ 		pr_info("err:[vdin.%d]%s when suspend.\n",
+ 			devp->index, __func__);
+ 		return -1;
++	}
++
++	/* A12B122: the original NAC start HOLD remains the DEFAULT.
++	 * Only explicit root `nac_mif_arm=arm` for the exact same owner
++	 * epoch permits one native VDIN0 start attempt. Native mode/stride/
++	 * format requirements are then enforced by vdin_cma_alloc()->
++	 * vdin_nac_ext_pool_prepare(). GPU import/read remains disabled.
++	 * Mark non-abortable BEFORE any clock/register/DDR write operation.
++	 * No software signal here claims backing-specific completion.
++	 */
++	if (devp->nac_binding) {
++        /* A140Q: transient prestart tests are never eligible for MIF start,
++         * even if another actor tries to arm the same epoch.
++         */
++        if (READ_ONCE(devp->nac_binding->prestart_trial_only))
++            return -EOPNOTSUPP;
++		if (devp->index != 0 || !devp->dtdata ||
++		    devp->dtdata->hw_ver != VDIN_HW_T7 ||
++		    !devp->nac_binding || !devp->nac_ext_pool ||
++		    !devp->nac_mif_armed ||
++		    devp->nac_mif_arm_epoch != devp->nac_ext_pool->epoch ||
++		    READ_ONCE(devp->nac_binding->ever_start_attempted)) {
++			pr_err("vdin0: NAC external pool start HOLD (not explicitly armed)\n");
++			return -EOPNOTSUPP;
++		}
++		/* One-shot: all subsequent attempts HOLD; previous backing stays
++		 * pinned even if the mode checks below reject the start.
++		 */
++		devp->nac_mif_armed = false;
++		devp->nac_mif_arm_epoch = 0;
++		WRITE_ONCE(devp->nac_binding->ever_start_attempted, true);
++		nac_e4l_start = true;
++		pr_warn("vdin0 NAC external MIF native start ATTEMPT; owner quarantined until reboot; GPU HOLD\n");
+ 	}
+ 
+ 	if (devp->frontend && devp->frontend->sm_ops) {
+@@ -1257,6 +1997,43 @@
+ #ifndef CONFIG_AMLOGIC_ZAPPER_CUT
+ 	/* check if need enable afbce */
+ 	vdin_afbce_mode_init(devp);
++	/* A12B132I: exact V13E4L NORMAL-MIF choice, re-keyed ONLY to
++	 * the consumed NAC root one-shot and matching 10-slot owner epoch.
++	 * Keep the historical order: AFTER AFBC init and BEFORE double-write.
++	 * Never create an old module param or authorize legacy CMA fallback.
++	 * A failed check leaves the owner quarantined until reboot as before.
++	 */
++	if (nac_e4l_start) {
++		if (devp->index != 0 || !devp->dtdata ||
++		    devp->dtdata->hw_ver != VDIN_HW_T7 ||
++		    !devp->nac_binding || !devp->nac_ext_pool ||
++		    !READ_ONCE(devp->nac_binding->ever_start_attempted) ||
++		    devp->nac_ext_pool->num_slots != 10 ||
++		    devp->nac_ext_pool->stride_bytes != 9600 ||
++		    devp->nac_ext_pool->height != 2160 ||
++		    devp->work_mode != VDIN_WORK_MD_NORMAL ||
++		    devp->h_active != 3840 || devp->v_active != 2160 ||
++		    devp->format_convert != VDIN_FORMAT_CONVERT_YUV_YUV422 ||
++		    devp->full_pack != VDIN_422_FULL_PK_EN ||
++		    !devp->afbce_valid || devp->cma_mem_alloc) {
++			pr_err("NAC_A132_E4L_MIF_HOLD: historical format/owner gate failed; backing pinned until reboot\n");
++			return -EOPNOTSUPP;
++		}
++		/* Original E4L semantics: preserve preexisting afbce_flag for
++		 * mux setup, force NORMAL single-write MIF for this start only.
++		 */
++		devp->afbce_valid = 0;
++		devp->afbce_mode = 0;
++		devp->afbce_mode_pre = 0;
++		pr_info("NAC_A132_E4L_MIF_SELECTED vdin=%d %ux%u fmt=%u fullpack=%u epoch=%llu\n",
++			devp->index, devp->h_active, devp->v_active,
++			devp->format_convert, devp->full_pack,
++			(unsigned long long)devp->nac_ext_pool->epoch);
++	}
++#else
++	/* No silent DMA fallback for kernels built without native AFBC init. */
++	if (nac_e4l_start)
++		return -EOPNOTSUPP;
+ #endif
+ 
+ 	vdin_double_write_confirm(devp);
+@@ -1638,10 +2415,10 @@
+ 		if (devp->dv.dv_config && devp->index == devp->dv.dv_path_idx &&
+ 		    !devp->dv_is_not_std) {
+ 			devp->dv.dv_config = 0;
+-			vf_unreg_provider(&devp->dv.dv_vf_provider);
++			vdin_nac_provider_unreg(devp, &devp->dv.dv_vf_provider);
+ 			pr_info("vdin%d provider: dv unreg\n", devp->index);
+ 		} else {
+-			vf_unreg_provider(&devp->vf_provider);
++			vdin_nac_provider_unreg(devp, &devp->vf_provider);
+ 			pr_info("vdin%d provider: unreg\n", devp->index);
+ 		}
+ 	}
+@@ -1656,7 +2433,13 @@
+ #endif
+ 
+ #ifdef CONFIG_CMA
+-	vdin_cma_release(devp);
++	/* Stock CMA lifetime is unchanged. NAC has an external backing owner:
++	 * preserve VDIN address bookkeeping until after the RDMA queue is
++	 * cleared. Neither RDMA clear nor this bookkeeping step is a
++	 * producer-completion / DDR-drain proof for that external owner.
++	 */
++	if (!devp->nac_ext_pool)
++		vdin_cma_release(devp);
+ #endif
+ 	/*switch_vpu_mem_pd_vmod(devp->addr_offset ? VPU_VIU_VDIN1 :*/
+ 	/*		       VPU_VIU_VDIN0,*/
+@@ -1665,6 +2448,10 @@
+ 	//TBD: rdma_clear move to the below of disable_irq(devp->irq);
+ #ifdef CONFIG_AMLOGIC_MEDIA_RDMA
+ 	rdma_clear(devp->rdma_handle);
++#endif
++#ifdef CONFIG_CMA
++	if (devp->nac_ext_pool)
++		vdin_cma_release(devp);
+ #endif
+ 	if (!IS_ERR_OR_NULL(vdin1_devp)) {
+ 		if (vdin1_devp->flags & VDIN_FLAG_HIST_STARTED) {
+@@ -2389,6 +3176,25 @@
+ 		devp->pause_dec = 0;
+ }
+ 
++
++/*
++ * A12B140C: when the external NAC pool is bound, let its active VFM
++ * receiver drain queued/in-flight work while vf_put() can still reach the
++ * provider. vf_unreg_provider() closes/removes the provider before its
++ * PROVIDER_UNREG callback, so that callback alone is too late to return an
++ * outstanding VFRAME through the normal vf_put() path.
++ */
++static void vdin_nac_provider_unreg(struct vdin_dev_s *devp,
++                                     struct vframe_provider_s *provider)
++{
++    if (devp && devp->index == 0 && devp->dtdata &&
++        devp->dtdata->hw_ver == VDIN_HW_T7 &&
++        READ_ONCE(devp->nac_ext_pool))
++        vf_light_unreg_provider(provider);
++
++    vf_unreg_provider(provider);
++}
++
+ /*register provider & notify receiver */
+ void vdin_vf_reg(struct vdin_dev_s *devp)
+ {
+@@ -2401,7 +3207,7 @@
+ /*unregister provider*/
+ void vdin_vf_unreg(struct vdin_dev_s *devp)
+ {
+-	vf_unreg_provider(&devp->vf_provider);
++	vdin_nac_provider_unreg(devp, &devp->vf_provider);
+ }
+ 
+ /*
+@@ -5277,6 +6083,10 @@
+ 	struct vdin_dev_s *devp = file->private_data;
+ 	unsigned long start, len, off;
+ 	unsigned long pfn, size;
++
++	/* Independently-backed NAC slots cannot be mapped as one span. */
++	if (devp->nac_ext_pool)
++		return -EOPNOTSUPP;
+ 
+ 	if (vma->vm_pgoff > (~0UL >> PAGE_SHIFT))
+ 		return -EINVAL;
+@@ -6451,6 +7261,7 @@
+ 	mutex_init(&devp->fe_lock);
+ 	spin_lock_init(&devp->isr_lock);
+ 	spin_lock_init(&devp->hist_lock);
++	spin_lock_init(&devp->nac_bridge_lock);
+ 	init_completion(&devp->thd_completion);
+ 	devp->frontend = NULL;
+ 	if (devp->hw_core == VDIN_HW_CORE_NORMAL) {
+@@ -6514,10 +7325,16 @@
+ 	/* init vframe provider */
+ 	/* @todo provider name */
+ 	sprintf(devp->name, "%s%d", PROVIDER_NAME, devp->index_export);
+-	vf_provider_init(&devp->vf_provider, devp->name, &vdin_vf_ops, devp->vfp);
++	/* One existing provider / one existing consumer. VDIN0/T7 only adds
++	 * passive identity bookkeeping on the exact native get/put callbacks.
++	 */
++	vf_provider_init(&devp->vf_provider, devp->name,
++			 (devp->index == 0 && devp->dtdata->hw_ver == VDIN_HW_T7) ?
++			 &vdin_nac_vf_ops : &vdin_vf_ops, devp->vfp);
+ 
+ 	vf_provider_init(&devp->dv.dv_vf_provider, VDIN_DV_NAME,
+-			 &vdin_vf_ops, devp->vfp);//lht todo:vdin1-->dv_vdin2
++			 (devp->index == 0 && devp->dtdata->hw_ver == VDIN_HW_T7) ?
++			 &vdin_nac_vf_ops : &vdin_vf_ops, devp->vfp);//lht todo:vdin1-->dv_vdin2
+ 	/* @todo canvas_config_mode */
+ 	if (canvas_config_mode == 0 || canvas_config_mode == 1)
+ 		vdin_canvas_init(devp);
+@@ -6528,6 +7345,22 @@
+ 
+ 	/* set max pixel clk of vdin */
+ 	vdin_set_config(devp);
++	/* A12B107 passive root-only selftest control for VDIN0/T7. */
++	if (!devp->index && devp->dtdata->hw_ver == VDIN_HW_T7) {
++		ret = device_create_file(devp->dev, &dev_attr_nac_pool_session);
++		if (ret)
++			pr_warn("vdin0: NAC pool session sysfs unavailable: %d\n", ret);
++		ret = device_create_file(devp->dev, &dev_attr_nac_pool_slots);
++		if (ret)
++			pr_warn("vdin0: NAC pool slots sysfs unavailable: %d\n", ret);
++		ret = device_create_file(devp->dev, &dev_attr_nac_mif_arm);
++		if (ret)
++			pr_warn("vdin0: NAC MIF arm sysfs unavailable: %d\n", ret);
++		ret = device_create_file(devp->dev, &dev_attr_nac_bridge_state);
++		if (ret)
++			pr_warn("vdin0: NAC bridge state sysfs unavailable: %d\n", ret);
++	}
++
+ 
+ #ifndef CONFIG_AMLOGIC_ZAPPER_CUT
+ 	/*probe v4l interface*/
+@@ -6640,6 +7473,15 @@
+ 	if (!devp->index)
+ 		vout_register_client(&vdin_get_vinfo_notifier);
+ 
++	/* A12B140O: NAC-only readiness is published after successful probe.
++	 * Other legacy users of vdin_devp[] are unchanged.
++	 */
++	if (devp->index == 0 && devp->dtdata &&
++	    devp->dtdata->hw_ver == VDIN_HW_T7) {
++		mutex_lock(&vdin_nac_api_lock);
++		WRITE_ONCE(vdin_nac_ready_devp, devp);
++		mutex_unlock(&vdin_nac_api_lock);
++	}
+ 	pr_info("%s: driver initialized ok\n", __func__);
+ 	return 0;
+ 
+@@ -6668,6 +7510,21 @@
+ 
+ 	devp = platform_get_drvdata(pdev);
+ 
++	/* A12B140O: block new NAC Core API entries before teardown. This
++	 * DOES NOT yet make hot-unbind with an already-bound session safe.
++	 * Runtime owner activation remains prohibited pending a coordinated
++	 * Core-owned prestart close/drain contract.
++	 */
++	if (devp->index == 0) {
++		mutex_lock(&vdin_nac_api_lock);
++		if (vdin_nac_ready_devp == devp)
++			WRITE_ONCE(vdin_nac_ready_devp, NULL);
++		mutex_unlock(&vdin_nac_api_lock);
++		if (READ_ONCE(devp->nac_binding))
++			pr_err("vdin0 NAC binding present at removal; "
++			       "runtime owner activation is HOLD\n");
++	}
++
+ 	if (!devp->index) {
+ 		#ifdef CONFIG_AMLOGIC_VOUT_SERVE
+ 		vout_unregister_client(&vdin_get_vinfo_notifier);
+@@ -6679,6 +7536,13 @@
+ 	if (!devp->rdma_not_register)
+ 		rdma_unregister(devp->rdma_handle);
+ #endif
++	/* Drain any active sysfs selftest before mutex destruction. */
++	if (!devp->index && devp->dtdata && devp->dtdata->hw_ver == VDIN_HW_T7) {
++		device_remove_file(devp->dev, &dev_attr_nac_bridge_state);
++		device_remove_file(devp->dev, &dev_attr_nac_mif_arm);
++		device_remove_file(devp->dev, &dev_attr_nac_pool_slots);
++		device_remove_file(devp->dev, &dev_attr_nac_pool_session);
++	}
+ 	mutex_destroy(&devp->fe_lock);
+ 
+ 	vdin_debugfs_exit(devp);/*2018-07-18 add debugfs*/
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.h
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.h
+@@ -801,6 +801,85 @@
+ 	u32 cr_lossy_ratio;
+ };
+ 
++/*
++ * A12B98: in-kernel DMA-BUF backing owner import API.
++ * Accepts ONLY owner-provided, live dma_buf objects. No userspace fd API.
++ * The binding owns VDIN attachment/mapping references, not the backing
++ * allocation. Quarantine starts on first attempted VDIN start; until a
++ * verified writer retirement mechanism exists, it cannot be unbound.
++ */
++struct dma_buf;
++struct vdin_nac_binding;
++
++struct vdin_nac_slot_request {
++    struct dma_buf *dmabuf;
++    u64 allocation_id;
++    u32 generation;
++};
++
++struct vdin_nac_pool_request {
++    u64 epoch;
++    u32 num_slots;
++    u32 stride_bytes;
++    u32 height;
++    u32 frame_bytes;
++    /* A140Q: transient binding cannot be armed or started. */
++    bool prestart_trial_only;
++    struct vdin_nac_slot_request slots[VDIN_CANVAS_MAX_CNT];
++};
++
++/*
++ * NAC-owned external VDIN0 pool: a non-owning hardware descriptor view.
++ *
++ * The external owner MUST retain both the DMA-BUF backing and its VDIN
++ * attachment/mapping while any writer, RDMA target or receiver can use it.
++ * Physical addresses below are accepted only after that owner has verified
++ * a physically contiguous 36-bit-visible mapping. This structure does NOT
++ * allocate, attach, map, fence, synchronize or free the backing.
++ *
++ * An in-kernel DMA-BUF import API is defined, but has no runtime caller.
++ * Verified producer retirement is still required before activation/release.
++ * GPU source read is forbidden.
++ */
++struct vdin_nac_ext_slot {
++	phys_addr_t mif_paddr;
++	size_t mapped_bytes;
++	u64 allocation_id;
++	u32 generation;
++};
++
++struct vdin_nac_ext_pool {
++	u64 epoch;
++	u32 num_slots;
++	u32 stride_bytes;
++	u32 height;
++	u32 frame_bytes;
++	struct vdin_nac_ext_slot slots[VDIN_CANVAS_MAX_CNT];
++};
++
++struct vdin_nac_vfe_sidecar {
++	struct vf_entry *vfe;
++	u64 epoch;
++	u64 allocation_id;
++	u32 slot_id;
++	u32 generation;
++};
++
++/* A12B124I: native UVM handles are created separately from VDIN DMA-BUF
++ * handles in vdin_drv.c's private Owner. No change to this ABI or native
++ * VFRAME data. The root-only slot dump indicates presence (uvm=1), not
++ * attachment/mapping by Mali and never producer completion.
++ */
++/* Passive descriptor-sideband only; no fence or DMA visibility promise. */
++struct vdin_nac_bridge_desc {
++	u64 epoch;
++	u64 allocation_id;
++	phys_addr_t mif_paddr;
++	u32 slot_id;
++	u32 generation;
++	u32 frame_bytes;
++};
++
+ struct vdin_dev_s {
+ 	struct cdev cdev;
+ 	struct device *dev;
+@@ -1153,6 +1232,36 @@
+ 	unsigned int vdin_isr_drop;
+ 	unsigned int vdin_isr_drop_num;
+ 	unsigned int fs_open_cnt;
++	/* NAC A12B99: tail-only extension preserves ALL original field offsets.
++	 * External backing is not VDIN-owned. This path has no hardware-start
++	 * authorization until the producer retirement contract exists.
++	 */
++	const struct vdin_nac_ext_pool *nac_ext_pool;
++	struct vdin_nac_binding *nac_binding;
++	struct vdin_nac_vfe_sidecar nac_vfe[VDIN_CANVAS_MAX_CNT];
++	/* A140M: ownership lives in independent NAC Core, not VDIN. */
++	/* A12B122: explicit one-use VDIN0/T7 hardware-start opt-in, OFF by default. */
++	bool nac_mif_armed;
++	u64 nac_mif_arm_epoch;
++	/* A12B123I: tail-only VFRAME descriptor passthrough bookkeeping. */
++	spinlock_t nac_bridge_lock;
++	u64 nac_bridge_get_count;
++	u64 nac_bridge_valid_count;
++	u64 nac_bridge_rejected_count;
++	u64 nac_bridge_put_count;
++	struct vdin_nac_bridge_desc nac_bridge_last;
++	bool nac_bridge_last_valid;
++	/* A12B138I: native single-consumer descriptor lease bookkeeping.
++	 * Slot identity and outstanding native GET/PUT only; this does NOT
++	 * denote producer write completion, DMA cache visibility or GPU fence.
++	 * NAC remains the unique backing Owner; never release backing here.
++	 */
++	unsigned long nac_bridge_held_mask;
++	struct vdin_nac_bridge_desc nac_bridge_held_desc[VDIN_CANVAS_MAX_CNT];
++	u64 nac_bridge_lease_get_count;
++	u64 nac_bridge_balanced_put_count;
++	u64 nac_bridge_duplicate_get_count;
++	u64 nac_bridge_mismatched_put_count;
+ };
+ 
+ extern unsigned int max_ignore_frame_cnt;
+@@ -1192,6 +1301,12 @@
+ int vdin_open_fe(enum tvin_port_e port, int index,
+ 		 struct vdin_dev_s *devp);
+ void vdin_close_fe(struct vdin_dev_s *devp);
++/* A140P: raw devp* entrypoints removed. Only guarded VDIN0 APIs remain. */
++/* One-way NAC Core -> VDIN0 external DMA-BUF adapter exports. */
++struct device *vdin_nac_get_vdin0_device(void);
++struct device *vdin_nac_get_vdin0_platform_device(void);
++int vdin_nac_pool_bind_vdin0(const struct vdin_nac_pool_request *req);
++int vdin_nac_pool_abort_vdin0_unstarted(void);
+ int vdin_start_dec(struct vdin_dev_s *devp);
+ void vdin_self_start_dec(struct vdin_dev_s *devp);
+ void vdin_stop_dec(struct vdin_dev_s *devp);
+--- /dev/null
++++ b/common_drivers/drivers/media/nac_core/nac_core_owner.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef NAC_CORE_OWNER_H
++#define NAC_CORE_OWNER_H
++#include <linux/types.h>
++#include <linux/err.h>
++#include <linux/dma-buf.h>
++#include "nac_core_token.h"
++/* No in-tree caller is registered in A140M. Runtime access HOLD. */
++int nac_core_owner_open_unstarted(u64 epoch);
++int nac_core_owner_close_unstarted(void);
++/* A140Q: single-call prestart attach/abort only, never MIF or GPU. */
++int nac_core_owner_prestart_trial(u64 epoch);
++struct dma_buf *nac_core_owner_get_uvm(const struct nac_core_token *token);
++#endif
+--- /dev/null
++++ b/common_drivers/drivers/media/nac_core/nac_core_receiver.c
+@@ -0,0 +1,281 @@
++// SPDX-License-Identifier: GPL-2.0
++/* NAC Core receiver, A139I. An INDEPENDENT VFM receiver, NOT another
++ * provider callback or another vf_get on the native display route.
++ * It does not access any pixel/buffer/DMA-BUF: source frame read HOLD.
++ * Build-only stage; NOT loaded/deployed on Cube3.
++ *
++ * NAC can be wired EXCLUSIVELY by the VFM route in a future explicitly
++ * controlled trial. Never parallel-route one VDIN provider to amvideo and
++ * nac_core; the VFRAME provider can only have one active upstream consumer.
++ */
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/workqueue.h>
++#include <linux/atomic.h>
++#include <linux/errno.h>
++#include <linux/dma-buf.h>
++#include <linux/debugfs.h>
++#include <linux/fs.h>
++#include <linux/uaccess.h>
++#include <linux/capability.h>
++#include <linux/mutex.h>
++#include <linux/amlogic/media/vfm/vframe.h>
++#include <linux/amlogic/media/vfm/vframe_provider.h>
++#include <linux/amlogic/media/vfm/vframe_receiver.h>
++#include "nac_core_token.h"
++#include "nac_core_owner.h"
++
++#define NAC_CORE_RX_NAME "nac_core"
++
++/* A140Q: root-only, explicit one-shot prestart attach/abort probe.
++ * No sysfs write to VDIN, no start, no VFRAME route, no GPU read.
++ */
++#if IS_ENABLED(CONFIG_DEBUG_FS)
++static struct dentry *nac_trial_dir;
++static DEFINE_MUTEX(nac_trial_lock);
++static int nac_trial_last_rc = -EAGAIN;
++static u64 nac_trial_last_epoch;
++static u64 nac_trial_success;
++static u64 nac_trial_failure;
++
++static ssize_t nac_trial_write(struct file *file,
++                                 const char __user *buf,
++                                 size_t count, loff_t *ppos)
++{
++    char cmd[72];
++    unsigned long long epoch;
++    int ret;
++
++    if (!capable(CAP_SYS_ADMIN))
++        return -EPERM;
++    if (*ppos || !count || count >= sizeof(cmd))
++        return -EINVAL;
++    if (copy_from_user(cmd, buf, count))
++        return -EFAULT;
++    cmd[count] = '\0';
++    strim(cmd);
++    if (strncmp(cmd, "trial ", 6))
++        return -EINVAL;
++    ret = kstrtoull(cmd + 6, 0, &epoch);
++    if (ret || !epoch)
++        return -EINVAL;
++
++    mutex_lock(&nac_trial_lock);
++    ret = nac_core_owner_prestart_trial((u64)epoch);
++    nac_trial_last_epoch = (u64)epoch;
++    nac_trial_last_rc = ret;
++    if (ret)
++        nac_trial_failure++;
++    else
++        nac_trial_success++;
++    mutex_unlock(&nac_trial_lock);
++    return ret ? ret : count;
++}
++
++static ssize_t nac_trial_read(struct file *file, char __user *buf,
++                                size_t count, loff_t *ppos)
++{
++    char out[200];
++    int len;
++
++    mutex_lock(&nac_trial_lock);
++    len = scnprintf(out, sizeof(out),
++        "last_epoch=%llu last_rc=%d successful=%llu failed=%llu "
++        "transient_trial=1 writer_start_not_requested=1 producer_done=0 gpu_read=0\n",
++        (unsigned long long)nac_trial_last_epoch,
++        nac_trial_last_rc,
++        (unsigned long long)nac_trial_success,
++        (unsigned long long)nac_trial_failure);
++    mutex_unlock(&nac_trial_lock);
++    return simple_read_from_buffer(buf, count, ppos, out, len);
++}
++
++static const struct file_operations nac_trial_fops = {
++    .owner = THIS_MODULE,
++    .write = nac_trial_write,
++    .llseek = no_llseek,
++};
++static const struct file_operations nac_trial_status_fops = {
++    .owner = THIS_MODULE,
++    .read = nac_trial_read,
++    .llseek = default_llseek,
++};
++
++static void nac_trial_debugfs_init(void)
++{
++    struct dentry *dir;
++
++    dir = debugfs_create_dir("nac_core", NULL);
++    if (IS_ERR_OR_NULL(dir)) {
++        pr_warn("NAC Core: debugfs trial unavailable, no trial entry\n");
++        return;
++    }
++    if (IS_ERR_OR_NULL(debugfs_create_file("prestart_trial", 0200, dir,
++                                           NULL, &nac_trial_fops)) ||
++        IS_ERR_OR_NULL(debugfs_create_file("prestart_status", 0400, dir,
++                                           NULL, &nac_trial_status_fops))) {
++        debugfs_remove_recursive(dir);
++        pr_warn("NAC Core: trial debugfs incomplete, disabled\n");
++        return;
++    }
++    nac_trial_dir = dir;
++}
++
++static void nac_trial_debugfs_exit(void)
++{
++    debugfs_remove_recursive(nac_trial_dir);
++    nac_trial_dir = NULL;
++}
++#else
++static inline void nac_trial_debugfs_init(void) {}
++static inline void nac_trial_debugfs_exit(void) {}
++#endif
++#define NAC_CORE_BATCH_MAX 16
++
++static struct vframe_receiver_s nac_core_rx;
++static struct work_struct nac_core_work;
++static atomic_t nac_core_online = ATOMIC_INIT(0);
++static atomic_t nac_core_provider = ATOMIC_INIT(0);
++static atomic64_t nac_core_valid_tokens = ATOMIC64_INIT(0);
++static atomic64_t nac_core_rejected_tokens = ATOMIC64_INIT(0);
++static atomic64_t nac_core_native_puts = ATOMIC64_INIT(0);
++static atomic64_t nac_core_uvm_refs_acquired = ATOMIC64_INIT(0);
++static atomic64_t nac_core_uvm_refs_released = ATOMIC64_INIT(0);
++static atomic64_t nac_core_put_failures = ATOMIC64_INIT(0);
++static atomic64_t nac_core_preunreg_drains = ATOMIC64_INIT(0);
++
++static void nac_core_consume_work(struct work_struct *work)
++{
++    unsigned int count;
++
++    /* Called ONLY after the receiver gets routed the sole VFRAME stream.
++     * No second getter; borrow_token reads metadata while this receiver's
++     * own native GET is held, and vf_put is called exactly once below.
++     */
++    for (count = 0; count < NAC_CORE_BATCH_MAX; ++count) {
++        struct vframe_s *vf;
++        struct nac_core_token token;
++        struct dma_buf *uvm_dmabuf = NULL;
++        int ret;
++        int put_ret;
++
++        if (!atomic_read(&nac_core_online) ||
++            !atomic_read(&nac_core_provider))
++            return;
++        vf = vf_get(NAC_CORE_RX_NAME);
++        if (!vf)
++            return;
++
++        ret = vdin_nac_bridge_borrow_token(vf, &token);
++        if (!ret) {
++            uvm_dmabuf = nac_core_owner_get_uvm(&token);
++            if (IS_ERR(uvm_dmabuf)) {
++                ret = PTR_ERR(uvm_dmabuf);
++                uvm_dmabuf = NULL;
++            }
++        }
++        if (!ret && uvm_dmabuf && token.epoch && token.allocation_id &&
++            !token.producer_done && !token.gpu_read_allowed) {
++            /* The referenced UVM wrapper is held only while this native
++             * VFRAME lease is held. No CPU map, pixels, or GPU read. */
++            atomic64_inc(&nac_core_valid_tokens);
++            atomic64_inc(&nac_core_uvm_refs_acquired);
++        } else {
++            atomic64_inc(&nac_core_rejected_tokens);
++        }
++        put_ret = vf_put(vf, NAC_CORE_RX_NAME);
++        if (put_ret) {
++            atomic64_inc(&nac_core_put_failures);
++            /* Fail closed: retain any acquired UVM file reference rather
++             * than release it while the native VFRAME return failed. */
++            pr_err_ratelimited("NAC Core vf_put failed rc=%d; UVM ref retained\n",
++                               put_ret);
++            return;
++        }
++        atomic64_inc(&nac_core_native_puts);
++        if (uvm_dmabuf) {
++            dma_buf_put(uvm_dmabuf);
++            atomic64_inc(&nac_core_uvm_refs_released);
++        }
++    }
++    /* The provider will emit the next READY event for the next burst.
++     * Do NOT start an unbounded polling loop or spin on vf_peek(). */
++}
++
++static int nac_core_receiver_event(int type, void *data, void *private_data)
++{
++    if (!atomic_read(&nac_core_online))
++        return 0;
++    switch (type) {
++    case VFRAME_EVENT_PROVIDER_REG:
++        atomic_set(&nac_core_provider, 1);
++        schedule_work(&nac_core_work);
++        break;
++    case VFRAME_EVENT_PROVIDER_VFRAME_READY:
++        if (atomic_read(&nac_core_provider))
++            schedule_work(&nac_core_work);
++        break;
++    case VFRAME_EVENT_PROVIDER_LIGHT_UNREG:
++        atomic_set(&nac_core_provider, 0);
++        cancel_work_sync(&nac_core_work);
++        atomic64_inc(&nac_core_preunreg_drains);
++        break;
++    case VFRAME_EVENT_PROVIDER_UNREG:
++        atomic_set(&nac_core_provider, 0);
++        cancel_work_sync(&nac_core_work);
++        break;
++    default:
++        break;
++    }
++    return 0;
++}
++
++static const struct vframe_receiver_op_s nac_core_ops = {
++    .event_cb = nac_core_receiver_event,
++};
++
++static int __init nac_core_init(void)
++{
++    int ret;
++
++    INIT_WORK(&nac_core_work, nac_core_consume_work);
++    atomic_set(&nac_core_provider, 0);
++    atomic_set(&nac_core_online, 1);
++    vf_receiver_init(&nac_core_rx, NAC_CORE_RX_NAME,
++                     &nac_core_ops, &nac_core_rx);
++    ret = vf_reg_receiver(&nac_core_rx);
++    if (ret) {
++        atomic_set(&nac_core_online, 0);
++        cancel_work_sync(&nac_core_work);
++        return ret;
++    }
++    nac_trial_debugfs_init();
++    pr_info("NAC Core VFM receiver registered (no route, no source reads)\n");
++    return 0;
++}
++
++#ifdef MODULE
++static void __exit nac_core_exit(void)
++{
++    atomic_set(&nac_core_online, 0);
++    atomic_set(&nac_core_provider, 0);
++    cancel_work_sync(&nac_core_work);
++    vf_unreg_receiver(&nac_core_rx);
++    nac_trial_debugfs_exit();
++    pr_info("NAC Core receiver unregistered tokens=%lld rejected=%lld native_puts=%lld\n",
++            (long long)atomic64_read(&nac_core_valid_tokens),
++            (long long)atomic64_read(&nac_core_rejected_tokens),
++            (long long)atomic64_read(&nac_core_native_puts));
++    pr_info("NAC Core UVM refs acquired=%lld released=%lld put_failures=%lld preunreg_drains=%lld\n",
++            (long long)atomic64_read(&nac_core_uvm_refs_acquired),
++            (long long)atomic64_read(&nac_core_uvm_refs_released),
++            (long long)atomic64_read(&nac_core_put_failures),
++            (long long)atomic64_read(&nac_core_preunreg_drains));
++}
++module_exit(nac_core_exit);
++#endif
++module_init(nac_core_init);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("NAC independent VFM receiver; metadata-only one-get one-put");
++MODULE_AUTHOR("NAC Core");
+--- a/common_drivers/drivers/media/Kconfig
++++ b/common_drivers/drivers/media/Kconfig
+@@ -95,5 +95,9 @@
+ source "$(COMMON_DRIVERS_DIR)/drivers/media/di_v4l/Kconfig"
+ source "$(COMMON_DRIVERS_DIR)/drivers/media/di_mini/Kconfig"
+ endif
++
++# A12B140N: keep this configuration restricted to the verified CE built-in
++# media/VDIN/CodecMM/UVM composition. No source-frame read or route here.
++source "$(COMMON_DRIVERS_DIR)/drivers/media/nac_core/Kconfig"
+ endmenu
+ 
+--- a/common_drivers/drivers/media/Makefile
++++ b/common_drivers/drivers/media/Makefile
+@@ -24,3 +24,8 @@
+ include $(COMMON_DRIVERS_DIR)/drivers/media/di_v4l/Makefile
+ include $(COMMON_DRIVERS_DIR)/drivers/media/di_mini/Makefile
+ obj-$(CONFIG_AMLOGIC_VIDEO_CAPTURE)	+= camera/
++
++# A12B140N: integrate NAC's one and only owner and receiver into the
++# existing built-in aml_media composite, never a second loadable module.
++$(MEDIA_MODULE_NAME)-$(CONFIG_AMLOGIC_NAC_CORE) += nac_core/nac_core_owner.o
++$(MEDIA_MODULE_NAME)-$(CONFIG_AMLOGIC_NAC_CORE) += nac_core/nac_core_receiver.o
+--- /dev/null
++++ b/common_drivers/drivers/media/nac_core/Kconfig
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: GPL-2.0
++config AMLOGIC_NAC_CORE
++    bool "NAC Core sole backing owner and VFRAME receiver (build-only)"
++    depends on AMLOGIC_MEDIA_MODULE = y
++    depends on AMLOGIC_MEDIA_VDIN = y
++    depends on AMLOGIC_MEDIA_CODEC_MM = y
++    depends on AMLOGIC_UVM_CORE = y
++    depends on AMLOGIC_UVM_ALLOCATOR = y
++    depends on CMA && DMA_SHARED_BUFFER
++    default n
++    help
++      Compile the existing NAC Core DMA-BUF owner and one native VFRAME
++      receiver into the built-in aml_media composite. No automatic owner
++      allocation, HDMI routing, native-frame or GPU reads are enabled.
+--- /dev/null
++++ b/common_drivers/drivers/media/nac_core/nac_core_token.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef NAC_CORE_TOKEN_ABI_H
++#define NAC_CORE_TOKEN_ABI_H
++#include <linux/types.h>
++/* Borrowed descriptor metadata ONLY. The VFRAME remains owned by the
++ * SINGLE native VFM receiver which called vf_get(). This token never
++ * grants DMA-BUF/GPU/CPU backing access, producer completion, or a fence.
++ */
++struct nac_core_token {
++    u64 epoch;
++    u64 allocation_id;
++    u32 slot_id;
++    u32 generation;
++    u32 frame_bytes;
++    u32 producer_done; /* always 0 until separately proven */
++    u32 gpu_read_allowed; /* always 0 */
++};
++struct vframe_s;
++struct dma_buf;
++int vdin_nac_bridge_borrow_token(const struct vframe_s *vf,
++                                  struct nac_core_token *out);
++#endif
+--- /dev/null
++++ b/common_drivers/drivers/media/vin/tvin/vdin/nac_core_token.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef NAC_CORE_TOKEN_ABI_H
++#define NAC_CORE_TOKEN_ABI_H
++#include <linux/types.h>
++/* Borrowed descriptor metadata ONLY. The VFRAME remains owned by the
++ * SINGLE native VFM receiver which called vf_get(). This token never
++ * grants DMA-BUF/GPU/CPU backing access, producer completion, or a fence.
++ */
++struct nac_core_token {
++    u64 epoch;
++    u64 allocation_id;
++    u32 slot_id;
++    u32 generation;
++    u32 frame_bytes;
++    u32 producer_done; /* always 0 until separately proven */
++    u32 gpu_read_allowed; /* always 0 */
++};
++struct vframe_s;
++struct dma_buf;
++int vdin_nac_bridge_borrow_token(const struct vframe_s *vf,
++                                  struct nac_core_token *out);
++#endif
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_canvas.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_canvas.c
+@@ -421,6 +421,89 @@
+ }
+ 
+ #ifdef CONFIG_CMA
++
++/*
++ * A12B96: non-owning VDIN0 pool path. The actual NAC owner registration,
++ * DMA-BUF attach/map and hardware handoff are deliberately NOT implemented
++ * here; with nac_ext_pool == NULL all original paths remain unchanged.
++ *
++ * A validated physical start address is NOT evidence of completed DMA writes.
++ */
++static unsigned int vdin_nac_ext_pool_prepare(struct vdin_dev_s *devp)
++{
++	const struct vdin_nac_ext_pool *pool = devp->nac_ext_pool;
++	u64 expected_bytes, dma_limit = DMA_BIT_MASK(36);
++	unsigned int stride, i, j;
++
++	if (!pool)
++		return 1;
++
++	if (devp->index != 0 || devp->dtdata->hw_ver != VDIN_HW_T7 ||
++	    devp->work_mode != VDIN_WORK_MD_NORMAL ||
++	    devp->canvas_config_mode != 2 || devp->canvas_align != 64 ||
++	    devp->afbce_valid || devp->double_wr ||
++	    devp->mem_type == VDIN_MEM_TYPE_SCT ||
++	    devp->secure_en || devp->mem_protected ||
++	    devp->h_active != 3840 || devp->v_active != 2160 ||
++	    devp->source_bitdepth != VDIN_COLOR_DEEPS_10BIT ||
++	    devp->full_pack != VDIN_422_FULL_PK_EN ||
++	    devp->format_convert != VDIN_FORMAT_CONVERT_YUV_YUV422 ||
++	    pool->num_slots != 10 || pool->num_slots > VDIN_CANVAS_MAX_CNT ||
++	    pool->num_slots > max_buf_num ||
++	    pool->epoch == 0 || pool->height != devp->v_active) {
++		pr_err("vdin0: NAC external pool rejected: format or mode\n");
++		return 1;
++	}
++
++	stride = roundup((devp->h_active * 5) / 2, devp->canvas_align);
++	expected_bytes = PAGE_ALIGN((u64)stride * devp->v_active);
++	if (pool->stride_bytes != stride ||
++	    pool->frame_bytes < expected_bytes ||
++	    pool->frame_bytes % PAGE_SIZE != 0) {
++		pr_err("vdin0: NAC external pool rejected: stride/size\n");
++		return 1;
++	}
++
++	for (i = 0; i < pool->num_slots; ++i) {
++		const struct vdin_nac_ext_slot *slot = &pool->slots[i];
++		u64 start = (u64)slot->mif_paddr;
++
++		if (!start || !slot->allocation_id || !slot->generation ||
++		    (start & (devp->canvas_align - 1)) ||
++		    slot->mapped_bytes < pool->frame_bytes ||
++		    pool->frame_bytes - 1 > dma_limit ||
++		    start > dma_limit - (pool->frame_bytes - 1)) {
++			pr_err("vdin0: NAC external slot %u invalid\n", i);
++			return 1;
++		}
++		for (j = 0; j < i; ++j) {
++			const struct vdin_nac_ext_slot *other = &pool->slots[j];
++			u64 ostart = (u64)other->mif_paddr;
++
++			if ((start < ostart + pool->frame_bytes) &&
++			    (ostart < start + pool->frame_bytes)) {
++				pr_err("vdin0: overlapping NAC slots %u/%u\n", j, i);
++				return 1;
++			}
++		}
++	}
++
++	/* Consume a non-owning VDIN view only. Never claim contiguous mmap. */
++	for (i = 0; i < pool->num_slots; ++i)
++		devp->vf_mem_start[i] = (unsigned long)pool->slots[i].mif_paddr;
++	for (; i < VDIN_CANVAS_MAX_CNT; ++i)
++		devp->vf_mem_start[i] = 0;
++	devp->vf_mem_max_cnt = pool->num_slots;
++	devp->canvas_max_num = pool->num_slots;
++	devp->vf_mem_size = expected_bytes;
++	devp->vf_mem_size_small = 0;
++	devp->frame_size = pool->frame_bytes;
++	devp->mem_start = 0;
++	devp->mem_size = 0;
++	devp->cma_mem_alloc = 1; /* driver bookkeeping only: NOT an owned allocation */
++	return 0;
++}
++
+ /* need to be static for pointer use in codec_mm */
+ static char vdin_name[6];
+ 
+@@ -437,6 +520,10 @@
+ 	unsigned int res = 0;
+ #endif
+ 	struct codec_mm_s *mem = NULL;
++
++	/* NAC backing is owned outside VDIN; no fallback to stock CMA. */
++	if (devp->nac_ext_pool)
++		return vdin_nac_ext_pool_prepare(devp);
+ 
+ 	if (devp->rdma_enable)
+ 		max_buffer_num++;
+@@ -709,12 +796,7 @@
+ 	}
+ 
+ 	if (devp->work_mode == VDIN_WORK_MD_V4L) {
+-		pr_info("Cube3V6H CMA_BYPASS vdin=%d count=%d vf_Y0=0x%lx vf_Y1=0x%lx vf_Y2=0x%lx\n",
+-			devp->index, devp->v4l2_req_buf_num,
+-			(unsigned long)devp->vf_mem_start[0],
+-			(unsigned long)devp->vf_mem_start[1],
+-			(unsigned long)devp->vf_mem_start[2]);
+-		max_buffer_num = devp->v4l2_req_buf_num;
++		max_buffer_num       = devp->v4l2_req_buf_num;
+ 		devp->canvas_max_num = devp->v4l2_req_buf_num;
+ 		devp->vf_mem_max_cnt  = devp->v4l2_req_buf_num;
+ 		pr_info("%s vdin%d max_buffer_num = %d!\n", __func__,
+@@ -921,6 +1003,20 @@
+ 	vdin_name[0] = '\0';
+ 	unsigned int i;
+ 
++	if (devp->nac_ext_pool) {
++		/* Stop path only retires VDIN's view. External owner must not
++		 * unmap or free backing on the strength of this return: RDMA
++		 * and DDR retirement are not proven by vdin_cma_release().
++		 */
++		memset(devp->vf_mem_start, 0, sizeof(devp->vf_mem_start));
++		devp->mem_start = 0;
++		devp->mem_size = 0;
++		devp->cma_mem_alloc = 0;
++		devp->vf_mem_max_cnt = 0;
++		devp->canvas_max_num = 0;
++		return;
++	}
++
+ 	if (devp->cma_config_en == 0 || devp->cma_mem_alloc == 0) {
+ 		if (devp->work_mode == VDIN_WORK_MD_V4L)
+ 			pr_err("vdin%d %s v4l2 mode do not need do this (%d,%d)!!!\n",

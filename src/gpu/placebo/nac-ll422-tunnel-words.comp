@@ -1,0 +1,22 @@
+// Six logical bytes per pair always span two RGBA words. VDIN reverses
+// the eight bytes in each 64-bit group, including the order of the words.
+layout(local_size_x=16, local_size_y=8) in;
+uniform highp sampler2D carrier;
+layout(rgba16ui, binding=0) writeonly uniform highp uimage2D decoded;
+
+uvec4 word(int index, int row)
+{
+    return uvec4(round(texelFetch(carrier, ivec2(index ^ 1, row), 0).abgr * 255.0));
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int index = (6 * p.x) >> 2;
+    uvec4 a = word(index, p.y);
+    uvec4 b = word(index + 1, p.y);
+    bool even = (p.x & 1) == 0;
+    uvec4 high = even ? uvec4(a.xy, a.w, b.x) : uvec4(a.zw, b.yz);
+    uvec2 low = even ? uvec2(a.z, b.y) : b.xw;
+    imageStore(decoded, p, (high << 4) | uvec4(low.x >> 4, low.x & 15u, low.y >> 4, low.y & 15u));
+}

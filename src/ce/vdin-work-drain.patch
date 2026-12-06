@@ -1,0 +1,152 @@
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.h
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.h
+@@ -1262,7 +1262,13 @@
+ 	u64 nac_bridge_balanced_put_count;
+ 	u64 nac_bridge_duplicate_get_count;
+ 	u64 nac_bridge_mismatched_put_count;
+-};
++	/* Serializes enqueue/rearm with the remove path (including IRQ context). */
++	spinlock_t async_lock;
++	bool async_enabled;
++};
++
++void vdin_queue_work(struct vdin_dev_s *devp, struct delayed_work *work,
++		     unsigned long delay);
+ 
+ extern unsigned int max_ignore_frame_cnt;
+ extern unsigned int skip_frame_debug;
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -656,6 +656,27 @@
+ }
+ __setup("video_reverse=", vdin_get_video_reverse);
+ 
++void vdin_queue_work(struct vdin_dev_s *devp, struct delayed_work *work,
++		     unsigned long delay)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&devp->async_lock, flags);
++	if (devp->async_enabled)
++		schedule_delayed_work(work, delay);
++	spin_unlock_irqrestore(&devp->async_lock, flags);
++}
++
++static void vdin_arm_sm_timer(struct vdin_dev_s *devp)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&devp->async_lock, flags);
++	if (devp->async_enabled)
++		mod_timer(&devp->timer, jiffies + VDIN_PUT_INTERVAL);
++	spin_unlock_irqrestore(&devp->async_lock, flags);
++}
++
+ static void vdin_timer_func(struct timer_list *t)
+ {
+ 	/*struct vdin_dev_s *devp = (struct vdin_dev_s *)arg;*/
+@@ -663,9 +684,7 @@
+ 
+ 	/* state machine routine */
+ 	tvin_smr(devp);
+-	/* add timer */
+-	devp->timer.expires = jiffies + VDIN_PUT_INTERVAL;
+-	add_timer(&devp->timer);
++	vdin_arm_sm_timer(devp);
+ }
+ 
+ /* A12B123I: PASSIVE in-place descriptor bridge. No second vf_get,
+@@ -1087,11 +1106,7 @@
+ 	if (IS_HDMI_SRC(port) || IS_TVAFE_SRC(port)) {
+ 		/* init vdin state machine */
+ 		tvin_smr_init(devp->index);
+-		/* for 5.4 init_timer(&devp->timer);*/
+-		/*devp->timer.data = (ulong)devp;*/
+-		devp->timer.function = vdin_timer_func;
+-		devp->timer.expires = jiffies + VDIN_PUT_INTERVAL;
+-		add_timer(&devp->timer);
++		vdin_arm_sm_timer(devp);
+ 	}
+ 	devp->flags |= VDIN_FLAG_DEC_OPENED;
+ 
+@@ -4029,7 +4044,7 @@
+ 			/* prepare for dolby vision metadata addr */
+ 			devp->dv.dv_cur_index = devp->last_wr_vfe->vf.index;
+ 			devp->dv.dv_next_index = devp->curr_wr_vfe->vf.index;
+-			schedule_delayed_work(&devp->dv.dv_dwork,
++			vdin_queue_work(devp, &devp->dv.dv_dwork,
+ 				dv_work_dolby);
+ 		} else if (vdin_dv_is_visf_data(devp)) {
+ 			vdin_dolby_buffer_update(devp,
+@@ -4095,7 +4110,7 @@
+ 		} else {
+ 			vlock_delay_jiffies = msecs_to_jiffies(5);
+ 		}
+-		schedule_delayed_work(&devp->vlock_dwork, vlock_delay_jiffies);
++		vdin_queue_work(devp, &devp->vlock_dwork, vlock_delay_jiffies);
+ 	}
+ 
+ 	/* ignore the unstable signal */
+@@ -4383,7 +4398,7 @@
+ 			/* prepare for dolby vision metadata addr */
+ 			devp->dv.dv_cur_index = curr_wr_vfe->vf.index;
+ 			devp->dv.dv_next_index = next_wr_vfe->vf.index;
+-			schedule_delayed_work(&devp->dv.dv_dwork,
++			vdin_queue_work(devp, &devp->dv.dv_dwork,
+ 					      dv_work_dolby);
+ 		} else if (vdin_dv_is_visf_data(devp)) {
+ 			vdin_dolby_buffer_update(devp, curr_wr_vfe->vf.index);
+@@ -7103,6 +7118,8 @@
+ 			devp->hw_core = VDIN_HW_CORE_LITE;
+ 	}
+ 
++	spin_lock_init(&devp->async_lock);
++	timer_setup(&devp->timer, vdin_timer_func, 0);
+ 	vdin_devp[devp->index] = devp;
+ 
+ 	/* t7 three screen display RDMA not enough remove vdin1 rdma */
+@@ -7459,6 +7476,9 @@
+ 	/*vdin_extcon_register(pdev, devp);*/
+ 	/*init queue*/
+ 	init_waitqueue_head(&devp->queue);
++	spin_lock_irq(&devp->async_lock);
++	devp->async_enabled = true;
++	spin_unlock_irq(&devp->async_lock);
+ 
+ #ifndef CONFIG_AMLOGIC_ZAPPER_CUT
+ #ifndef T3X_PXP_BRINGUP
+@@ -7505,7 +7525,7 @@
+  */
+ static int vdin_drv_remove(struct platform_device *pdev)
+ {
+-	int ret;
++	unsigned long flags;
+ 	struct vdin_dev_s *devp;
+ 
+ 	devp = platform_get_drvdata(pdev);
+@@ -7530,8 +7550,16 @@
+ 		vout_unregister_client(&vdin_get_vinfo_notifier);
+ 		#endif
+ 	}
+-	ret = cancel_delayed_work(&devp->vlock_dwork);
+-	ret = cancel_delayed_work(&devp->event_dwork);
++	/* Close admission before waiting. No callback needs async_lock held
++	 * by the remover while it finishes.
++	 */
++	spin_lock_irqsave(&devp->async_lock, flags);
++	devp->async_enabled = false;
++	spin_unlock_irqrestore(&devp->async_lock, flags);
++	del_timer_sync(&devp->timer);
++	cancel_delayed_work_sync(&devp->dv.dv_dwork);
++	cancel_delayed_work_sync(&devp->vlock_dwork);
++	cancel_delayed_work_sync(&devp->event_dwork);
+ #ifdef CONFIG_AMLOGIC_MEDIA_RDMA
+ 	if (!devp->rdma_not_register)
+ 		rdma_unregister(devp->rdma_handle);
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_sm.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_sm.c
+@@ -1264,3 +1264,3 @@
+ 	if (devp->dbg_v4l_no_vdin_event == 0)
+-		schedule_delayed_work(&devp->event_dwork, 0);
++		vdin_queue_work(devp, &devp->event_dwork, 0);
+ }

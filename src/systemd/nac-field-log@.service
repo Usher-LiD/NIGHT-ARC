@@ -1,0 +1,17 @@
+[Unit]
+Description=NIGHT ARC field diagnostics
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/bin/python3 -Bu /storage/nac-file-owner/%i/field_log.py
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=nac-field-log
+RuntimeDirectoryMode=0700
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

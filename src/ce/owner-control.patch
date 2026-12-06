@@ -1,0 +1,47 @@
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -495,18 +495,30 @@
+ {
+     struct vdin_dev_s *devp = dev_get_drvdata(dev);
+     bool arm;
++    u64 requested_epoch = 0;
+     int ret = 0;
+ 
+     if (sysfs_streq(buf, "arm"))
+         arm = true;
+     else if (sysfs_streq(buf, "disarm"))
+         arm = false;
++    else if (!strncmp(buf, "arm ", 4) || !strncmp(buf, "disarm ", 7)) {
++        arm = buf[0] == 'a';
++        ret = kstrtou64(buf + (arm ? 4 : 7), 10, &requested_epoch);
++        if (ret || !requested_epoch)
++            return ret ? ret : -EINVAL;
++    }
+     else
+         return -EINVAL;
+     if (!devp || devp->index != 0 || !devp->dtdata ||
+         devp->dtdata->hw_ver != VDIN_HW_T7)
+         return -ENODEV;
+     mutex_lock(&devp->fe_lock);
++    if (requested_epoch && (!devp->nac_ext_pool ||
++                            requested_epoch != devp->nac_ext_pool->epoch)) {
++        ret = -ESTALE;
++        goto out;
++    }
+     if (devp->flags & (VDIN_FLAG_DEC_STARTED | VDIN_FLAG_DEC_OPENED)) {
+         ret = -EBUSY;
+         goto out;
+@@ -7548,12 +7560,12 @@
+ 	vdin_debugfs_exit(devp);/*2018-07-18 add debugfs*/
+ 	vf_pool_free(devp->vfp);
+ 	vdin_rm_dev_class_files(devp->dev);
++	dev_set_drvdata(devp->dev, NULL);
+ 	vdin_delete_device(devp->index);
+ 	cdev_del(&devp->cdev);
+ 	vdin_devp[devp->index] = NULL;
+ 
+ 	/* free drvdata */
+-	dev_set_drvdata(devp->dev, NULL);
+ 	platform_set_drvdata(pdev, NULL);
+ 	kfree(devp);
+ 	pr_info("%s: driver removed ok\n", __func__);

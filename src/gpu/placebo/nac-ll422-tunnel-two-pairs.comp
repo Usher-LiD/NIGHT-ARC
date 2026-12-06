@@ -1,0 +1,23 @@
+// Twelve logical carrier bytes contain two 4:2:2 pairs and occupy three words.
+layout(local_size_x=16, local_size_y=8) in;
+uniform highp sampler2D carrier;
+layout(rgba16ui, binding=0) writeonly uniform highp uimage2D decoded;
+
+uvec4 word(int index, int row)
+{
+    return uvec4(round(texelFetch(carrier, ivec2(index ^ 1, row), 0).abgr * 255.0));
+}
+
+uvec4 codes(uvec4 high, uvec2 low)
+{
+    return (high << 4) | uvec4(low.x >> 4, low.x & 15u, low.y >> 4, low.y & 15u);
+}
+
+void main()
+{
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    int start=3*p.x;
+    uvec4 a=word(start,p.y), b=word(start+1,p.y), c=word(start+2,p.y);
+    imageStore(decoded,ivec2(2*p.x,p.y),codes(uvec4(a.xy,a.w,b.x),uvec2(a.z,b.y)));
+    imageStore(decoded,ivec2(2*p.x+1,p.y),codes(uvec4(b.zw,c.yz),c.xw));
+}

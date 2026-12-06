@@ -1,0 +1,261 @@
+'use strict';
+const el=id=>document.getElementById(id);
+const titles={status:'当前状态',picture:'画面处理',system:'系统设置'};
+let tab='status', section='网络';
+let state=null, system=null, pending=null, busy=false, refreshId=0, systemAt=0;
+async function api(path,body){
+  const options={headers:{},cache:'no-store'};
+  if(body){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body)}
+  const response=await fetch('/api/'+path,options);
+  const data=await response.json();if(!response.ok)throw Error(data.error||'设备没有响应');return data;
+}
+let locale='zh-CN', catalog={}, phrases=null;
+function tr(s){
+  if(locale!=='en'||typeof s!=='string'||!phrases)return s;
+  return catalog[s]??s.replace(phrases,m=>catalog[m]);
+}
+const fixed=[];
+const walker=document.createTreeWalker(document.documentElement,NodeFilter.SHOW_TEXT);
+while(walker.nextNode()){
+  const n=walker.currentNode;
+  if(n.parentElement.tagName!=='SCRIPT'&&/[一-龥]/.test(n.data))fixed.push([n,n.data]);
+}
+const aria=[...document.querySelectorAll('[aria-label]')].map(n=>[n,n.getAttribute('aria-label')]);
+function applyLanguage(next){
+  const changed=locale!==next;
+  locale=next;document.documentElement.lang=locale;
+  for(const [node,source] of fixed)node.data=tr(source);
+  for(const [node,source] of aria)node.setAttribute('aria-label',tr(source));
+  for(const b of el('sysnav').children)b.textContent=tr(b.dataset.section);
+  label('title',titles[tab]);
+  if(changed){message('');systemAt=0}
+  return changed;
+}
+function message(s){el('notice').textContent=tr(s)}
+el('incidentMark').onclick=async()=>{
+  const b=el('incidentMark');b.disabled=true;
+  try{
+    const r=await api('action',{action:'diagnostic-mark',value:el('incidentNote').value,clientTime:new Date().toISOString()});
+    el('incidentReceipt').textContent=tr('问题编号')+' '+r.id+' · '+new Date(r.utc).toLocaleTimeString(locale)+(r.recording?'':' · '+tr('后台记录暂不可用'));
+    el('incidentNote').value='';
+  }catch(e){el('incidentReceipt').textContent=e.message}
+  finally{b.disabled=false}
+};
+el('diagnosticDownload').onclick=async()=>{
+  const b=el('diagnosticDownload');b.disabled=true;
+  try{
+    const r=await fetch('/api/diagnostics/download',{cache:'no-store'});
+    if(!r.ok)throw Error((await r.json()).error||r.statusText);
+    const url=URL.createObjectURL(await r.blob()),a=document.createElement('a');
+    a.href=url;a.download=r.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1]||'NAC-diagnostics.zip';
+    a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
+  }catch(e){el('incidentReceipt').textContent=e.message}
+  finally{b.disabled=false}
+};
+function label(id,s){el(id).textContent=tr(s)||'—'}
+function button(name,click){const b=document.createElement('button');b.textContent=tr(name);b.onclick=click;return b}
+function row(name,value,...actions){
+  const r=document.createElement('div'),info=document.createElement('div'),h=document.createElement('h3'),p=document.createElement('p'),buttons=document.createElement('div');
+  r.className='row';buttons.className='actions';h.textContent=tr(name);p.textContent=tr(value);info.append(h,p);buttons.append(...actions);r.append(info,buttons);el('sysbody').append(r);return h;
+}
+function ask(title,text,fn,password=false,deviceName=''){
+  pending=fn;el('modalTitle').textContent=tr(title)+(deviceName?' '+deviceName:'');label('modalText',text);el('passLabel').hidden=!password;el('pass').value='';el('modal').returnValue='';el('modal').showModal();
+}
+el('modal').onclose=()=>{const f=pending,p=el('pass').value;pending=null;el('pass').value='';if(el('modal').returnValue==='ok'&&f)f(p)};
+async function action(name,value,extra={}){
+  if(busy)return;busy=true;refreshId++;el('console').inert=true;message('正在执行…');
+  try{const result=await api('action',{action:name,value,...extra});message(result.message||'操作已提交');systemAt=0}
+  catch(e){message(e.message)}
+  finally{busy=false;el('console').inert=false;await refresh()}
+}
+function navigate(name){tab=name;message('');for(const k in titles)el(k).hidden=k!==tab;
+  document.querySelectorAll('nav button').forEach(b=>{if(b.dataset.tab===tab)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
+  label('title',titles[tab]);if(state)draw();refresh();
+}
+document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>navigate(b.dataset.tab));
+for(const name of ['网络','连接','蓝牙','服务','语言','重启']){
+  const b=button(name,()=>{section=name;systemAt=0;drawSystem();refresh()});b.dataset.section=name;el('sysnav').append(b);
+}
+function drawSystem(){
+  for(const b of el('sysnav').children)b.setAttribute('aria-pressed',String(b.dataset.section===section));
+  el('sysbody').replaceChildren();
+  if(section==='语言'){
+    for(const [code,name] of [['zh-CN','简体中文'],['en','English']]){
+      const b=button(name,()=>action('language',code));b.setAttribute('aria-pressed',String(code===locale));
+      el('sysbody').append(b);
+    }
+    return;
+  }
+  if(!system){row('读取设备设置','正在连接…');return}
+  const flip=(key,title,on)=>button(on?'关闭':'开启',()=>ask(title,'操作可能中断当前连接。',()=>action(key,!on)));
+  if(section==='网络'){
+    for(const [key,name] of [['wifi','Wi-Fi'],['ethernet','有线网络']])if(key in system.technologies)row(name,system.technologies[key]?'开启':'关闭',flip(key,name,system.technologies[key]));
+    row('本机地址',(system.addresses.match(/inet [\d.]+/g)||[]).map(x=>x.slice(5)).join(' · '));
+  }else if(section==='连接'){
+    row('可用网络','',button('扫描 Wi-Fi',()=>action('scan-wifi')));
+    for(const [name,id,active,known] of system.networks)row(name,active?'已连接':known?'已保存':'可连接',
+      button(active?'断开':'连接',()=>ask(active?'断开网络':'连接网络','网络变更后可能需要用新地址重新打开控制台。',
+        p=>action(active?'disconnect-wifi':'connect-wifi',id,{password:p}),!active&&!known&&id.startsWith('wifi_')&&!id.endsWith('_none'),active?'':name))).textContent=name;
+  }else if(section==='蓝牙'){
+    row('蓝牙电源',system.bluetooth?'开启':'关闭',flip('bluetooth','蓝牙电源',system.bluetooth));
+    if(system.bluetooth)row('附近设备','让遥控器进入配对模式后扫描',button('扫描设备',()=>action('scan-bt')));
+    for(const [id,name] of system.devices)row(name,id,button('管理',async()=>{
+      try{const info=await api('action',{action:'bt-info',value:id});
+        el('sysbody').replaceChildren();row(name,info.connected?'已连接':info.paired?'已配对':'未配对',
+          button(info.connected?'断开':info.paired?'重新连接':'配对并连接',()=>action(info.connected?'disconnect-bt':info.paired?'connect-bt':'pair',id)),
+          button('移除',()=>ask('移除','下次需要重新配对。',()=>action('remove-bt',id),false,name)),button('返回',drawSystem)).textContent=name;
+      }catch(e){message(e.message)}
+    })).textContent=name;
+  }else if(section==='服务')row('SSH',system.ssh?'开启':'关闭',flip('ssh','更改 SSH 服务',system.ssh));
+  else row('重启 NIGHT ARC','整机重启将暂时中断 HDMI 和网页连接。',button('重启设备',()=>ask('重启 NIGHT ARC？','确认后设备将立即重启。',()=>action('reboot'))));
+}
+const edidControls=[...document.querySelectorAll('button[data-edid]')];
+function drawEdidTest(test){
+  const phase=test?.phase, active=phase==='on'?test.profile:null;
+  for(const key of ['hdr10','hdr10plus']){
+    const item=test?.[key],b=el(key);
+    b.disabled=item?.capability!=='available';
+    b.setAttribute('aria-checked',String(!!item?.enabled));
+    label(key,item?.enabled?'开启':'关闭');
+    label(key+'State',item?.capability==='native'?'显示设备已支持':item?.capability==='available'?
+          (item.enabled?(key==='hdr10plus'?'向播放器声明 HDR10+ 及基础 HDR10':'向播放器声明基础 HDR10'):
+          (key==='hdr10'&&test?.hdr10plus?.enabled?'由 HDR10+ 注入同时声明':'跟随显示设备')):'等待EDID');
+  }
+  for(const b of edidControls){
+    const mode=b.dataset.edid;
+    if(mode==='ll422'){
+      b.disabled=active!==mode && (phase!=='off'||test?.manual422!=='available');
+    }else{
+      b.disabled=!['on','recover'].includes(phase)&&!test?.hdr10?.enabled&&!test?.hdr10plus?.enabled;
+    }
+    if(mode!=='off')b.setAttribute('aria-pressed',String(mode===active));
+  }
+  const reason={native:'已声明 LLDV 4:2:2 12-bit · 峰值约 9,434 nit',
+    available:'注入目标：LLDV 4:2:2 12-bit · 峰值约 9,434 nit',unknown:'等待识别显示设备和输入口 EDID'};
+  label('dvEdidState',phase==='on'?(active==='ll422'?'已开启 · 峰值约 9,434 nit · 两档 EDID 已回读':'旧测试档已开启，请先恢复原 EDID'):phase==='recover'?'有未完成的切换，请恢复原设置':phase==='off'?reason[test.manual422]||reason.unknown:'等待设备');
+  el('dvRx').hidden=!test?.rx;
+  if(test?.rx)el('dvRx').textContent=tr('HDMI IN 实收')+' · '+tr(test.rx);
+}
+function temperature(value){
+  return Number.isFinite(value)?value+'°C':'—';
+}
+function drawUsage(usage){
+  const gib=k=>Number.isFinite(usage?.[k])?(usage[k]/1048576).toFixed(2):'—';
+  el('cpuLabel').textContent=`CPU (A73 ${temperature(usage?.a73_c)} / A53 ${temperature(usage?.a53_c)})`;
+  el('gpuLabel').textContent=`GPU (${temperature(usage?.gpu_c)})`;
+  el('memoryLabel').textContent=`${tr('内存')} (${gib('memory_available_kib')} / ${gib('memory_total_kib')} GiB)`;
+  for(const key of ['cpu','gpu','memory']){
+    const meter=el(key+'Meter'),v=usage?.[key];
+    meter.value=Number.isFinite(v)?v:0;
+    meter.hidden=!Number.isFinite(v);
+    el(key+'Value').textContent=Number.isFinite(v)?v+'%':'—';
+  }
+}
+function draw(){
+  label('recorderState',state.diagnosticsRecording?'正在记录':'后台记录暂不可用');
+  const s=state, sig=s.signal;label('inTiming',sig['HDMI 输入']);label('outTiming',sig['HDMI 输出']);
+  el('cecLipSync').checked=s.cecLipSync===true;el('cecLipSync').disabled=typeof s.cecLipSync!=='boolean';
+  label('cecLipSyncStatus',s.cecLipSyncStatus);
+  el('tvOsd').checked=s.panelVisible===true;el('tvOsd').disabled=typeof s.panelVisible!=='boolean';
+  drawEdidTest(s.dvEdid);
+  label('inFormat',[sig['输入格式'],sig['输入色域']].filter(Boolean).join(' · '));label('outFormat',[sig['输出格式'],sig['输出色域']].filter(Boolean).join(' · '));
+  label('route',s.route==='81³ 映射'?'逐帧映射':s.route);label('processInfo',sig['输入分流']);
+  el('edid').replaceChildren();for(const [k,v] of Object.entries(s.edid)){const r=document.createElement('div'),a=document.createElement('dt'),b=document.createElement('dd');a.textContent=tr(k==='末端设备'?'显示设备':k);b.textContent=k==='末端设备'?v:tr(v);r.append(a,b);el('edid').append(r)}
+  el('picture').querySelector('.grid>.panel:nth-child(2)>p').textContent=s.edid['末端设备']||tr('等待 EDID');
+  for(const key of ['lldv_depth','sdr_gamut']){
+    const control=el(key);
+    control.disabled=!s.screen||!s.options[key];
+    if(document.activeElement!==control||control.disabled)control.value=s.values[key]||'auto';
+  }
+  label('summaryCal','幕面亮度峰值 '+(s.values.peak?s.values.peak+' cd/m²':'未标定')+'　·　幕面黑位亮度 '+(s.values.black?s.values.black+' cd/m²':'未标定'));
+  label('lan',s.lan);
+  drawUsage(s.usage);
+  const mapped=s.route==='81³ 映射';el('map').disabled=!s.ready;el('bypass').disabled=!s.requested&&!mapped;
+  el('map').setAttribute('aria-pressed',String(mapped));el('bypass').setAttribute('aria-pressed',String(!mapped&&s.route.includes('直通')));
+  el('mapHint').textContent=tr(s.requested&&!mapped&&s.ready?'已请求映射，等待实际送显':s.ready?'':'当前未就绪，保持设备原有输出策略。');
+  for(const k of ['curve','gamma','peak','black']){
+    const key=k==='curve'?s.curveKey:k;
+    const select=el(k),available=s.options[key];
+    if(k==='curve')select.dataset.action=key;
+    const entries=k==='curve'?Object.entries(available||{}):Array.from(available||[],v=>[v,v]);
+    const calibration=k==='peak'||k==='black';
+    const items=entries.map(([v,n])=>[v,k==='curve'&&curves[n]?n+' · '+curves[n][0]:n+(calibration?' cd/m²':'')]);
+    if(k!=='curve'||!available)items.unshift(['',available?(calibration?'未标定（引擎默认）':'默认'):'当前观影版未接入']);
+    const stamp=locale+JSON.stringify(items);if(select.dataset.stamp!==stamp){select.replaceChildren(...items.map(([v,n])=>new Option(tr(n),v)));select.options[0].disabled=!calibration&&!items[0][0];select.dataset.stamp=stamp}
+    if(document.activeElement!==select||select.disabled)select.value=s.values[key]||'';
+    select.disabled=!available||!s.screen;
+  }
+  const selected=s.values[s.curveKey],name=s.options.curve?.[selected];
+  el('curveHelp').textContent=selected==='source'
+    ?tr('没有有效的 HDR10+ 片源曲线时使用')+' '+s.options.curve[s.values.ordinary_curve]
+    :tr(curves[name]?.[1]||'曲线和 Gamma 由支持它们的映射引擎提供。');
+}
+for(const k of ['curve','gamma','peak','black','lldv_depth','sdr_gamut'])el(k).onchange=()=>{const v=el(k).value;el(k).blur();action(el(k).dataset.action||k,v,{screen:state.screen})};
+el('map').onclick=()=>action('mapping',true);el('bypass').onclick=()=>action('mapping',false);
+el('cecLipSync').onchange=()=>action('cec-lipsync',el('cecLipSync').checked);
+el('hdmiReset').onclick=()=>ask('重新握手？','画面会短暂中断。保留现有注入和网络设置。',()=>action('hdmi-rehandshake',true));
+for(const key of ['hdr10','hdr10plus'])el(key).onclick=()=>action(key,el(key).getAttribute('aria-checked')!=='true');
+for(const b of edidControls)b.onclick=()=>{
+  const mode=b.dataset.edid, restore=mode==='off'||(mode==='ll422'&&b.getAttribute('aria-pressed')==='true');
+  if(mode==='off'){
+    ask('清除手动注入？','关闭手动注入，HDR 声明跟随显示设备。',()=>action('restore-edid',true));
+    return;
+  }
+  ask(restore?'恢复测试前 EDID？':'向播放器声明 LLDV？',
+      restore?'关闭手动 LLDV 声明，保留 HDR 设置。':'HDMI 将重新握手。若显示设备不支持 DV，画面可能消失，仍可从本页恢复。',
+      ()=>action('dv-edid-test',restore?'off':mode), false, restore?'':b.textContent);
+};
+el('tvOsd').onchange=()=>{
+  const control=el('tvOsd'),requested=control.checked;
+  control.disabled=true;control.checked=state.panelVisible;
+  action('panel-visible',requested);
+};
+async function refresh(){
+  if(busy||document.hidden)return;
+  const id=++refreshId;
+  try{const s=await api('state');if(id!==refreshId)return;state=s;if(applyLanguage(s.language||'zh-CN')&&tab==='system')drawSystem();label('online','已连接 · '+location.hostname);draw();
+    if(tab==='system'&&Date.now()-systemAt>15000){const v=await api('system');if(id!==refreshId)return;system=v;systemAt=Date.now();drawSystem()}
+  }catch(e){
+    if(id!==refreshId)return;
+    label('online','连接中断');message(e.message);el('map').disabled=true;el('bypass').disabled=true;el('tvOsd').disabled=true;
+    drawEdidTest(null);
+    try{const result=await api('dv-edid');if(id===refreshId)drawEdidTest(result)}catch{}
+  }
+}
+async function poll(){await refresh();setTimeout(poll,5000)}
+async function pollUsage(){
+  try{
+    if(state&&tab==='status'&&!busy&&!document.hidden){
+      state.usage=await api('usage');
+      drawUsage(state.usage);
+    }
+  }catch{drawUsage(null)}
+  finally{setTimeout(pollUsage,1000)}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
+async function start(){
+  try{
+    const r=await fetch('/ui-english.json',{cache:'no-store'});
+    if(!r.ok)throw Error('Language catalog unavailable');
+    catalog={...await r.json(), 'DV 测试声明':'DV Test EDID','HDMI IN 实收':'HDMI Input Signal',
+      '现场诊断':'Field Diagnostics','现象（可选）':'Symptom (optional)','标记刚才的问题':'Mark Incident',
+      '下载诊断日志':'Download Diagnostic Log','问题编号':'Incident ID','后台记录暂不可用':'Background recording unavailable',
+      '正在记录':'Recording',
+      '向播放器声明 LLDV':'Advertise LLDV to the player','向播放器声明 LLDV？':'Advertise LLDV to the player?',
+      '恢复原 EDID':'Restore original EDID',
+      '已声明 LLDV 4:2:2 12-bit · 峰值约 9,434 nit':'Already advertised · LLDV 4:2:2 12-bit · Peak ≈ 9,434 nits',
+      '注入目标：LLDV 4:2:2 12-bit · 峰值约 9,434 nit':'Override target · LLDV 4:2:2 12-bit · Peak ≈ 9,434 nits',
+      '等待识别显示设备和输入口 EDID':'Waiting for display and HDMI input EDIDs',
+      '旧测试档已开启，请先恢复原 EDID':'Legacy test active. Restore the original EDID first.',
+      '显示设备已更换，请刷新':'Display changed. Refresh the page.',
+      '已开启 · 峰值约 9,434 nit · 两档 EDID 已回读':'Active · Peak ≈ 9,434 nits · Both EDID banks verified','使用原有声明':'Using original EDID','等待设备':'Waiting for device',
+      '开启测试':'Enable test','恢复测试前 EDID':'Restore original EDID','有未完成的切换，请恢复原设置':'Incomplete change. Restore the original EDID.',
+      '启用 DV 测试声明？':'Enable DV test EDID?','恢复测试前 EDID？':'Restore original EDID?',
+      'HDMI 将重新握手。若显示设备不支持 DV，画面可能消失，仍可从本页恢复。':'HDMI will reconnect. If the display cannot show DV, use this page to restore the picture.',
+      '恢复 HDMI IN 两档原始声明并重新握手。':'Restore both original HDMI input EDIDs and reconnect.'};
+    const escape=s=>Array.from(s,c=>'^$.*+?()[]{}|'.includes(c)||c===String.fromCharCode(92)?String.fromCharCode(92)+c:c).join('');
+    phrases=new RegExp(Object.keys(catalog).sort((a,b)=>b.length-a.length).map(escape).join('|'),'g');
+  }catch(e){message(e.message);setTimeout(start,5000);return}
+  navigate('status');setTimeout(poll,5000);setTimeout(pollUsage,1000);
+}
+start();

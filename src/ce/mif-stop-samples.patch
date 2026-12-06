@@ -1,0 +1,60 @@
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -2308,6 +2308,41 @@
+ 			tvin_port_str(devp->parm.port), devp->flags);
+ }
+ 
++/* Observation for the single-start external pool. Sample only while the
++ * VDIN clocks are running; a status bit or repeated address is not a fence.
++ */
++static void vdin_nac_sample_stop(struct vdin_dev_s *devp, const char *stage)
++{
++	const struct vdin_nac_ext_pool *pool = devp->nac_ext_pool;
++	u32 offset = devp->addr_offset;
++	u32 base, after, stride, ctrl, urgent, status, intf;
++	unsigned int i;
++	int slot = -1;
++
++	if (!pool || devp->index || devp->double_wr || devp->afbce_mode ||
++	    !(devp->flags & VDIN_FLAG_DEC_STARTED))
++		return;
++	base = rd(offset, VDIN_WR_BADDR_LUMA);
++	stride = rd(offset, VDIN_WR_STRIDE_LUMA);
++	ctrl = rd(offset, VDIN_WR_CTRL);
++	intf = rd(offset, VDIN_INTF_WIDTHM1);
++	urgent = rd(offset, VDIN_WR_URGENT_CTRL);
++	status = rd(offset, VDIN_RO_WRMIF_STATUS);
++	after = rd(offset, VDIN_WR_BADDR_LUMA);
++	if (base == after) {
++		for (i = 0; i < pool->num_slots; ++i) {
++			if (pool->slots[i].mif_paddr == ((u64)base << 4)) {
++				slot = i;
++				break;
++			}
++		}
++	}
++	pr_info("nac_mif_stop epoch=%llu stage=%s slot=%d base_same=%u stride16=%u wr_en=%u bus_sel=%u bus_en=%u last_sel=%u status=%#x\n",
++		(unsigned long long)pool->epoch, stage, slot, base == after,
++		stride, (ctrl >> WR_REQ_EN_BIT) & 1, (intf >> 26) & 1,
++		(urgent >> 8) & 1, (urgent >> 9) & 1, status);
++}
++
+ /*
+  * 1. disable irq.
+  * 2. disable hw work, including:
+@@ -2395,12 +2430,15 @@
+ 			devp->frontend->dec_ops->stop(devp->frontend,
+ 				devp->parm.port, devp->port_type);
+ 	}
++	vdin_nac_sample_stop(devp, "before_pause");
+ 	vdin_pause_hw_write(devp, 0);
++	vdin_nac_sample_stop(devp, "after_pause");
+ 	pr_info("%s vdin%d,delay %u us before stop\n",
+ 		__func__, devp->index, devp->dbg_stop_dec_delay);
+ 	if (devp->dbg_stop_dec_delay)
+ 		usleep_range(devp->dbg_stop_dec_delay, devp->dbg_stop_dec_delay + 1000);
+ 
++	vdin_nac_sample_stop(devp, "before_hw_close");
+ 	vdin_hw_close(devp);
+ 
+ 	vdin_set_default_regmap(devp);

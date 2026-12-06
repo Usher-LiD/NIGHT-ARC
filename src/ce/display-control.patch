@@ -1,0 +1,65 @@
+--- a/src/v13d1_follow.inc
++++ b/src/v13d1_follow.inc
+@@ -387,6 +387,25 @@
+     }
+     return 0;
+ }
++static int display_control_profile;
++
++static int display_control_observe(v13c1_session *s)
++{
++    printf("DISPLAY_CONTROL_4K_WINDOW=1\n");
++    for (int i=0;i<600 && !stop_requested;i++) {
++        if (!(i % 10)) {
++            rx_info rx={0};
++            if (read_rx_info(&rx,false) || v13c1_profile(&rx)!=2) return 1;
++            printf("DISPLAY_CONTROL_SECOND=%d VPTS=%llu VD_GEOMETRY=%d TX_READY=%d\n",
++                   i/10,v13d1_read_vpts(),v13d1_video_geometry_ok(3840,2160),
++                   v13d1_tx_ready(3840,2160,2));
++        }
++        sleep_ms(100);
++    }
++    (void)s;
++    return stop_requested ? 1 : 0;
++}
++
+ static int v13c1_follow_trial(const char *secarg){
+     char *end=NULL;long duration=strtol(secarg,&end,10);
+     if(!secarg[0] || *end || duration<80 || duration>440){
+@@ -412,6 +431,10 @@
+     }
+     printf("V13D1_TRIAL_STARTED=1 UP_SEC=%.3f MAX_SEC=%ld MAX_REARMS=%d POLL_MS=%u FORMAT_GATE=1080SDR_OR_4K24PQ_TWO_CYCLES\n",
+         v13d1_now_sec(),duration,V13D1_MAX_REARMS,V13D1_POLL_MS);
++    if (display_control_profile == 2) {
++        if (!v13c1_start(&session,0,2)) rc=display_control_observe(&session);
++        goto done;
++    }
+     if(v13c1_start(&session,0,1))goto done;
+     const int initial_profile=v13c1_profile(&session.baseline);
+     /* This trial starts on the 1080p60 SDR player menu. In case the
+@@ -529,6 +552,10 @@
+         mute_owned=v13d1_mute_held();
+         if(mute_owned){printf("V13D1_NEW_ROUTE_STILL_MUTED=1\n");goto done;}
+         transitions++;
++        if (display_control_profile && expected_next_profile==2) {
++            rc=display_control_observe(&session);
++            goto done;
++        }
+         printf("V13D1_REARM_COMPLETED=1 COUNT=%d PROFILE=%d\n",
+              transitions,v13c1_profile(&session.baseline));
+         printf("V13D1_TIME_STAGE=CONFIRM_TO_RELEASE_MS VALUE=%.1f UP_SEC=%.3f EDGE=%d\n",
+--- a/src/v13d1_auto.c
++++ b/src/v13d1_auto.c
+@@ -225,6 +225,12 @@
+              V13D1_EARLY_INVALID_TICKS,V13D1_LOSS_CONFIRM_TICKS);
+         printf("V13B_SELFTEST=PASS NOMINAL_MODE=1 DEBOUNCED_CHANGE=1 TRANSIENT_LOSS=1 HARDWARE_NOT_TESTED=1\n");return 0;
+     }
++    if(argc==3 && !strcmp(argv[1],"--display-control")) {
++        if (!strcmp(argv[2],"menu")) display_control_profile=1;
++        else if (!strcmp(argv[2],"film")) display_control_profile=2;
++        else return 2;
++        return v13c1_follow_trial("320");
++    }
+     if(argc==3 && strcmp(argv[1],"--follow-trial")==0)
+         return v13c1_follow_trial(argv[2]);
+     int mode=0,seconds=45;

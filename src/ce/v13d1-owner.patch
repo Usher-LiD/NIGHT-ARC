@@ -1,0 +1,111 @@
+--- a/src/v13d1_follow.inc
++++ b/src/v13d1_follow.inc
+@@ -221,7 +221,7 @@
+                         struct tvin_info_s *info,int expected_profile){
+     const double begin=v13d1_now_sec();
+     struct tvin_parm_s parm={0};parm.index=0;parm.port=TVIN_PORT_HDMI0;
+-    s->vfd=open(VDIN,O_RDWR|O_CLOEXEC);
++    if(s->vfd<0)s->vfd=open(VDIN,O_RDWR|O_CLOEXEC);
+     if(s->vfd<0){perror("V13D1_OPEN_VDIN");return -1;}
+     if(xioctl(s->vfd,TVIN_IOC_OPEN,&parm)){
+         perror("V13D1_TVIN_IOC_OPEN");return -1;
+@@ -289,6 +289,8 @@
+     if(!verified)printf("V13D1_ABORT_TX_READY_BARRIER_TIMEOUT=1\n");
+     return verified?0:-1;
+ }
++#include "v13d1-owner.inc"
++
+ static int v13c1_start(v13c1_session *s,int rearm,int expected_profile){
+     double start_begin=v13d1_now_sec();
+     struct tvin_info_s info={0};rx_info r={0};
+@@ -342,6 +344,14 @@
+     s->route=1;
+     if(vfm_has_route()!=1)return -1;
+     struct tvin_parm_s parm={0};parm.index=0;parm.port=TVIN_PORT_HDMI0;parm.info=info;
++    if (capture_epoch && expected_profile == 2) {
++        rx_info live = {0};
++        struct tvin_info_s sig = {0};
++        if (stop_requested || !capture_armed || read_rx_info(&live,false) ||
++            xioctl(s->vfd,TVIN_IOC_G_SIG_INFO,&sig) || sig.fmt != info.fmt ||
++            !same_timing(&r,&live) || !capture_signal_ok(&live,&sig))
++            return -1;
++    }
+     if(xioctl(s->vfd,TVIN_IOC_START_DEC,&parm))return -1;
+     s->started=1;s->baseline=r;s->target=target;
+     printf("V13D1_TIME_STAGE=START_TO_VDIN_ACTIVE_MS VALUE=%.1f UP_SEC=%.3f PROFILE=%d\n",
+@@ -412,6 +422,14 @@
+     }
+     printf("V13D1_TRIAL_STARTED=1 UP_SEC=%.3f MAX_SEC=%ld MAX_REARMS=%d POLL_MS=%u FORMAT_GATE=1080SDR_OR_4K24PQ_TWO_CYCLES\n",
+         v13d1_now_sec(),duration,V13D1_MAX_REARMS,V13D1_POLL_MS);
++    if (capture_current) {
++        if (capture_prepare(&session) || stop_requested ||
++            v13c1_start(&session,0,2) || capture_verify_started()) goto done;
++        printf("NAC_OWNER_WRITER_STARTED epoch=%llu\n",capture_epoch);
++        for (int i=0; i<80 && !stop_requested; ++i) sleep_ms(100);
++        rc=stop_requested ? 1 : 0;
++        goto done;
++    }
+     if(v13c1_start(&session,0,1))goto done;
+     const int initial_profile=v13c1_profile(&session.baseline);
+     /* This trial starts on the 1080p60 SDR player menu. In case the
+@@ -511,6 +529,17 @@
+         if(v13c1_teardown(&session)!=0){
+             printf("V13D1_FAIL_TEARDOWN_ERRORS_DO_NOT_REARM=1\n");goto done;}
+         if(vfm_has_route()!=0){printf("V13D1_FAIL_ROUTE_CLEANUP_UNVERIFIED=1\n");goto done;}
++        if (capture_epoch) {
++            v13c1_init(&session,dfd);
++            if (expected_next_profile != 2 || transitions ||
++                capture_prepare(&session) || stop_requested ||
++                v13c1_start(&session,1,2) || capture_verify_started())
++                goto done;
++            printf("NAC_OWNER_WRITER_STARTED epoch=%llu\n",capture_epoch);
++            for (int i=0; i<50 && !stop_requested; ++i) sleep_ms(100);
++            rc=stop_requested ? 1 : 0;
++            goto done;
++        }
+         if(transitions>=V13D1_MAX_REARMS){
+             printf("V13D1_MAX_REARMS_REACHED=1\n");goto done;}
+         /* The source may still be transitioning; wait for up to 2 controlled
+@@ -567,6 +596,7 @@
+     if(worker_started)v13d1_worker_stop();
+     mute_owned=v13d1_mute_held();
+     if(v13c1_teardown(&session)!=0 && rc==0)rc=7;
++    if (capture_cleanup()) { perror("NAC_OWNER_CLEANUP"); rc=7; }
+     if(mute_owned || access(V13D1_OWNER,F_OK)==0){
+         if(v13d1_mute(0,"MAIN_GATED_RELEASE"))printf("V13D1_EMERGENCY_RELEASE_NEEDED=1\n");
+     }
+--- a/src/v13d1_auto.c
++++ b/src/v13d1_auto.c
+@@ -61,7 +61,7 @@
+     if(e==p || v<0 || v>2000000)return 0;
+     *out=(int)v;return 1;
+ }
+-typedef struct { int h,v,ht,vt,rate100,interlace,depth; char eotf[64],path[256]; } rx_info;
++typedef struct { int h,v,ht,vt,rate100,interlace,depth,rx_yuv422; char eotf[64],path[256]; } rx_info;
+ static int read_rx_info(rx_info *r,bool verbose) {
+     static const char *paths[]={
+         "/sys/class/hdmirx/hdmirx0/info",
+@@ -85,6 +85,7 @@
+             (void)value_after_colon(s,"Vtotal",&tmp.vt);
+             (void)value_after_colon(s,"Frame Rate",&tmp.rate100);
+             (void)value_after_colon(s,"Interlace",&tmp.interlace);
++            if (!strcmp(s,"Color Space: 1-YUV422")) tmp.rx_yuv422=1;
+             (void)value_after_colon(s,"Color Depth",&tmp.depth);
+             if(!strncasecmp(s,"HDR EOTF:",9))snprintf(tmp.eotf,sizeof(tmp.eotf),"%s",trim(s+9));
+         }
+@@ -225,6 +226,15 @@
+              V13D1_EARLY_INVALID_TICKS,V13D1_LOSS_CONFIRM_TICKS);
+         printf("V13B_SELFTEST=PASS NOMINAL_MODE=1 DEBOUNCED_CHANGE=1 TRANSIENT_LOSS=1 HARDWARE_NOT_TESTED=1\n");return 0;
+     }
++    if(argc==4 && (!strcmp(argv[1],"--owner-follow") || !strcmp(argv[1],"--owner-current"))) {
++        capture_current = !strcmp(argv[1],"--owner-current");
++        char *end=NULL;
++        if (!argv[3][0] || strspn(argv[3],"0123456789") != strlen(argv[3])) return 2;
++        errno=0;
++        capture_epoch=strtoull(argv[3],&end,10);
++        if (errno || *end || !capture_epoch) return 2;
++        return v13c1_follow_trial(argv[2]);
++    }
+     if(argc==3 && strcmp(argv[1],"--follow-trial")==0)
+         return v13c1_follow_trial(argv[2]);
+     int mode=0,seconds=45;

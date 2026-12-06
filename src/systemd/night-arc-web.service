@@ -1,0 +1,15 @@
+[Unit]
+Description=NIGHT ARC LAN console
+After=network.target night-arc.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /storage/night-arc-web/console-server.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+Nice=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=NIGHT ARC dynamic AV sync
+After=night-arc.service
+PartOf=night-arc.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -Bu /storage/nac-file-owner/%i/nac-lipsync.py
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=nac-lipsync
+RuntimeDirectoryMode=0700
+Nice=10
+UMask=0077

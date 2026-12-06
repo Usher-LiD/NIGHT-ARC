@@ -1,0 +1,449 @@
+#include <libplacebo/opengl.h>
+#include <libplacebo/cache.h>
+#include <libplacebo/renderer.h>
+#include <libplacebo/tone_mapping.h>
+#include <libplacebo/shaders/colorspace.h>
+#include <libplacebo/dispatch.h>
+#include <libplacebo/shaders/custom.h>
+#include <libplacebo/shaders/sampling.h>
+#include "scene-stats.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct mapper {
+    pl_log log;
+    pl_opengl gl;
+    pl_opengl detector_gl;
+    pl_dispatch detector;
+    pl_shader_obj detector_history;
+    pl_tex detector_expanded;
+    pl_voidfunc_t (*resolve)(const char *);
+    pl_cache cache;
+    pl_renderer renderer;
+    struct pl_frame src, dst;
+    struct pl_hdr_metadata authored;
+    struct pl_render_params params;
+    struct pl_color_map_params color_map;
+    pl_tex atlas_in, atlas_out;
+    pl_dispatch hybrid;
+    pl_shader_obj hybrid_state;
+    struct pl_color_adjustment adjustment;
+};
+
+void night_arc_destroy(struct mapper *m)
+{
+    if (!m) return;
+    pl_shader_obj_destroy(&m->detector_history);
+    if (m->detector) pl_dispatch_destroy(&m->detector);
+    if (m->detector_gl) {
+        pl_tex_destroy(m->detector_gl->gpu, &m->detector_expanded);
+        pl_opengl_destroy(&m->detector_gl);
+    }
+    pl_shader_obj_destroy(&m->hybrid_state);
+    if (m->hybrid) pl_dispatch_destroy(&m->hybrid);
+    if (m->renderer) pl_renderer_destroy(&m->renderer);
+    if (m->gl) {
+        pl_tex_destroy(m->gl->gpu, &m->atlas_in);
+        pl_tex_destroy(m->gl->gpu, &m->atlas_out);
+        pl_tex_destroy(m->gl->gpu, &m->src.planes[0].texture);
+        pl_tex_destroy(m->gl->gpu, &m->dst.planes[0].texture);
+        pl_opengl_destroy(&m->gl);
+    }
+    pl_cache_destroy(&m->cache);
+    pl_log_destroy(&m->log);
+    free(m);
+}
+
+struct mapper *night_arc_create(pl_voidfunc_t (*resolve)(const char *),
+                               unsigned input, unsigned output, int w, int h,
+                               float target_nits)
+{
+    struct mapper *m = calloc(1, sizeof(*m));
+    if (!m) return NULL;
+    m->log = pl_log_create(PL_API_VER, pl_log_params(.log_cb=pl_log_simple,
+                         .log_priv=stderr, .log_level=PL_LOG_INFO));
+    m->resolve = resolve;
+    const char *native_peak = getenv("NIGHT_ARC_NATIVE_PEAK");
+    const char *profile = getenv("NIGHT_ARC_OUTPUT_PROFILE");
+    const char *gamut = getenv("NAC_SDR_PRIMARIES");
+    const char *live = getenv("NIGHT_ARC_LIVE_VOLUME");
+    bool live_sdr = live && !strcmp(live, "1") && profile && !strcmp(profile, "sdr-bt2020");
+    m->gl = pl_opengl_create(m->log, pl_opengl_params(.get_proc_addr=resolve,
+        .no_compute=live_sdr || (native_peak && !strcmp(native_peak, "1"))));
+    if (!m->gl) goto fail;
+    const char *cache_path = getenv("NIGHT_ARC_SHADER_CACHE");
+    if (cache_path) {
+        m->cache = pl_cache_create(pl_cache_params(.log = m->log));
+        if (*cache_path) {
+            FILE *f = fopen(cache_path, "rb");
+            if (!f) goto fail;
+            int loaded = pl_cache_load_file(m->cache, f);
+            fclose(f);
+            if (loaded <= 0) goto fail;
+            fprintf(stderr, "shader_cache_loaded %d\n", loaded);
+        }
+        pl_gpu_set_cache(m->gl->gpu, m->cache);
+    }
+    m->renderer = pl_renderer_create(m->log, m->gl->gpu);
+    if (!m->renderer) goto fail;
+    struct pl_opengl_wrap_params wrap = {.texture=input, .width=w, .height=h,
+                                         .target=0x0DE1, .iformat=0x881A};
+    m->src.num_planes = 1;
+    m->src.planes[0] = (struct pl_plane){.texture=pl_opengl_wrap(m->gl->gpu,&wrap),
+                                   .components=3, .component_mapping={0,1,2}};
+    m->src.color = pl_color_space_hdr10;
+    m->src.repr = (struct pl_color_repr){.sys=PL_COLOR_SYSTEM_BT_2020_NC,
+                      .levels=PL_COLOR_LEVELS_LIMITED,
+                      .bits={.sample_depth=10,.color_depth=10}};
+    m->dst = m->src;
+    wrap.texture = output;
+    m->dst.planes[0].texture = pl_opengl_wrap(m->gl->gpu,&wrap);
+    m->dst.repr = pl_color_repr_rgb;
+    if (profile) {
+        if (strcmp(profile, "sdr-bt2020") != 0)
+            goto fail;
+        if (gamut && strcmp(gamut,"bt709") && strcmp(gamut,"bt2020"))
+            goto fail;
+        m->dst.color = (struct pl_color_space){
+            .primaries = gamut && !strcmp(gamut,"bt709") ? PL_COLOR_PRIM_BT_709 : PL_COLOR_PRIM_BT_2020,
+            .transfer = PL_COLOR_TRC_BT_1886,
+        };
+    }
+    if (!profile) {
+        m->dst.color.hdr.max_luma = target_nits;
+        m->dst.color.hdr.min_luma = 0.005f;
+    }
+    if (!m->src.planes[0].texture || !m->dst.planes[0].texture) goto fail;
+    m->params = pl_render_fast_params;
+    m->color_map = pl_color_map_default_params;
+    m->params.color_map_params = &m->color_map;
+    m->params.peak_detect_params = NULL;
+    return m;
+fail:
+    night_arc_destroy(m);
+    return NULL;
+}
+
+int night_arc_map(struct mapper *m)
+{
+    if (!pl_render_image(m->renderer,&m->src,&m->dst,&m->params)) return 0;
+    return !pl_renderer_get_errors(m->renderer).errors;
+}
+
+int night_arc_is_sdr2020(const struct mapper *m)
+{
+    return m->dst.color.primaries == PL_COLOR_PRIM_BT_2020 &&
+           m->dst.color.transfer == PL_COLOR_TRC_BT_1886;
+}
+
+int nac_is_sdr709(const struct mapper *m)
+{
+    return m->dst.color.primaries == PL_COLOR_PRIM_BT_709 &&
+           m->dst.color.transfer == PL_COLOR_TRC_BT_1886;
+}
+
+static bool sdr_target(const struct mapper *m)
+{
+    return night_arc_is_sdr2020(m) || nac_is_sdr709(m);
+}
+
+/* Only the approved 4K PQ / YCbCr path uses this adapter. levels describes
+ * the pixels downstream of the capture matrix, not the HDMI wire range. */
+int night_arc_set_source(struct mapper *m, int levels, int avi, int anchors,
+                         const float v[25], float rows[12])
+{
+    if (levels < 0 || levels > 2 || anchors < 0 || anchors > 9) return 0;
+    const struct pl_tex_params *tex = &m->src.planes[0].texture->params;
+    enum pl_color_system sys = pl_color_system_guess_ycbcr(tex->w, tex->h);
+    enum pl_color_primaries prim = pl_color_primaries_guess(tex->w, tex->h);
+    switch (avi & 15) {
+    case 0: break;
+    case 1: sys = PL_COLOR_SYSTEM_BT_601; break;
+    case 2: sys = PL_COLOR_SYSTEM_BT_709; prim = PL_COLOR_PRIM_BT_709; break;
+    case 3:
+        if (avi != 0x63) return 0;
+        sys = PL_COLOR_SYSTEM_BT_2020_NC;
+        prim = PL_COLOR_PRIM_BT_2020;
+        break;
+    default: return 0;
+    }
+    if (m->src.repr.sys != sys || m->src.repr.levels != levels || m->src.color.primaries != prim)
+        pl_reset_detected_peak(m->detector_history);
+    m->src.repr.sys = sys;
+    m->src.repr.levels = levels;
+    m->src.color.primaries = prim;
+    struct pl_hdr_metadata hdr = {
+        .prim = { {v[0],v[1]}, {v[2],v[3]}, {v[4],v[5]}, {v[6],v[7]} },
+        .min_luma = v[8], .max_luma = v[9], .max_cll = v[10], .max_fall = v[11],
+        .scene_avg = v[12],
+        .ootf = {.target_luma=v[13], .knee_x=v[14], .knee_y=v[15], .num_anchors=anchors},
+    };
+    memcpy(hdr.ootf.anchors, v+16, anchors * sizeof(float));
+    m->src.color.hdr = m->authored = hdr;
+    struct pl_color_repr repr = m->src.repr;
+    pl_transform3x3 transform = pl_color_repr_decode_ex(&repr, NULL);
+    for (int i = 0; i < 3; i++) {
+        memcpy(rows+4*i, transform.mat.m[i], 3*sizeof(float));
+        rows[4*i+3] = transform.c[i];
+    }
+    return 1;
+}
+
+/* VSIF carries a histogram instead of the SEI's three MaxSCL values.
+ * Match pl_map_hdr_metadata's histogram fallback and app-v1 Nit99Y rule. */
+void nac_set_hdr10plus_distribution(struct mapper *m, float peak, float nit99)
+{
+    for (int i = 0; i < 3; i++)
+        m->authored.scene_max[i] = peak;
+    m->authored.max_pq_y = nit99 > 0 ? pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nit99) : 0;
+    m->authored.avg_pq_y = peak > 0 && nit99 > 0 && m->authored.scene_avg > 0
+        ? pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, nit99 / peak * m->authored.scene_avg) : 0;
+    m->src.color.hdr = m->authored;
+}
+
+int night_arc_set_style(struct mapper *m, const char *name, float gamma)
+{
+    const struct pl_tone_map_function *curve = pl_find_tone_map_function(name);
+    if (!sdr_target(m) || !curve || !(gamma >= 0.8f && gamma <= 1.2f))
+        return 0;
+    m->color_map.tone_mapping_function = curve;
+    m->adjustment = pl_color_adjustment_neutral;
+    m->adjustment.gamma = gamma;
+    m->params.color_adjustment = gamma == 1.0f ? NULL : &m->adjustment;
+    return 1;
+}
+
+int night_arc_set_display(struct mapper *m, float peak, float black)
+{
+    if (!sdr_target(m) || !(black>=0 && peak>black && peak<=10000)) return 0;
+    m->dst.color.hdr.max_luma=peak;
+    /* libplacebo reserves literal zero for missing luminance metadata. */
+    m->dst.color.hdr.min_luma=black == 0.0f ? PL_COLOR_HDR_BLACK : black;
+    return 1;
+}
+
+/* A missing field stays zero for libplacebo to infer. A measured zero is
+ * represented by its documented physical-black sentinel. */
+int night_arc_target_display(struct mapper *m, float peak, float black, unsigned missing,
+                             float effective[2])
+{
+    if (!sdr_target(m) || missing > 3 ||
+        (!(missing & 1) && !(peak > 0 && peak <= 10000)) ||
+        (!(missing & 2) && !(black >= 0 && black < 10000)) ||
+        (!missing && black >= peak))
+        return 0;
+    struct pl_color_space src=m->src.color, target=m->dst.color;
+    target.hdr.max_luma=(missing & 1) ? 0 : peak;
+    target.hdr.min_luma=(missing & 2) ? 0 : (black == 0 ? PL_COLOR_HDR_BLACK : black);
+    struct pl_color_space inferred=target;
+    pl_color_space_infer_map(&src,&inferred);
+    if (!(inferred.hdr.max_luma > inferred.hdr.min_luma)) return 0;
+    m->dst.color=target;
+    effective[0]=inferred.hdr.max_luma;
+    effective[1]=(missing & 2) ? inferred.hdr.min_luma : black;
+    return 1;
+}
+
+int night_arc_prepare_atlas_format(struct mapper *m, unsigned input, unsigned output, int w, int h,
+                                   unsigned input_format)
+{
+    struct pl_opengl_wrap_params wrap = {.texture=input, .width=w, .height=h,
+                                         .target=0x0DE1, .iformat=input_format};
+    m->atlas_in = pl_opengl_wrap(m->gl->gpu, &wrap);
+    wrap.texture = output;
+    wrap.iformat = 0x881A;
+    m->atlas_out = pl_opengl_wrap(m->gl->gpu, &wrap);
+    return m->atlas_in && m->atlas_out;
+}
+
+int night_arc_prepare_atlas(struct mapper *m, unsigned input, unsigned output, int w, int h)
+{
+    return night_arc_prepare_atlas_format(m,input,output,w,h,0x881A);
+}
+
+static struct pl_hook_res store_volume_node(void *priv, const struct pl_hook_params *p)
+{
+    int *calls = priv;
+    (*calls)++;
+    bool ok = pl_shader_custom(p->sh, &(struct pl_custom_shader){
+        .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
+        .output_w = 729, .output_h = 729,
+        .header = "layout(binding=0,rgba16f) writeonly uniform highp image3D nightArcVolume;",
+        .body = "ivec2 xy = ivec2(gl_FragCoord.xy);"
+                "ivec3 node = ivec3(xy % 81, xy.x / 81 + 9 * (xy.y / 81));"
+                "imageStore(nightArcVolume, node, color); discard;",
+    });
+    return (struct pl_hook_res){.failed=!ok, .output=PL_HOOK_SIG_COLOR, .sh=p->sh,
+                                .repr=p->repr, .color=p->color, .components=p->components,
+                                .rect=p->rect};
+}
+
+static int render_atlas(struct mapper *m, int domain, const struct pl_render_params *params)
+{
+    struct pl_frame src = m->src, dst = m->dst;
+    if (domain != 1) src.repr = pl_color_repr_rgb;
+    if (domain == 2) dst.color.transfer = PL_COLOR_TRC_LINEAR;
+    src.planes[0].texture = m->atlas_in;
+    dst.planes[0].texture = m->atlas_out;
+    return pl_render_image(m->renderer, &src, &dst, params) &&
+           !pl_renderer_get_errors(m->renderer).errors;
+}
+
+int night_arc_render_atlas_domain(struct mapper *m, int domain)
+{
+    return render_atlas(m, domain, &m->params);
+}
+
+/* Use the very same RGB atlas render. Only redirect the final node store. */
+int night_arc_render_volume(struct mapper *m)
+{
+    if (!m->atlas_in || !m->atlas_out ||
+        m->atlas_in->params.w != 729 || m->atlas_in->params.h != 729 ||
+        m->atlas_out->params.w != 729 || m->atlas_out->params.h != 729 ||
+        m->params.num_hooks != 0)
+        return 0;
+    int calls = 0;
+    const struct pl_hook hook = {.stages=PL_HOOK_OUTPUT, .input=PL_HOOK_SIG_COLOR,
+                                 .hook=store_volume_node, .priv=&calls, .signature=0x4e413344};
+    const struct pl_hook *hooks[] = {&hook};
+    struct pl_render_params params = m->params;
+    params.hooks = hooks;
+    params.num_hooks = 1;
+    return render_atlas(m, 0, &params) && calls == 1;
+}
+
+int night_arc_render_atlas(struct mapper *m) { return night_arc_render_atlas_domain(m, 0); }
+
+int night_arc_bake_patch(struct mapper *m, unsigned input, unsigned output, int w, int h)
+{
+    pl_tex base_in=m->atlas_in, base_out=m->atlas_out;
+    int ok=night_arc_prepare_atlas_format(m,input,output,w,h,0x8814);
+    if (ok) ok=night_arc_render_atlas(m);
+    pl_tex_destroy(m->gl->gpu,&m->atlas_in);
+    pl_tex_destroy(m->gl->gpu,&m->atlas_out);
+    m->atlas_in=base_in;
+    m->atlas_out=base_out;
+    return ok;
+}
+
+/* Use the upstream color shader on weak channels that are sensitive to clipping.
+ * Keep decoding identical on both branches. Valid only for this pointwise PQ profile. */
+int night_arc_hybrid(struct mapper *m, int tiles, int threshold)
+{
+    if (!m->hybrid) m->hybrid = pl_dispatch_create(m->log,m->gl->gpu);
+    if (!m->hybrid || !m->atlas_out || tiles < 2 || tiles > 13 ||
+        threshold < 0 || threshold > 100) return 0;
+    pl_shader sh = pl_dispatch_begin(m->hybrid);
+    struct pl_color_repr repr = m->src.repr;
+    if (!pl_shader_sample_direct(sh,pl_sample_src(.tex=m->src.planes[0].texture))) goto fail;
+    pl_shader_decode_color_ex(sh,pl_color_decode_args(.repr=&repr));
+    struct pl_shader_desc lut = {
+        .desc={.name="trialAtlas",.type=PL_DESC_SAMPLED_TEX},
+        .binding={.object=m->atlas_out,.sample_mode=PL_TEX_SAMPLE_LINEAR},
+    };
+    char body[1024];
+    snprintf(body,sizeof(body),
+        "const int T=%d,N=T*T; vec3 p=clamp(color.rgb,0.,1.)*float(N-1);"
+        "int k=int(floor(p.z)),j=min(k+1,N-1); vec2 uv=(p.xy+.5)/float(T*N);"
+        "vec3 a=textureLod(trialAtlas,uv+vec2(k%%T,k/T)/float(T),0.).rgb;"
+        "vec3 b=textureLod(trialAtlas,uv+vec2(j%%T,j/T)/float(T),0.).rgb;"
+        "vec3 c=mix(a,b,fract(p.z)); float hi=max(c.r,max(c.g,c.b)),lo=min(c.r,min(c.g,c.b));"
+        "if(lo>=hi*%d./100.) return vec4(c,1.);",tiles,threshold);
+    if (!pl_shader_custom(sh,&(struct pl_custom_shader){
+            .body=body,.input=PL_SHADER_SIG_COLOR,.output=PL_SHADER_SIG_COLOR,
+            .descriptors=&lut,.num_descriptors=1})) goto fail;
+    struct pl_color_space src=m->src.color,dst=m->dst.color;
+    pl_color_space_infer_map(&src,&dst);
+    pl_shader_color_map_ex(sh,&m->color_map,pl_color_map_args(.src=src,.dst=dst,.state=&m->hybrid_state));
+    return pl_dispatch_finish(m->hybrid,pl_dispatch_params(.shader=&sh,.target=m->dst.planes[0].texture));
+fail:
+    pl_dispatch_abort(m->hybrid,&sh);
+    return 0;
+}
+
+/* The fragment pass supplies quantized absolute CIE Y in ST 2084 code space.
+ * Statistics affect the curve only. The renderer always receives the full frame. */
+void night_arc_measure(struct mapper *m, const uint8_t *rgba, int w, int h,
+                       const struct scene_rect *active, const uint8_t *exclude)
+{
+    struct scene_stats stats = night_arc_scene_stats(rgba, w, h, active, exclude);
+    m->src.color.hdr.max_pq_y = stats.peak_pq;
+    m->src.color.hdr.avg_pq_y = stats.mean_pq;
+}
+
+int night_arc_peak(struct mapper *m, float *peak, float *mean)
+{
+    *peak = m->src.color.hdr.max_pq_y;
+    *mean = m->src.color.hdr.avg_pq_y;
+    return *peak > 0 && *mean > 0;
+}
+
+/* Measure the same expanded source texture as a full libplacebo render.
+ * Keep the movie's detector history independent of the synthetic LUT. */
+int night_arc_prepare_native_peak(struct mapper *m, unsigned expanded)
+{
+    if (m->detector_gl || !expanded) return 0;
+    m->detector_gl = pl_opengl_create(m->log, pl_opengl_params(.get_proc_addr=m->resolve));
+    if (!m->detector_gl) return 0;
+    pl_gpu gpu = m->detector_gl->gpu;
+    if (!gpu->glsl.compute || !gpu->limits.max_ssbo_size) return 0;
+    const struct pl_tex_params *src = &m->src.planes[0].texture->params;
+    m->detector = pl_dispatch_create(m->log, gpu);
+    m->detector_expanded = pl_opengl_wrap(gpu, &(struct pl_opengl_wrap_params){
+        .texture=expanded, .target=0x0DE1, .iformat=0x881A, .width=src->w, .height=src->h,
+    });
+    return m->detector && m->detector_expanded;
+}
+
+int night_arc_submit_native_peak(struct mapper *m)
+{
+    if (!m->detector || !m->detector_expanded) return 0;
+    pl_shader sh = pl_dispatch_begin(m->detector);
+    if (!pl_shader_sample_direct(sh,pl_sample_src(.tex=m->detector_expanded))) goto fail;
+    struct pl_color_repr repr = m->src.repr;
+    pl_shader_decode_color_ex(sh, pl_color_decode_args(.repr=&repr,
+        .primaries=m->src.color.primaries, .color_adjustment=m->params.color_adjustment));
+    if (!pl_shader_detect_peak(sh, m->src.color, &m->detector_history,
+                               &pl_peak_detect_default_params)) goto fail;
+    return pl_dispatch_compute(m->detector, pl_dispatch_compute_params(
+            .shader=&sh, .width=m->detector_expanded->params.w,
+            .height=m->detector_expanded->params.h));
+fail:
+    pl_dispatch_abort(m->detector, &sh);
+    return 0;
+}
+
+int night_arc_read_native_peak(struct mapper *m, float result[6])
+{
+    struct pl_hdr_metadata detected = {0};
+    if (!pl_get_detected_hdr_metadata(m->detector_history, &detected)) return 0;
+    m->src.color.hdr = m->authored;
+    pl_hdr_metadata_merge(&m->src.color.hdr, &detected);
+    result[0] = detected.max_pq_y;
+    result[1] = detected.avg_pq_y;
+    result[2] = detected.scene_avg;
+    memcpy(result + 3, detected.scene_max, sizeof(detected.scene_max));
+    return 1;
+}
+
+int night_arc_native_peak(struct mapper *m, float result[6])
+{
+    return night_arc_submit_native_peak(m) && night_arc_read_native_peak(m, result);
+}
+
+void night_arc_reset(struct mapper *m) {
+    pl_reset_detected_peak(m->detector_history);
+    if (m->detector) m->src.color.hdr = m->authored;
+    pl_renderer_reset(m->renderer);
+}
+
+int night_arc_save_shader_cache(struct mapper *m, const char *path)
+{
+    if (!m->cache) return 0;
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    int objects = pl_cache_save_file(m->cache, f);
+    int ok = !ferror(f);
+    return fclose(f) == 0 && ok ? objects : 0;
+}

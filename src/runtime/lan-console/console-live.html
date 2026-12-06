@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NIGHT ARC · 设备控制台</title>
+<link rel="stylesheet" href="console.css">
+<header><div class="brand"><span class="arc" aria-hidden="true"></span>NIGHT ARC</div><span class="demo">局域网控制台</span></header>
+<main><div id="console"><nav aria-label="主导航"><button data-tab="status">当前状态</button><button data-tab="picture">画面处理</button><button data-tab="system">系统设置</button></nav>
+<div class="head"><h1 id="title"></h1><div class="head-tools"><small id="online"></small><label class="osd-control"><input id="tvOsd" type="checkbox" role="switch" disabled><span>显示电视 OSD</span></label></div></div>
+<section class="signal" aria-label="实际信号链"><div class="cell"><span class="label">HDMI 输入</span><strong id="inTiming"></strong><small id="inFormat"></small></div><div class="cell"><span class="label">当前处理</span><strong id="route"></strong><small id="processInfo"></small></div><div class="cell"><span class="label">HDMI 输出</span><strong id="outTiming"></strong><small id="outFormat"></small></div></section>
+<section id="status"><div class="panel"><h2>局域网</h2><p id="lan">—</p><div id="usage">
+<label for="cpuMeter"><span id="cpuLabel">CPU (A73 — / A53 —)</span> <progress id="cpuMeter" max="100" value="0"></progress> <output id="cpuValue">—</output></label>
+<label for="gpuMeter"><span id="gpuLabel">GPU (—)</span> <progress id="gpuMeter" max="100" value="0"></progress> <output id="gpuValue">—</output></label>
+<label for="memoryMeter"><span id="memoryLabel">内存</span> <progress id="memoryMeter" max="100" value="0"></progress> <output id="memoryValue">—</output></label>
+</div></div><details open><summary>EDID</summary><dl id="edid"><div><dt>显示设备</dt><dd>—</dd></div><div><dt>显示设备声明</dt><dd>—</dd></div><div><dt>输入口声明</dt><dd>—</dd></div></dl>
+<div class="row"><div><h3>EDID 注入 DV（LLDV）</h3><small id="dvEdidState" role="status"></small><p id="dvRx" hidden></p></div>
+<div class="switch" role="group" aria-label="EDID 注入 DV（LLDV）"><button data-edid="ll422" aria-pressed="false" disabled>4:2:2 12-bit</button><button data-edid="off" disabled>清除手动注入</button></div></div>
+<div class="row"><div><h3>EDID 注入 HDR10</h3><small id="hdr10State"></small></div><button id="hdr10" role="switch" aria-checked="false" disabled>关闭</button></div>
+<div class="row"><div><h3>EDID 注入 HDR10+</h3><small id="hdr10plusState"></small></div><button id="hdr10plus" role="switch" aria-checked="false" disabled>关闭</button></div>
+<div class="row"><div><h3>HDMI 链路</h3><small>重新读取显示设备 EDID，让播放器重新握手并重建画面。</small></div><button id="hdmiReset">重新握手</button></div>
+</details><div class="panel"><div class="line"><div><h3>幕面标定</h3><p id="summaryCal"></p></div><button data-tab="picture">调整画面</button></div></div>
+<details><summary>现场诊断</summary><p id="recorderState" role="status"></p><div class="row"><label for="incidentNote">现象（可选）</label><input id="incidentNote" type="text" maxlength="160"></div>
+<div class="actions"><button id="incidentMark">标记刚才的问题</button><button id="diagnosticDownload">下载诊断日志</button></div><p id="incidentReceipt" role="status"></p></details></section>
+<section id="picture" hidden><div class="grid"><div class="panel"><h2>映射</h2><div class="row"><span>处理模式</span><div class="switch"><button id="bypass">原生直通</button><button id="map">逐帧映射</button></div></div><p class="hint" id="mapHint"></p><div class="row"><label for="curve">映射曲线</label><select id="curve" aria-describedby="curveHelp"></select></div><p class="hint" id="curveHelp" aria-live="polite"></p>
+<div class="row"><label for="gamma">Gamma 修正</label><select id="gamma"></select></div>
+<div class="row"><div><label for="cecLipSync">音画同步（CEC）</label><small id="cecLipSyncStatus"></small></div><input id="cecLipSync" type="checkbox" role="switch" aria-describedby="cecLipSyncStatus" disabled></div></div>
+<div class="panel"><h2>幕面标定</h2><p>—</p><div class="row"><label for="peak">幕面亮度峰值</label><select id="peak"></select></div><div class="row"><label for="black">幕面黑位亮度</label><select id="black"></select></div></div></div>
+<div class="panel"><div class="row"><div><label for="lldv_depth">LLDV 映射输出位深</label><small>下次播放 LLDV 时生效</small></div><select id="lldv_depth" disabled><option value="auto">12-bit 优先</option><option value="10">10-bit 兼容</option></select></div>
+<div class="row"><div><label for="sdr_gamut">映射输出色域</label><small>下次进片时生效</small></div><select id="sdr_gamut" disabled><option value="auto">跟随显示设备</option><option value="bt709">BT.709</option></select></div></div></section>
+<section id="system" hidden><div class="sysnav" id="sysnav"></div><div class="panel" id="sysbody"></div></section>
+<p id="notice" class="notice" role="status"></p></div></main>
+<dialog id="modal"><form method="dialog"><h2 id="modalTitle"></h2><p id="modalText"></p><label id="passLabel" hidden>Wi-Fi 密码<input id="pass" type="password" autocomplete="off"></label><div class="actions end"><button value="cancel" autofocus>取消</button><button value="ok" id="accept">确认</button></div></form></dialog>
+<script src="console-curves.js"></script><script src="console-live.js"></script></html>

@@ -1,0 +1,11 @@
+#!/bin/sh
+# The operator starts watch-model explicitly for a bounded diagnostic.
+set -eu
+release=$(dirname "$(readlink -f "$0")")
+if grep -qw arc_config_closed /proc/kallsyms; then export NIGHT_ARC_OSD_MAP_START=1; fi
+if [ -f "$release/foreground-reader.py" ] && [ -f /sys/module/aml_media/parameters/nac_playback ] &&
+   grep -aq NIGHT_ARC_SELECT_FILM "$release/native-capture-trial"; then
+    export NIGHT_ARC_SELECT_FILM=1
+fi
+touch /run/night-arc-shader-cache-test /run/night-arc-frac-trial
+exec /usr/bin/python3 -u "$release/foreground.py"

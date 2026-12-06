@@ -1,0 +1,939 @@
+"""Bounded 4K24 LLDV trial. Feed a privately unpacked real slot to the pinned native 81³ mapper."""
+import argparse
+import ctypes as C
+import errno
+import fcntl
+import json
+import mmap
+import os
+from pathlib import Path
+import runpy
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Thread
+import time
+from contextlib import ExitStack, contextmanager
+
+from nac_ll422_import import import_native_slot
+
+HERE = Path(__file__).resolve().parent
+bench = runpy.run_path(str(HERE / "bench-ll422-chain.py"))
+live = runpy.run_path(str(HERE / "nac-ll422-live.py"))
+U, I, P = C.c_uint, C.c_int, C.c_void_p
+clock = time.monotonic_ns
+MOD = 0x0800000000000062
+
+
+class RetiredInputNotice(OSError):
+    """The VDIN epoch ended before a DMA-BUF was claimed."""
+
+
+def film_timing():
+    from backend import fields, mapping_timing_422
+    samples = []
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        rx = fields(live["RX"] / "info")
+        if mapping_timing_422(rx) and rx.get("Dolby Vision") == "1":
+            samples.append(int(rx["Frame Rate"]))
+            if len(samples) == 5:
+                rate = sorted(samples)[2] / 100
+                nominal = round(rate)
+                fractional = abs(rate - nominal * 1000 / 1001) < abs(rate - nominal)
+                return int(rx["Hactive"]), int(rx["Vactive"]), nominal, fractional
+        else:
+            samples.clear()
+        time.sleep(.025)
+    raise RuntimeError("LLDV 4:2:2 film timing did not lock before display setup")
+
+
+@contextmanager
+def display(targets, directory, info):
+    from display_owner import fractional_timing, release_display_pool
+    from presentation import Presentation, PlaneCommit, register_output_pool, remove_framebuffer
+    lib = C.CDLL(str(HERE / "display.so"), use_errno=True)
+    lib.nac_open_film_panel.argtypes = [U,U,U,C.POINTER(U),C.POINTER(U),C.POINTER(C.c_uint64)]
+    primary = U()
+    geometry=(U*3)()
+    offset=C.c_uint64()
+    width,height,refresh,fractional = film_timing()
+    fd = lib.nac_open_film_panel(width,height,refresh,C.byref(primary),geometry,C.byref(offset))
+    if fd < 0:
+        error = C.get_errno()
+        raise OSError(error, f"{width}x{height}p{refresh} DRM primary: {os.strerror(error)}")
+    with ExitStack() as stack:
+        stack.callback(os.close, fd)
+        stack.callback(fractional_timing(fd, directory, fractional=fractional))
+        fbs = register_output_pool(fd, tuple(t[1] for t in targets), MOD)
+        queue = None
+        try:
+            commit = PlaneCommit.for_owner(fd, 92, 0, primary.value, fbs, MOD)
+            if args.wire12:
+                from plane_layout import read_planes
+                planes=read_planes(fd)
+                menu=next(p for p in planes if p["fb"]==primary.value and p["crtc"]==92)
+                movie=next(p for p in planes if p["id"]==commit.plane)
+                alpha_id,alpha,_=menu["props"]["alpha"]
+                if movie["id"]!=44 or alpha!=65535:
+                    raise RuntimeError("Expected tested T7 movie plane and visible ARGB primary")
+                # The primary remains available as a texture. Hide its separate
+                # hardware blend atomically with the film and restore on detach.
+                commit.menu=(menu["id"],alpha_id,alpha,0)
+                commit.zpos=movie["props"]["zpos"][1]
+                info["primary_fb"]=primary.value
+            for i in range(len(fbs)):
+                commit.check(i)
+            queue = Presentation(len(fbs), 92, commit)
+            info["plane"] = commit.plane
+            info["mode"] = (directory / "fractional-vinfo").read_text().splitlines()[0]
+            # Read the CRTC's checksum asynchronously in the kernel. Drain it
+            # once per completed flip; correlate only matching vblank numbers.
+            if args.playback and not args.audit_dir:
+                yield queue, fd, None, (*geometry, offset.value)
+                return
+            crc = Path("/sys/kernel/debug/dri/0/crtc-0/crc")
+            (crc / "control").write_text("vpp1")
+            stack.callback((crc / "control").write_text, "NULL")
+            crc_fd = os.open(crc / "data", os.O_RDONLY | os.O_NONBLOCK)
+            stack.callback(os.close, crc_fd)
+            yield queue, fd, crc_fd, (*geometry, offset.value)
+        finally:
+            release_display_pool(fd, queue, fbs, (), remove_framebuffer)
+
+
+@contextmanager
+def sdr_policy():
+    from nac_ll422_transport import target_gamut
+    film_policy = 1 if target_gamut()=="BT.709" else 2
+    params = Path("/sys/module/aml_media/parameters")
+    force, policy = params / "force_output", params / "hdr_policy"
+    saved = [p.read_text().strip() for p in (force, policy)]
+    if saved != ["0", "1"]:
+        raise RuntimeError(f"unexpected initial HDMI policy {saved}")
+    with ExitStack() as stack:
+        applied = None
+        def switch(enable=True, *, gamut=film_policy):
+            nonlocal applied
+            target = gamut if enable else None
+            if target == applied:
+                return
+            if enable:
+                entering = applied is None
+                applied = target
+                force.write_text(str(target))
+                if entering:
+                    policy.write_text("2")
+            else:
+                try:
+                    policy.write_text(saved[1])
+                finally:
+                    force.write_text(saved[0])
+                applied = None
+        stack.callback(switch, False)
+        yield switch
+
+
+@contextmanager
+def attached_panel(drm, vdin, geometry, queue, endpoint):
+    read_fd,ready_fd=os.pipe()
+    env=dict(os.environ, NIGHT_ARC_PANEL_STATE="/run/night-arc-panel.json",
+             NIGHT_ARC_PRESENT_SOCKET=str(endpoint),
+             NIGHT_ARC_ATTACHED_PLANE=" ".join(map(str,(drm,queue.submit.plane,queue.crtc,*queue.submit.fbs))))
+    if args.playback:
+        env["NIGHT_ARC_LL422_PLAYBACK"]="1"
+    if args.wire12:
+        env["NAC_LL422_PANEL_DAMAGE"]=str(endpoint.with_suffix(".damage"))
+    with ExitStack() as stack:
+        stack.callback(os.close,read_fd)
+        try:
+            child=subprocess.Popen([sys.executable,"-u",str(HERE/"nac-ll422-panel.py"),str(release),
+                                   *map(str,(os.getpid(),drm,vdin,ready_fd,*geometry))],
+                                   pass_fds=(drm,vdin,ready_fd),env=env)
+        finally:
+            os.close(ready_fd)
+        def stop():
+            child.terminate()
+            try: child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        stack.callback(stop)
+        if not select.select([read_fd],[],[],8)[0] or os.read(read_fd,1)!=b"1":
+            raise RuntimeError("OSD did not attach to the 24p primary")
+        yield child
+
+
+def run_trial(m, lib, dpy, fun, target_factory, fences):
+    from backend import fields
+    from nac_ll422_transport import target_gamut
+    film_gamut = target_gamut()
+    def api(name, ret, *types):
+        return scope["gpuproc"](lib, name, ret, list(types))
+    def ext(name, ret, *types):
+        return fun(m.api, name, ret, list(types))
+    if not (m.live_volume and m.direct_pairs and m.native_metadata is not None):
+        raise RuntimeError("native statistics or 81³ mapper unavailable")
+    with ExitStack() as stack:
+        tex = U()
+        api("glGenTextures", None, I, P)(1, C.byref(tex))
+        stack.callback(api("glDeleteTextures", None, I, P), 1, C.byref(tex))
+        m.active(0x84c0)
+        m.bind(0x0de1, tex.value)
+        api("glTexStorage2D", None, U,I,U,I,I)(0x0de1,1,0x8d76,1920,2160)
+        for key in (0x2800,0x2801):
+            api("glTexParameteri",None,U,U,I)(0x0de1,key,0x2600)
+        m.offscreen_input = tex.value
+        if not ext("nac_probe_input12", I,P,U,I)(m.ctx,tex.value,1):
+            raise RuntimeError("lib rejected private 12-bit pair texture")
+        m.submit_peak = ext("nac_probe_pair_peak", I,P)
+        glsl = "#version 310 es\nprecision highp float; precision highp int;\n"
+        film_tiles=os.environ.get("NAC_LL422_FILM_TILES")=="1"
+        if film_tiles and (not args.two_pairs or args.stage_test or not args.wire12):
+            raise ValueError("Film tiles require the 12-bit two-pair playback path")
+        def unpack_program(name):
+            body=(HERE/name).read_text()
+            if film_tiles:
+                layout="local_size_x=16, local_size_y=8"
+                if body.count(layout)!=1:
+                    raise ValueError("Unexpected two-pair unpack geometry")
+                body=body.replace(layout,"local_size_x=32, local_size_y=4")
+            sh=scope["shader"](lib,0x91b9,glsl+body)
+            prog=api("glCreateProgram", U)()
+            stack.callback(api("glDeleteProgram",None,U),prog)
+            stack.callback(api("glDeleteShader",None,U),sh)
+            api("glAttachShader",None,U,U)(prog,sh)
+            api("glLinkProgram",None,U)(prog)
+            linked=I()
+            api("glGetProgramiv",None,U,U,P)(prog,0x8b82,C.byref(linked))
+            if not linked.value:
+                raise RuntimeError("LLDV unpack program did not link")
+            return prog
+        shader="nac-ll422-tunnel-words.comp" if args.equal_trial else "nac-ll422-tunnel.comp"
+        prog=unpack_program("nac-ll422-tunnel-two-pairs.comp" if args.two_pairs else shader)
+        stages=None
+        if args.stage_test:
+            words_prog=unpack_program("nac-ll422-tunnel-words.comp")
+        # The test's explicitly qualified TX format is limited BT.2020 NC;
+        # the already player-processed signal is interpreted as PQ, no DRM/RPU injected.
+        if args.playback:
+            from hdmi_source import legacy_avi
+            avi = legacy_avi()
+            if avi[1:3] != bytes((0x63, 1)):
+                raise RuntimeError("LLDV requires a confirmed limited BT.2020 NC input")
+            m.set_hdmi_source(bytes((1,)) + avi[1:])
+        else:
+            m.set_hdmi_source(bytes([1,0x63])+bytes(70))
+        m.reset(m.ctx)
+        m.scene_key=None
+        complete=fences(lib,dpy,None,m.error)
+        original=m.fb[1]
+        targets=[stack.enter_context(target_factory(lib,dpy,"heap-codecmm",MOD))
+                 for _ in range(1 if args.preflight else 3)]
+        if args.wire12:
+            from nac_ll422_carrier import prepare_pair_target, bind_panel
+            m.write_carrier=True
+            prepare_pair_target(stack,m,api,scope["shader"],lib,discard_old=film_tiles)
+        stack.callback(m.fb.__setitem__,1,original)
+        def unpack(texture):
+            m.input_tex=texture
+            m.active(0x84c0)
+            m.bind(0x0de1,texture)
+            m.program(words_prog if stages and stages.fast else prog)
+            m.bind_unpack_image(0,tex.value,0,0,0,0x88b9,0x8d76)
+            if film_tiles:
+                m.dispatch_unpack(30,540,1)
+            else:
+                m.dispatch_unpack(60 if args.two_pairs else 120,270,1)
+            m.unpack_barrier(0x428)
+            m.source_ready=True
+            m.restore()
+        update_panel=None
+        cached_panel=os.environ.get("NAC_LL422_CACHED_PANEL")=="1"
+        def render(slot,row=None):
+            profile=row is not None and args.tail_probe
+            uploaded=0
+            if profile:
+                row["ui_start_ns"]=clock()
+            if update_panel is not None:
+                uploaded=update_panel(cached_panel or bool(stages and stages.fast))
+            if profile:
+                row["ui_bytes"]=uploaded or 0
+                row["ui_drawn"]=not getattr(m,"panel_skipped",False)
+                row["ui_done_ns"]=clock()
+                m.stage_mark=lambda name:row.__setitem__(name+"_ns",clock())
+            if stages and stages.probe:
+                stages.mark("stats_start")
+                m.queue_frame_stats()
+            m.fb[1]=targets[slot][0]
+            m.map_pairs(4,0,3)
+            if profile:
+                row["map_queued_ns"]=clock()
+                del m.stage_mark
+            with complete() as (_,signal,seen):
+                return signal,seen
+        # Exercise the real 12-bit program, statistics dispatch, LUT and each
+        # AFBC target before the VDIN epoch starts. Release this private carrier
+        # before allocating the ten-slot pool. Reset the statistical history.
+        with ExitStack() as warm:
+            if args.wire12:
+                # Exercise both programs on the real pair framebuffer before
+                # capture starts, including the boundary across a chroma pair.
+                warm_ui=U()
+                api("glGenTextures",None,I,P)(1,C.byref(warm_ui))
+                warm.callback(api("glDeleteTextures",None,I,P),1,C.byref(warm_ui))
+                m.active(0x84c3)
+                m.bind(0x0de1,warm_ui.value)
+                api("glTexImage2D",None,U,I,I,I,I,I,U,U,P)(
+                    0x0de1,0,0x8058,1,1,0,0x1908,0x1401,C.byref(U(0)))
+                for key in (0x2800,0x2801):
+                    api("glTexParameteri",None,U,U,I)(0x0de1,key,0x2600)
+                bind_panel(m,api,warm_ui.value,(95,1416,1,1))
+            raw=(args.preflight or HERE/"ordinary-same.raw").read_bytes()
+            if len(raw)!=184320:
+                raise ValueError("expected 16 native rows")
+            size=11520*2160
+            alloc=bytearray(struct.pack("=QIIQ",size,0,os.O_CLOEXEC|os.O_RDWR,0))
+            with open("/dev/dma_heap/heap-codecmm","rb",buffering=0) as heap:
+                fcntl.ioctl(heap,0xc0184800,alloc,True)
+            fd=struct.unpack_from("=I",alloc,8)[0]
+            warm.callback(os.close,fd)
+            with mmap.mmap(fd,size,access=mmap.ACCESS_WRITE) as buf:
+                fcntl.ioctl(fd,0x40086200,struct.pack("=Q",2))
+                try:
+                    for i,y in enumerate(range(360,1801,96)):
+                        buf[y*11520:(y+1)*11520]=raw[i*11520:(i+1)*11520]
+                finally:
+                    fcntl.ioctl(fd,0x40086200,struct.pack("=Q",6))
+            image=warm.enter_context(import_native_slot(api,dpy,fd,11520,2160))
+            report["prewarm_ms"]=[]
+            for j in range(max(2,len(targets))):
+                start=clock()
+                unpack(image)
+                with complete(m.queue_frame_stats): pass
+                render(j % len(targets))
+                report["prewarm_ms"].append((clock()-start)/1e6)
+                if args.preflight:
+                    report["frames"].append({"stats":list(m.native_metadata)})
+            m.reset(m.ctx)
+            m.scene_key=None
+        if args.preflight:
+            return
+        queue,drm,crc_fd,geometry=stack.enter_context(display(targets,args.result.parent,report))
+        panel_dir=stack.enter_context(tempfile.TemporaryDirectory(prefix="nac-ll422-panel-",dir="/run"))
+        endpoint=Path(panel_dir)/"present.sock"
+        if args.startup_overlap:
+            from nac_ll422_transport import transport_tools
+            transport_tools()
+        if args.wire12:
+            from nac_ll422_transport import transport,first_carrier_flip
+            from nac_ll422_panel_buffer import panel_upload
+            update_panel=panel_upload(stack,api,m,drm,geometry,endpoint.with_suffix(".damage"),
+                                      cached=cached_panel)
+            report["transport12"]=[]
+        panel_child=None
+        switch=stack.enter_context(sdr_policy())
+        crc_chunks=[]
+        crc_closed=False
+        def drain_crc():
+            if crc_fd is None:
+                return
+            while True:
+                try: data=os.read(crc_fd,16384)
+                except BlockingIOError: break
+                if not data: break
+                if not crc_closed:
+                    crc_chunks.append(data)
+        def save_crc():
+            drain_crc()
+            args.result.with_suffix(".crc").write_bytes(b"".join(crc_chunks))
+        if not args.playback:
+            stack.callback(save_crc)
+        epoch=clock()
+        report["epoch"]=epoch
+        textures={}
+        identities={}
+        @contextmanager
+        def preimport(ctl, vdin_fd):
+            nonlocal panel_child
+            with ExitStack() as refs:
+                entries=report["preimport"]=[]
+                for slot in range(10 if args.preimport else 0):
+                    start=clock()
+                    ident=bytearray(struct.pack("=4Q",epoch,slot,vdin_fd,0))
+                    fd=fcntl.ioctl(ctl,0x40204c78,ident,True)
+                    try:
+                        stat=os.fstat(fd)
+                        key=(stat.st_dev,stat.st_ino)
+                        if key in identities.values():
+                            raise RuntimeError("duplicate preimported slot")
+                        textures[slot]=refs.enter_context(import_native_slot(api,dpy,fd,11520,2160))
+                        identities[slot]=key
+                        entries.append(dict(slot=slot,inode=stat.st_ino,start_ns=start,end_ns=clock()))
+                    finally:
+                        os.close(fd)
+                panel_child=refs.enter_context(attached_panel(drm,vdin_fd,geometry,queue,endpoint))
+                if args.two_pairs and update_panel is not None:
+                    report["initial_panel_bytes"]=update_panel() or 0
+                    m.finish()
+                yield
+        if args.playback:
+            parameter = Path("/sys/module/aml_media/parameters/nac_playback")
+            previous = parameter.read_text().strip()
+            if previous not in ("Y", "N"):
+                raise RuntimeError("Unknown VDIN playback setting")
+            stack.callback(parameter.write_text, previous)
+            parameter.write_text("Y")
+            if parameter.read_text().strip() != "Y":
+                raise RuntimeError("Continuous VDIN delivery unavailable")
+        ctl=stack.enter_context(live["writer"](epoch,preimport))
+        image_refs=stack.enter_context(ExitStack())
+        poll=select.poll()
+        poll.register(ctl,select.POLLIN)
+        rows=report["frames"]
+        stop_tx=Event()
+        report["tx_samples"]=[]
+        def sample_tx():
+            while not stop_tx.wait(.75):
+                start=clock()
+                tx=fields("/sys/class/amhdmitx/amhdmitx0/config")
+                report["tx_samples"].append([start,clock(),tx.get("VIC"),tx.get("EOTF"),tx.get("Colourimetry")])
+                if args.audit_dir:
+                    panel=Path("/run/night-arc-panel.json")
+                    report["panel_samples"].append([start,tx.get("Colourspace"),tx.get("Colour depth"),
+                            panel.exists() and not panel.with_suffix(".hidden").exists()])
+                if "mapped_packets" not in report and tx.get("EOTF")=="SDR" and tx.get("Colourimetry")==film_gamut:
+                    report["mapped_packets"]=Path("/sys/class/amhdmitx/amhdmitx0/hdmitx_pkt_dump").read_text()
+                    report["tx_hdr_status"]=Path("/sys/class/amhdmitx/amhdmitx0/hdmi_hdr_status").read_text().strip()
+        last_status=None
+        latency_socket = None
+        latency_path = "/run/nac-lipsync/frames.sock"
+        if args.playback and Path(latency_path).is_socket():
+            latency_socket = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+            latency_socket.setblocking(False)
+        def finish_flip(row, marks=None):
+            nonlocal last_status
+            queue.wait(drm,1)
+            row["vblank"],row["flip_ns"]=queue.last_flip
+            if latency_socket is not None and "seq" in row and row["seq"] % 6 == 0:
+                # A lost telemetry sample must never hold a display or input slot.
+                try:
+                    latency_socket.sendto(struct.pack("=5Q", epoch, row["seq"], row["irq_ns"],
+                                                      row["vblank"], row["flip_ns"]), latency_path)
+                except OSError:
+                    pass
+            if marks is not None:
+                marks["event_received"]=clock()
+            if panel_child.poll() is not None:
+                raise RuntimeError("OSD exited during presentation")
+            status=struct.pack("=ddB",*m.display_range,m.frame_policy.default_flags)
+            if status!=last_status:
+                tmp=endpoint.with_suffix(".new")
+                tmp.write_bytes(status)
+                tmp.replace(endpoint.with_suffix(".route"))
+                last_status=status
+            if marks is not None:
+                marks["route_published"]=clock()
+            drain_crc()
+            if marks is not None:
+                marks["crc_drained"]=clock()
+        def import_frame(idx, with_stats=True):
+            if poll.poll(6500 if not idx else 2000)!=[(ctl.fileno(),select.POLLIN)]:
+                raise TimeoutError(f"no VDIN notice at frame {idx}")
+            notice=bytearray(32)
+            fcntl.ioctl(ctl,live["POP"],notice,True)
+            generation,slot,seq,irq=struct.unpack("=4Q",notice)
+            if generation!=epoch or slot>=10:
+                raise ValueError("stale VDIN notice")
+            row=dict(seq=seq,in_slot=slot,irq_ns=irq,pop_ns=clock())
+            try:
+                fd=fcntl.ioctl(ctl,live["CLAIM"],bytearray(struct.pack("=4Q",epoch,slot,seq,0)),True)
+            except OSError as error:
+                if error.errno != errno.ESTALE:
+                    raise
+                raise RetiredInputNotice(error.errno,error.strerror) from error
+            try:
+                if args.preimport:
+                    stat=os.fstat(fd)
+                    if (stat.st_dev,stat.st_ino)!=identities[slot]:
+                        raise RuntimeError("claimed storage differs from preimported slot")
+                elif slot not in textures:
+                    textures[slot]=image_refs.enter_context(import_native_slot(api,dpy,fd,11520,2160))
+                row["gpu_start_ns"]=clock()
+                unpack(textures[slot])
+                queue_stats=with_stats and not (stages and stages.probe)
+                with complete(m.queue_frame_stats if queue_stats else None) as (fence,_,seen):
+                    if args.tail_probe:
+                        row["release_start_ns"]=clock()
+                    fcntl.ioctl(ctl,live["RELEASE"],struct.pack("=4Q",epoch,slot,seq,fence))
+                    if args.tail_probe:
+                        row["release_end_ns"]=clock()
+                    row["input_done_ns"]=seen
+            finally:
+                os.close(fd)
+            return row
+        if args.playback:
+            from backend import MAPPING_REQUEST, mapping_requested
+            from hdmi_source import legacy_avi
+            ready = endpoint.with_suffix(".switchable")
+            route = endpoint.with_suffix(".route")
+            report.update(delivered=0, presented=0, toggles=0)
+            mapped = False
+            output_route=ExitStack()
+            pending_audit=None
+            prefetched=None
+            startup_slots=set()
+            armed_slot=None
+            early_setup=os.environ.get("NAC_LL422_ARM_REAL_FRAME")=="1" and args.startup_overlap
+            setup_worker=ThreadPoolExecutor(max_workers=1) if early_setup else None
+            def begin_transport(pool):
+                if args.wire12:
+                    setup=transport(drm,switch,report["transport12"])
+                else:
+                    from nac_ll422_transport import ten_bit_output
+                    setup=ten_bit_output(drm,switch,report.setdefault("last_transport10",{}))
+                return pool.submit(output_route.enter_context,setup)
+            start_flush = (api("glFlush",None) if args.startup_overlap and
+                           os.environ.get("NAC_LL422_STARTUP_READ_AHEAD")=="1" else None)
+            read_before_flip = (start_flush is not None and
+                                os.environ.get("NAC_LL422_READ_BEFORE_FLIP")=="1")
+            if args.audit_dir:
+                audit_file=args.audit_dir/f"{epoch}.json"
+                report["target_frames"]=args.frames
+                report["panel_samples"]=[]
+                def save_audit():
+                    audit_file.with_suffix(".crc").write_bytes(b"".join(crc_chunks))
+                    audit_file.write_text(json.dumps(report,allow_nan=False))
+                stack.callback(save_audit)
+                audit_start = Event()
+                def sample_mapped_output():
+                    audit_start.wait()
+                    if stop_tx.is_set():
+                        return
+                    print("NAC_LL422_AUDIT_START", report["first_mapped_seq"], flush=True)
+                    print("NAC_LL422_ROUTE", "mapped", report["first_mapped_seq"], flush=True)
+                    sample_tx()
+                sampler = Thread(target=sample_mapped_output)
+                sampler.start()
+                stack.callback(sampler.join)
+                stack.callback(audit_start.set)
+                stack.callback(stop_tx.set)
+            if args.stage_test:
+                from nac_ll422_stages import MovieStages
+                stages=MovieStages(m,stack,args.frames)
+            def audit_flip(row, marks=None):
+                finish_flip(row, marks)
+                if args.audit_dir and row and len(rows)<args.frames:
+                    rows.append(row)
+                    if len(rows)==args.frames:
+                        report["tx"]=fields("/sys/class/amhdmitx/amhdmitx0/config")
+                        report["mali_hz"]=int(bench["CLOCK"].read_text())
+                        print("NAC_LL422_AUDIT_FRAMES",len(rows),flush=True)
+            def source_valid():
+                # Sysfs timing and the AVI packet are sampled independently;
+                # one transient reading during a modeset must not end a film.
+                for delay in (0, .035, .045, .055):
+                    if delay:
+                        time.sleep(delay)
+                    rx = fields('/sys/class/hdmirx/hdmirx0/info')
+                    if rx.get('HDCP14 state') != '0' or rx.get('HDCP22 state') != '0':
+                        return False
+                    if live['chart_signal']() and legacy_avi()[1:3] == bytes((0x63, 1)):
+                        return True
+                report['end_input'] = {k:rx.get(k) for k in ('Hactive','Vactive','Frame Rate','Color Space','Dolby Vision')}
+                return False
+            def confirm_input_retirement():
+                # A rejected CLAIM transfers no DMA-BUF. RX may still report the
+                # old timing while VDIN is already stopping for the source change.
+                start=time.monotonic()
+                lost_since=None
+                reason=None
+                while time.monotonic()-start<.9:
+                    header=live["VDIN"].read_text().splitlines()[0].split()
+                    if "active=0" in header or any(x.startswith("epoch=") and x!=f"epoch={epoch}" for x in header):
+                        reason="pool retired"
+                        break
+                    now=time.monotonic()
+                    if live["chart_signal"]():
+                        lost_since=None
+                    elif lost_since is None:
+                        lost_since=now
+                    elif now-lost_since>=.06:
+                        reason="source changed"
+                        break
+                    time.sleep(.02)
+                report["retired_claim"]={"reason":reason,"elapsed_ms":round(1000*(time.monotonic()-start),3)}
+                return reason is not None
+            def show_native():
+                nonlocal last_status
+                queue.wait(drm, 1)
+                queue.detach()
+                queue.wait(drm, 1)
+                output_route.close()
+                switch(False)
+                route.unlink(missing_ok=True)
+                last_status = None
+            def prepare_startup(first_slot,first_row,setup=None):
+                nonlocal prefetched
+                buffered=[(first_slot,first_row)]
+                startup_slots.add(first_slot)
+                try:
+                    with ExitStack() as setup_scope:
+                        task=setup if setup is not None else begin_transport(
+                            setup_scope.enter_context(ThreadPoolExecutor(max_workers=1)))
+                        # A compatible 10-bit connector can be ready before the
+                        # first flip. Keep the next real frame in a second output
+                        # buffer so the first flip wait cannot stall its render.
+                        minimum_ready=1 if args.wire12 else 2
+                        while (not task.done() or len(buffered)<minimum_ready) and queue.free and mapping_requested():
+                            item=import_frame(report["delivered"])
+                            report["delivered"]+=1
+                            slot=queue.acquire()
+                            signal,seen=render(slot,item)
+                            startup_slots.add(slot)
+                            item.update(out_slot=slot,gpu_fence_ns=signal,gpu_observed_ns=seen,rebuilt=bool(m.table_rebuilt))
+                            buffered.append((slot,item))
+                        # The fourth input can reside in the existing private
+                        # texture until a confirmed flip frees an output slot.
+                        if not task.done() and mapping_requested():
+                            prefetched=import_frame(report["delivered"])
+                            report["delivered"]+=1
+                            if start_flush is not None:
+                                # The next EGL operation may wait on the connector for several refreshes.
+                                start_flush()
+                                prefetched["startup_stats_flushed_ns"]=clock()
+                        verify=task.result()
+                    if not mapping_requested() or not source_valid():
+                        return []
+                    first_row["submit_ns"]=clock()
+                    queue.ready(first_slot)
+                    startup_slots.discard(first_slot)
+                    buffered.pop(0)
+                    queue.wait(drm,1)
+                    verify()
+                    result=buffered.copy()
+                    buffered.clear()
+                    return result
+                finally:
+                    # Only completed GPU writes which were never submitted.
+                    for slot,_ in buffered:
+                        if slot in queue.rendering:
+                            queue.rendering.remove(slot)
+                            queue.free.add(slot)
+                        startup_slots.discard(slot)
+            try:
+                while True:
+                    count = report["delivered"]
+                    if args.audit_dir and not mapped:
+                        drain_crc()
+                        if not rows:
+                            crc_chunks.clear()
+                    if count % 12 == 0 and not source_valid():
+                        report["end"] = "input changed"
+                        break
+                    if panel_child.poll() is not None:
+                        raise RuntimeError("Playback panel exited")
+                    selected = mapping_requested()
+                    request_seen=clock() if selected and not mapped else None
+                    arm=early_setup and not selected and not mapped and armed_slot is None
+                    if selected and stages:
+                        stages.begin(report["presented"])
+                    try:
+                        if prefetched is None:
+                            row=import_frame(count,with_stats=selected or arm)
+                            report["delivered"]+=1
+                        else:
+                            row,prefetched=prefetched,None
+                            if not selected and m.peak_pending:
+                                m.finish_frame_stats()
+                    except RetiredInputNotice:
+                        if not confirm_input_retirement():
+                            raise
+                        report["end"]="input ended before claim"
+                        break
+                    except (OSError, TimeoutError):
+                        if live["chart_signal"]():
+                            raise
+                        report["end"] = "input ended"
+                        break
+                    if arm:
+                        # Prepare one real picture before advertising a switch. It remains
+                        # private until the first requested frame has its own output fence.
+                        armed_slot=queue.acquire()
+                        if armed_slot is None:
+                            raise RuntimeError("No output available for native prearm")
+                        startup_slots.add(armed_slot)
+                        _,armed_at=render(armed_slot)
+                        report["prearmed_real_frame"]={"seq":row["seq"],"fence_ns":armed_at}
+                        m.reset(m.ctx)
+                        m.scene_key=None
+                    if not count:
+                        ready.touch()
+                    if selected:
+                        if request_seen is not None and args.audit_dir:
+                            row["request_seen_ns"]=request_seen
+                            report.setdefault("requested_sequences",[row["seq"]])
+                        out = queue.acquire()
+                        if out is None:
+                            raise RuntimeError("No retired output buffer")
+                        setup=None
+                        if not mapped and armed_slot is not None:
+                            row["setup_requested_ns"]=clock()
+                            setup=begin_transport(setup_worker)
+                        signal,seen=render(out,row)
+                        if armed_slot is not None:
+                            queue.rendering.remove(armed_slot)
+                            queue.free.add(armed_slot)
+                            startup_slots.discard(armed_slot)
+                            armed_slot=None
+                        if (((read_before_flip and mapped) or "startup_stats_flushed_ns" in row)
+                                and queue.pending is not None and prefetched is None and
+                                poll.poll(0)==[(ctl.fileno(),select.POLLIN)]):
+                            # This output fence also completes all reads of the private input.
+                            # Unpack one already waiting notice before waiting for the prior flip.
+                            try:
+                                prefetched=import_frame(report["delivered"])
+                            except RetiredInputNotice:
+                                if not confirm_input_retirement():
+                                    raise
+                                # This completed output has never been handed to KMS.
+                                queue.rendering.remove(out)
+                                queue.free.add(out)
+                                report["end"]="input ended before next claim"
+                                break
+                            report["delivered"]+=1
+                            row["next_input_released_ns"]=clock()
+                            if read_before_flip:
+                                start_flush()
+                        if queue.pending is not None:
+                            audit_flip(pending_audit if pending_audit is not None else {})
+                            pending_audit=None
+                        trace=args.audit_dir and len(rows)<args.frames
+                        if trace:
+                            row.update(out_slot=out,gpu_fence_ns=signal,gpu_observed_ns=seen,
+                                       rebuilt=bool(m.table_rebuilt),submit_ns=clock())
+                            if stages:
+                                stages.record(row)
+                        buffered=[]
+                        if not mapped and args.startup_overlap:
+                            buffered=prepare_startup(out,row,setup)
+                            if queue.current!=out:
+                                output_route.close()
+                                if not source_valid():
+                                    report["end"]="input changed during HDMI setup"
+                                    break
+                                continue
+                        elif not mapped and args.wire12:
+                            first_carrier_flip(output_route,transport(drm,switch,report["transport12"]),
+                                               queue,drm,out)
+                        else:
+                            if not mapped:
+                                if os.environ.get("NAC_LL422_OUTPUT_DEPTH")=="10":
+                                    from nac_ll422_transport import ten_bit_output
+                                    output_route.enter_context(ten_bit_output(drm,switch))
+                                else:
+                                    switch()
+                            queue.ready(out)
+                        if not mapped:
+                            marks = {} if args.audit_dir and not report.get("audit_started") else None
+                            audit_flip(row if trace or latency_socket is not None else {}, marks)
+                            if args.audit_dir and not report.get("audit_started"):
+                                report["audit_started"]=True
+                                report["first_mapped_seq"]=row["seq"]
+                                audit_start.set()
+                                marks["sampler_signalled"]=clock()
+                                report["first_flip_work_ns"]=marks
+                            for slot,item in buffered:
+                                if queue.pending is not None:
+                                    audit_flip(pending_audit if pending_audit is not None else {})
+                                item["submit_ns"]=clock()
+                                queue.ready(slot)
+                                item["submit_return_ns"]=clock()
+                                startup_slots.discard(slot)
+                                pending_audit=item if trace or latency_socket is not None else None
+                                report["presented"]+=1
+                        elif trace or latency_socket is not None:
+                            pending_audit=row
+                        if args.audit_dir and len(rows)==args.frames and not crc_closed:
+                            if queue.last_flip[0]-rows[-1]["vblank"]>=3:
+                                drain_crc()
+                                stop_tx.set()
+                                crc_closed=True
+                        report["presented"] += 1
+                    elif mapped:
+                        show_native()
+                    if selected != mapped:
+                        report["toggles"] += 1
+                        if not (selected and args.audit_dir and report["toggles"]==1):
+                            print("NAC_LL422_ROUTE", "mapped" if selected else "native",
+                                  row["seq"], flush=True)
+                    mapped = selected
+            finally:
+                if setup_worker is not None:
+                    setup_worker.shutdown(wait=True)
+                for slot in startup_slots & queue.rendering:
+                    queue.rendering.remove(slot)
+                    queue.free.add(slot)
+                ready.unlink(missing_ok=True)
+                MAPPING_REQUEST.unlink(missing_ok=True)
+                try: show_native()
+                finally: output_route.close()
+            return
+        for idx in range(args.frames):
+            row=import_frame(idx)
+            rows.append(row)
+            out=queue.acquire()
+            if out is None:
+                raise RuntimeError("no safe AB30 buffer")
+            signal,seen=render(out)
+            row.update(out_slot=out,gpu_fence_ns=signal,gpu_observed_ns=seen,
+                       rebuilt=bool(m.table_rebuilt))
+            if idx:
+                finish_flip(rows[idx-1])
+            else:
+                switch()
+                sampler=Thread(target=sample_tx)
+                sampler.start()
+                stack.callback(sampler.join)
+                stack.callback(stop_tx.set)
+            row["submit_ns"]=clock()
+            queue.ready(out)
+        finish_flip(rows[-1])
+        # Keep the last mapped FB on-screen while the source continues moving.
+        # Input probes and these extra refreshes are outside the timed window.
+        from plane_layout import query
+        probe=U()
+        api("glGenFramebuffers",None,I,P)(1,C.byref(probe))
+        stack.callback(api("glDeleteFramebuffers",None,I,P),1,C.byref(probe))
+        report["hold"]={"start_vblank":query(drm,0x3a,"=IIqq",1,1,0,0)[1],"input":[]}
+        for i in range(7):
+            f=import_frame(args.frames+i,with_stats=i==6)
+            m.bindfb(0x8ca8,probe.value)
+            api("glFramebufferTexture2D",None,U,U,U,U,I)(0x8ca8,0x8ce0,0x0de1,tex.value,0)
+            if api("glCheckFramebufferStatus",U,U)(0x8ca8)!=0x8cd5:
+                raise RuntimeError("private pair readback incomplete")
+            point=(C.c_ushort*4)()
+            api("glReadPixels",None,I,I,I,I,U,U,P)(60,1080,1,1,0x8d99,0x1403,point)
+            if m.error(): raise RuntimeError("input motion probe failed")
+            report["hold"]["input"].append([f["seq"],*point])
+            if i==6:
+                # Color probes share one source frame and sit outside the timing window.
+                points=report["color_probes"]=[]
+                for x in range(120,3840,240):
+                    api("glReadPixels",None,I,I,I,I,U,U,P)(x//2,1080,1,1,0x8d99,0x1403,point)
+                    points.append(dict(x=x,row=1080,cb_y0_cr_y1=list(point)))
+                if m.error(): raise RuntimeError("color input readback failed")
+                out=queue.acquire()
+                if out is None: raise RuntimeError("no buffer for motion resumption")
+                render(out)
+                queue.ready(out)
+                queue.wait(drm,1)
+                report["hold"]["resume_vblank"]=queue.last_flip[0]
+                plane,crtc,fb,*_=query(drm,0xb6,"=6IQ",queue.submit.plane,0,0,0,0,0,0)
+                if queue.current!=out or crtc!=queue.crtc or fb!=queue.submit.fbs[out]:
+                    raise RuntimeError("color sample differs from active scanout buffer")
+                report["color_plane"]={"plane":plane,"crtc":crtc,"fb":fb,"seq":f["seq"]}
+                m.bindfb(0x8ca8,targets[out][0])
+                for sample in points:
+                    packed=U()
+                    api("glReadPixels",None,I,I,I,I,U,U,P)(sample["x"],1080,1,1,0x1908,0x8368,C.byref(packed))
+                    sample["ab30_rgb"]=[(packed.value>>n)&1023 for n in (0,10,20)]
+                    sample["alpha2"]=packed.value>>30
+                if m.error(): raise RuntimeError("mapped AFBC color readback failed")
+                query(drm,0x3a,"=IIqq",1,3,0,0)
+        drain_crc()
+        report["tx"]=fields("/sys/class/amhdmitx/amhdmitx0/config")
+        report["vpp"]=Path("/sys/class/video/process_fmt").read_text().strip()
+        report["output_policy"]={p:(Path("/sys/module/aml_media/parameters")/p).read_text().strip()
+                                 for p in ("hdr_policy","force_output","dolby_vision_enable","cur_csc_type")}
+        Path("/sys/class/amvecm/hdr_dbg").read_text()
+        report["stats"]=list(m.native_metadata)
+        report["mali_hz"]=int(bench["CLOCK"].read_text())
+        tx=report["tx"]
+        if tx.get("EOTF")!="SDR" or tx.get("Colourimetry")!=film_gamut or not tx.get("VIC","").endswith("3840x2160p24hz"):
+            raise ValueError("unexpected mapped HDMI signal")
+
+
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("release",type=Path)
+    parser.add_argument("result",type=Path)
+    parser.add_argument("--preflight",type=Path)
+    parser.add_argument("--frames",type=int,choices=range(60,2161),metavar="60..2160")
+    parser.add_argument("--preimport", action="store_true")
+    parser.add_argument("--audit-dir",type=Path,default=os.environ.get("NAC_LL422_AUDIT_DIR"),
+                        help="record bounded playback flip times and per-refresh CRCs to a trial directory")
+    parser.add_argument("--playback", action="store_true",
+                        help="continuous capture with the foreground's confirmed mapping switch")
+    parser.add_argument("--wire12", action="store_true",
+                        default=os.environ.get("NAC_LL422_WIRE12")=="1",
+                        help="use the loopback-qualified 12-bit carrier on the trial foreground")
+    args=parser.parse_args()
+    args.equal_trial=os.environ.get("NAC_LL422_EQUAL_LOOKUP")=="1"
+    args.two_pairs=os.environ.get("NAC_LL422_TWO_PAIRS")=="1"
+    args.startup_overlap=os.environ.get("NAC_LL422_STARTUP_OVERLAP")=="1"
+    if args.startup_overlap and not (args.playback and
+            ((args.wire12 and args.two_pairs) or (not args.wire12 and os.environ.get("NAC_LL422_OUTPUT_DEPTH")=="10"))):
+        parser.error("startup overlap requires two-pair 12-bit or 10-bit playback")
+    if args.two_pairs and not args.equal_trial:
+        parser.error("two-pair decode requires the same 12-bit candidate")
+    args.stage_test=os.environ.get("NAC_LL422_STAGE_TEST")=="1"
+    args.tail_probe=os.environ.get("NAC_LL422_TAIL_PROBE")=="1"
+    if args.tail_probe and (args.stage_test or not args.audit_dir or not args.playback):
+        parser.error("tail timing requires separate audited playback")
+    if args.equal_trial and (args.stage_test or not args.wire12):
+        parser.error("equal-pair playback requires the separate 12-bit trial")
+    if args.stage_test and not (args.audit_dir and args.playback):
+        parser.error("stage measurement requires audited playback")
+    if args.frames is None:
+        args.frames=2160 if args.audit_dir else 240
+    if args.audit_dir and not (args.playback and args.audit_dir.is_dir() and
+                               (args.wire12 or os.environ.get("NAC_LL422_OUTPUT_DEPTH")=="10")):
+        parser.error("audit requires playback with a known output format and an existing trial directory")
+    if args.wire12 and not (args.preflight or args.playback):
+        parser.error("wire12 requires isolated playback or offscreen preflight")
+    if args.playback:
+        if args.preflight:
+            parser.error("playback and preflight are separate sessions")
+        args.preimport = True
+        def stop_session(signum, _frame):
+            raise SystemExit(128 + signum)
+        signal.signal(signal.SIGTERM, stop_session)
+    release=args.release.resolve()
+    reader=release/"foreground-reader.py"
+    if bench["hashfile"](reader) not in bench["READER_HASHES"] or bench["hashfile"](release/"libplacebo.so.387")!=bench["LIB_SHA"]:
+        raise ValueError("daily renderer or libplacebo fingerprint mismatch")
+    sys.path.insert(0,str(release))
+    os.environ.update(NIGHT_ARC_MAP=str(HERE/"chain.so"),NIGHT_ARC_MAP_CHECK="1",
+                      NIGHT_ARC_MAP_MODE="atlas",NIGHT_ARC_LIVE_VOLUME="1",NIGHT_ARC_NATIVE_PEAK="1",
+                      NIGHT_ARC_EARLY_NATIVE_STATS="1",NIGHT_ARC_VOLUME_COPY="direct-queued",
+                      NIGHT_ARC_OUTPUT_PROFILE="sdr-bt2020",NIGHT_ARC_SHADER_CACHE=str(HERE/"shader-cache.bin"))
+    # Bind the verified build even when launched from a bare CE service.
+    placebo = C.CDLL(str(release / "libplacebo.so.387"), mode=C.RTLD_GLOBAL)
+    adapter=C.CDLL(os.environ["NIGHT_ARC_MAP"])
+    adapter.nac_probe_normalizer.restype=C.c_char_p
+    lookup=adapter.nac_probe_normalizer().decode()+bench["PAIR_READ"]
+    sys.argv=[str(reader),str(args.result.parent),"1","queue"]
+    scope=dict(__name__="__main__",__file__=str(reader),_exercise=run_trial,_lookup_reader=lookup)
+    primaries=os.environ.get("NAC_SDR_PRIMARIES","bt2020")
+    report={"frames":[],"output":"AFBC 32x8 AB30","target_primaries":primaries,"input":"player-led limited BT.2020 NC interpreted as PQ"}
+    try:
+        source=bench["instrument"](reader.read_text(),"pair")
+        if args.wire12:
+            from nac_ll422_carrier import carrier_shader,instrument_carrier
+            scope["_carrier_shader"]=lambda atlas:carrier_shader(atlas,True,True,args.equal_trial,primaries)
+            scope["_video_carrier_shader"]=lambda atlas:carrier_shader(atlas,True,False,args.equal_trial,primaries)
+            source=instrument_carrier(source,split_panel=True)
+        exec(compile(source,str(reader),"exec"),scope)
+        if not args.playback and len(report["frames"])!=(2 if args.preflight else args.frames):
+            raise RuntimeError("incomplete renderer run")
+    except BaseException as exc:
+        report["error"]=repr(exc)
+        raise
+    finally:
+        args.result.write_text(json.dumps(report,allow_nan=False))

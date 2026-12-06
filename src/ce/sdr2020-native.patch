@@ -1,0 +1,62 @@
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_ctl.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_ctl.c
+@@ -6373,6 +6373,29 @@
+ 	}
+ }
+ 
++/* Keep explicit SDR BT.2020 NCL colour information on the native HDMI
++ * YUV422 path. The display pipeline otherwise falls back to HD BT.709
++ * when the vframe video-signal-present flag is clear.
++ */
++u32 vdin_hdmi_sdr_signal(struct vdin_dev_s *devp, u32 signal)
++{
++	const struct tvin_sig_property_s *p = &devp->prop;
++
++	if (!IS_HDMI_SRC(devp->parm.port) || p->color_format != TVIN_YUV422 ||
++	    devp->format_convert != VDIN_FORMAT_CONVERT_YUV_YUV422 ||
++	    p->avi_colorimetry != 3 || p->avi_ext_colorimetry != 6 ||
++	    p->dolby_vision || p->hdr10p_info.hdr10p_on || p->cuva_info.cuva_on)
++		return signal;
++	if (p->hdr_info.hdr_state != HDR_STATE_NULL &&
++	    !(p->hdr_info.hdr_state == HDR_STATE_GET &&
++	      p->hdr_info.hdr_data.eotf == EOTF_SDR))
++		return signal;
++
++	/* Preserve the capture range and upper flags. BT.709 transfer is SDR. */
++	return (signal & ~0x00ffffffU) | BIT(29) | BIT(24) |
++	       (9U << 16) | (1U << 8) | 9U;
++}
++
+ void vdin_set_drm_data(struct vdin_dev_s *devp,
+ 		       struct vframe_s *vf)
+ {
+@@ -6459,6 +6482,8 @@
+ 			(vf->signal_type & (~0xFF00)));
+ 	}
+ 
++	vf->signal_type = vdin_hdmi_sdr_signal(devp, vf->signal_type);
++
+ 	/* hdr10+ check */
+ 	vdin_hdr10plus_check(devp, vf);
+ 
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_ctl.h
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_ctl.h
+@@ -279,6 +279,7 @@
+ 
+ void vdin_urgent_patch_resume(unsigned int offset);
+ int vdin_hdr_sei_error_check(struct vdin_dev_s *devp);
++u32 vdin_hdmi_sdr_signal(struct vdin_dev_s *devp, u32 signal);
+ void vdin_set_drm_data(struct vdin_dev_s *devp,
+ 		       struct vframe_s *vf);
+ void vdin_set_freesync_data(struct vdin_dev_s *devp,
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_sm.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_sm.c
+@@ -695,7 +695,7 @@
+ 	else
+ 		devp->parm.info.low_latency = 0;
+ 
+-	devp->parm.info.signal_type = signal_type;
++	devp->parm.info.signal_type = vdin_hdmi_sdr_signal(devp, signal_type);
+ 	/* hdmirx avi colorimetry bit[11:8] + ext_colorimetry bit[15:12] */
+ 	devp->parm.info.input_colorimetry =
+ 		vdin_get_rx_avi_colorimetry(devp, devp->parm.info.input_colorimetry);

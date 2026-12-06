@@ -1,0 +1,172 @@
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -117,6 +117,11 @@
+  * binding, producer completion or GPU access.
+  */
+ static DEFINE_MUTEX(vdin_nac_api_lock);
++/* STOP holds fe_lock while waiting for receiver work to finish. A receiver
++ * must never wait for api_lock, whose holder can be waiting for fe_lock.
++ * Take lookup_lock only around publication, withdrawal and token lookup.
++ */
++static DEFINE_MUTEX(vdin_nac_lookup_lock);
+ static struct vdin_dev_s *vdin_nac_ready_devp;
+ 
+ /* A12B140D: declaration required by earlier stop/unregister call sites. */
+@@ -136,6 +141,7 @@
+ struct vdin_nac_binding {
+     struct vdin_nac_ext_pool view;
+     struct vdin_nac_attachment slots[VDIN_CANVAS_MAX_CNT];
++    bool stop_entered; /* protected by vdin_nac_lookup_lock */
+     bool ever_start_attempted;
+     bool prestart_trial_only; /* A140Q: immutable until unbind */
+ };
+@@ -266,8 +272,10 @@
+         view->allocation_id = in->allocation_id;
+         view->generation = in->generation;
+     }
++    mutex_lock(&vdin_nac_lookup_lock);
+     devp->nac_binding = binding;
+     devp->nac_ext_pool = &binding->view;
++    mutex_unlock(&vdin_nac_lookup_lock);
+     mutex_unlock(&devp->fe_lock);
+     return 0;
+ fail:
+@@ -299,9 +307,11 @@
+     }
+     devp->nac_mif_armed = false;
+     devp->nac_mif_arm_epoch = 0;
++    mutex_lock(&vdin_nac_lookup_lock);
+     devp->nac_ext_pool = NULL;
+     devp->nac_binding = NULL;
+     memset(devp->nac_vfe, 0, sizeof(devp->nac_vfe));
++    mutex_unlock(&vdin_nac_lookup_lock);
+     mutex_unlock(&devp->fe_lock);
+     vdin_nac_discard_unstarted(binding);
+     return 0;
+@@ -819,18 +829,22 @@
+     if (!vf || !out)
+         return -EINVAL;
+     memset(out, 0, sizeof(*out));
+-    mutex_lock(&vdin_nac_api_lock);
++    mutex_lock(&vdin_nac_lookup_lock);
+     devp = vdin_nac_ready_devp;
+     if (!devp || !devp->dtdata ||
+         devp->dtdata->hw_ver != VDIN_HW_T7 ||
+         !(READ_ONCE(devp->flags) & VDIN_FLAG_DEC_STARTED)) {
+         ret = -ENODEV;
+-        goto out_unlock_api;
++        goto out_unlock_lookup;
++    }
++    if (devp->nac_binding && devp->nac_binding->stop_entered) {
++        ret = -ESHUTDOWN;
++        goto out_unlock_lookup;
+     }
+     index = vf->index;
+     if (index >= VDIN_CANVAS_MAX_CNT) {
+         ret = -ERANGE;
+-        goto out_unlock_api;
++        goto out_unlock_lookup;
+     }
+ 
+     spin_lock_irqsave(&devp->nac_bridge_lock, irqflags);
+@@ -861,8 +875,8 @@
+     ret = 0;
+ out_unlock:
+     spin_unlock_irqrestore(&devp->nac_bridge_lock, irqflags);
+-out_unlock_api:
+-    mutex_unlock(&vdin_nac_api_lock);
++out_unlock_lookup:
++    mutex_unlock(&vdin_nac_lookup_lock);
+     return ret;
+ }
+ EXPORT_SYMBOL_GPL(vdin_nac_bridge_borrow_token);
+@@ -2339,6 +2353,17 @@
+ 		return;
+ 	}
+ 
++	/* Close admission before any early stop return. Existing native GETs
++	 * can still reach PUT during the provider's light-unregister callback.
++	 * The binding is single-start and remains pinned after a stop.
++	 */
++	if (READ_ONCE(devp->nac_binding)) {
++		mutex_lock(&vdin_nac_lookup_lock);
++		if (devp->nac_binding && READ_ONCE(devp->nac_binding->ever_start_attempted))
++			devp->nac_binding->stop_entered = true;
++		mutex_unlock(&vdin_nac_lookup_lock);
++	}
++
+ #ifdef CONFIG_CMA
+ 	if (devp->cma_mem_alloc == 0 && devp->cma_config_en &&
+ 		/* In vdin v4l2 mode,the process should goes down */
+@@ -7479,7 +7504,9 @@
+ 	if (devp->index == 0 && devp->dtdata &&
+ 	    devp->dtdata->hw_ver == VDIN_HW_T7) {
+ 		mutex_lock(&vdin_nac_api_lock);
++		mutex_lock(&vdin_nac_lookup_lock);
+ 		WRITE_ONCE(vdin_nac_ready_devp, devp);
++		mutex_unlock(&vdin_nac_lookup_lock);
+ 		mutex_unlock(&vdin_nac_api_lock);
+ 	}
+ 	pr_info("%s: driver initialized ok\n", __func__);
+@@ -7517,8 +7544,10 @@
+ 	 */
+ 	if (devp->index == 0) {
+ 		mutex_lock(&vdin_nac_api_lock);
++		mutex_lock(&vdin_nac_lookup_lock);
+ 		if (vdin_nac_ready_devp == devp)
+ 			WRITE_ONCE(vdin_nac_ready_devp, NULL);
++		mutex_unlock(&vdin_nac_lookup_lock);
+ 		mutex_unlock(&vdin_nac_api_lock);
+ 		if (READ_ONCE(devp->nac_binding))
+ 			pr_err("vdin0 NAC binding present at removal; "
+--- a/common_drivers/drivers/media/nac_core/nac_core_owner.c
++++ b/common_drivers/drivers/media/nac_core/nac_core_owner.c
+@@ -22,6 +22,10 @@
+ 
+ struct nac_core_owner_pool;
+ static DEFINE_MUTEX(nac_core_owner_lock);
++/* Never hold this lock across a call into VDIN: receiver work acquires
++ * it while STOP, under fe_lock, can be synchronously draining that work.
++ */
++static DEFINE_MUTEX(nac_core_lookup_lock);
+ static struct nac_core_owner_pool *nac_core_owner_active;
+ /* A12B100: NAC owns physically contiguous FRAME BACKING, not VDIN.
+  * Explicit in-kernel allocation API only; no ioctl, sysfs, heap name or
+@@ -476,7 +480,9 @@
+     if (ret)
+         goto free_owner;
+     owner->bound = true;
++    mutex_lock(&nac_core_lookup_lock);
+     nac_core_owner_active = owner;
++    mutex_unlock(&nac_core_lookup_lock);
+     kfree(req);
+     mutex_unlock(&nac_core_owner_lock);
+     return 0;
+@@ -505,7 +511,9 @@
+     ret = vdin_nac_pool_abort_vdin0_unstarted();
+     if (ret)
+         goto unlock;
++    mutex_lock(&nac_core_lookup_lock);
+     nac_core_owner_active = NULL;
++    mutex_unlock(&nac_core_lookup_lock);
+     nac_core_owner_free(owner);
+ unlock:
+     mutex_unlock(&nac_core_owner_lock);
+@@ -523,7 +531,7 @@
+         token->frame_bytes != NAC_CORE_OWNER_BYTES ||
+         token->producer_done || token->gpu_read_allowed)
+         return ERR_PTR(-EINVAL);
+-    mutex_lock(&nac_core_owner_lock);
++    mutex_lock(&nac_core_lookup_lock);
+     owner = nac_core_owner_active;
+     i = token->slot_id;
+     if (owner && owner->bound && owner->epoch == token->epoch &&
+@@ -534,7 +542,7 @@
+         uvm = owner->uvm_dmabufs[i];
+         get_dma_buf(uvm);
+     }
+-    mutex_unlock(&nac_core_owner_lock);
++    mutex_unlock(&nac_core_lookup_lock);
+     return uvm ? uvm : ERR_PTR(-ESTALE);
+ }
+ 

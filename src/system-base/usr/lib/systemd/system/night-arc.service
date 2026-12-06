@@ -1,0 +1,12 @@
+[Unit]
+Description=NIGHT ARC video processor and settings
+After=local-fs.target systemd-udev-trigger.service
+
+[Service]
+ExecStart=/usr/lib/night-arc/start
+Restart=always
+RestartSec=2
+TimeoutStopSec=8
+
+[Install]
+WantedBy=graphical.target

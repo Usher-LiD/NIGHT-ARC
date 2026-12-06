@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+base=$(dirname "$(readlink -f "$0")")
+cd "$base"
+# When the external format is unsupported or absent the settings UI still works.
+while :; do
+    profile=$(awk '/^Hactive:/ {w=$2} /^Vactive:/ {h=$2} /^Frame Rate:/ {r=$3} /^HDR EOTF:/ {e=$3} END {if(w==1920 && h==1080 && r>=5900 && r<=6100 && e=="SDR") print "menu"; if(w==3840 && h==2160 && r>=2300 && r<=2500 && e=="SMPTE_ST_2048") print "film"}' /sys/class/hdmirx/hdmirx0/info)
+    if [ -n "$profile" ]; then ./native --appliance "$profile" || echo "Video route released"; fi
+    ./settings-display "$base/settings.py" || sleep 2
+done

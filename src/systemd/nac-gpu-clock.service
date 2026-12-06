@@ -1,0 +1,16 @@
+[Unit]
+Description=NIGHT ARC 900 MHz GPU clock
+After=local-fs.target systemd-modules-load.service
+Before=night-arc.service
+ConditionPathExists=/sys/kernel/debug/meson-clk-msr/clks/cts_mali_clk
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=nac-gpu-clock
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 -B /storage/.config/nac-gpu-clock/nac-gpu900-run.py --daily-start
+ExecStopPost=/usr/bin/python3 -B /storage/.config/nac-gpu-clock/nac-gpu900-run.py --daily-stop
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,210 @@
+diff --git a/src/dispatch.c b/src/dispatch.c
+index 4bae988..d855737 100644
+--- a/src/dispatch.c
++++ b/src/dispatch.c
+@@ -306,7 +306,7 @@ static void generate_shaders(pl_dispatch dp,
+     pl_str_builder pre = dp->tmp[TMP_PRELUDE];
+     ADD(pre, "#version %d%s\n", gpu->glsl.version,
+         (gpu->glsl.gles && gpu->glsl.version > 100) ? " es" : "");
+-    if (pass_params->type == PL_PASS_COMPUTE)
++    if (pass_params->type == PL_PASS_COMPUTE && !gpu->glsl.gles)
+         ADD(pre, "#extension GL_ARB_compute_shader : enable\n");
+ 
+     // Enable this unconditionally if the GPU supports it, since we have no way
+@@ -363,7 +363,7 @@ static void generate_shaders(pl_dispatch dp,
+         ADD(pre, "#extension GL_ARB_shader_image_load_store : enable\n");
+     if (has_ubo)
+         ADD(pre, "#extension GL_ARB_uniform_buffer_object : enable\n");
+-    if (has_ssbo)
++    if (has_ssbo && !gpu->glsl.gles)
+         ADD(pre, "#extension GL_ARB_shader_storage_buffer_object : enable\n");
+     if (has_texel)
+         ADD(pre, "#extension GL_ARB_texture_buffer_object : enable\n");
+@@ -513,7 +513,7 @@ static void generate_shaders(pl_dispatch dp,
+             pl_tex tex = sd->binding.object;
+             const char *format = tex->params.format->glsl_format;
+             int dims = pl_tex_params_dimension(tex->params);
+-            if (gpu->glsl.vulkan) {
++            if (gpu->glsl.vulkan || gpu->glsl.gles) {
+                 if (format) {
+                     ADD(pre, "layout(binding=%d, %s) ", desc->binding, format);
+                 } else {
+@@ -528,8 +528,8 @@ static void generate_shaders(pl_dispatch dp,
+                 ADD(pre, " coherent");
+             if (sd->memory & PL_MEMORY_VOLATILE)
+                 ADD(pre, " volatile");
+-            ADD(pre, " restrict uniform %s "$";\n",
+-                types[dims], sh_ident_unpack(desc->name));
++            ADD(pre, " restrict uniform %s%s "$";\n",
++                gpu->glsl.gles ? "highp " : "", types[dims], sh_ident_unpack(desc->name));
+             break;
+         }
+ 
+@@ -569,7 +569,7 @@ static void generate_shaders(pl_dispatch dp,
+             pl_buf buf = sd->binding.object;
+             const char *format = buf->params.format->glsl_format;
+             char prefix = sampler_prefixes[buf->params.format->type];
+-            if (gpu->glsl.vulkan) {
++            if (gpu->glsl.vulkan || gpu->glsl.gles) {
+                 if (format) {
+                     ADD(pre, "layout(binding=%d, %s) ", desc->binding, format);
+                 } else {
+diff --git a/src/opengl/gpu.c b/src/opengl/gpu.c
+index 0ac0696..41e4a43 100644
+--- a/src/opengl/gpu.c
++++ b/src/opengl/gpu.c
+@@ -158,7 +158,8 @@ pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_para
+                 params->max_glsl_version, glsl->version);
+     }
+ 
+-    if (gl_test_ext(gpu, "GL_ARB_compute_shader", 43, 0) && glsl->version >= 420) {
++    if (gl_test_ext(gpu, "GL_ARB_compute_shader", 43, 31) &&
++        glsl->version >= (p->gles_ver ? 310 : 420)) {
+         glsl->compute = !params->no_compute;
+         get(GL_MAX_COMPUTE_SHARED_MEMORY_SIZE, &glsl->max_shmem_size);
+         get(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, &glsl->max_group_threads);
+@@ -222,6 +223,11 @@ pl_gpu pl_gpu_create_gl(pl_log log, pl_opengl pl_gl, const struct pl_opengl_para
+         }
+     }
+ 
++    if (p->gles_ver >= 31 && glsl->version >= 310) {
++        limits->max_buf_size = SIZE_MAX;
++        get(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &limits->max_ssbo_size);
++    }
++
+     get(GL_MAX_TEXTURE_SIZE, &limits->max_tex_2d_dim);
+     if (gl_test_ext(gpu, "GL_EXT_texture3D", 21, 30))
+         get(GL_MAX_3D_TEXTURE_SIZE, &limits->max_tex_3d_dim);
+@@ -517,9 +523,19 @@ bool gl_buf_read(pl_gpu gpu, pl_buf buf, size_t offset,
+ 
+     struct pl_buf_gl *buf_gl = PL_PRIV(buf);
+     gl->BindBuffer(GL_ARRAY_BUFFER, buf_gl->buffer);
+-    gl->GetBufferSubData(GL_ARRAY_BUFFER, buf_gl->offset + offset, size, dest);
++    bool read_ok = true;
++    if (gpu->glsl.gles) {
++        void *ptr = gl->MapBufferRange(GL_ARRAY_BUFFER, buf_gl->offset + offset, size, GL_MAP_READ_BIT);
++        read_ok = ptr != NULL;
++        if (ptr) {
++            memcpy(dest, ptr, size);
++            read_ok = gl->UnmapBuffer(GL_ARRAY_BUFFER);
++        }
++    } else {
++        gl->GetBufferSubData(GL_ARRAY_BUFFER, buf_gl->offset + offset, size, dest);
++    }
+     gl->BindBuffer(GL_ARRAY_BUFFER, 0);
+-    bool ok = gl_check_err(gpu, "gl_buf_read");
++    bool ok = gl_check_err(gpu, "gl_buf_read") && read_ok;
+     RELEASE_CURRENT();
+     return ok;
+ }
+diff --git a/src/opengl/gpu_pass.c b/src/opengl/gpu_pass.c
+index c5bcf52..f7986ba 100644
+--- a/src/opengl/gpu_pass.c
++++ b/src/opengl/gpu_pass.c
+@@ -292,6 +292,8 @@ pl_pass gl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
+         switch (desc->type) {
+         case PL_DESC_SAMPLED_TEX:
+         case PL_DESC_STORAGE_IMG: {
++            if (desc->type == PL_DESC_STORAGE_IMG && gpu->glsl.gles)
++                break; // GLES image units use explicit layout bindings.
+             // For compatibility with older OpenGL, we need to explicitly
+             // update the texture/image unit bindings after creating the shader
+             // program, since specifying it directly requires GLSL 4.20+
+@@ -305,6 +307,9 @@ pl_pass gl_pass_create(pl_gpu gpu, const struct pl_pass_params *params)
+             break;
+         }
+         case PL_DESC_BUF_STORAGE: {
++            // GLES binds SSBOs through the shader layout qualifier.
++            if (gpu->glsl.gles)
++                break;
+             GLuint idx = gl->GetProgramResourceIndex(pass_gl->program,
+                                                      GL_SHADER_STORAGE_BLOCK,
+                                                      desc->name);
+diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
+index f9e8120..3a698af 100644
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -1355,10 +1355,18 @@ bool pl_shader_detect_peak(pl_shader sh, struct pl_color_space csp,
+ 
+     const bool use_histogram = params->percentile > 0 && params->percentile < 100;
+     size_t shmem_req = 5 * sizeof(uint32_t);
++    // Keep the same 16x16 statistics and integer rounding as the atomic path.
++    // On GLES without subgroups, combine samples in registers before atomics.
++    const bool reduce_in_rows = gpu->glsl.gles && !gpu->glsl.subgroup_size &&
++        !use_histogram && gpu->glsl.max_group_threads >= 256 &&
++        gpu->glsl.max_group_size[0] >= 16 && gpu->glsl.max_group_size[1] >= 16 &&
++        gpu->glsl.max_shmem_size >= 5 * sizeof(uint32_t) + 256 * 2 * sizeof(uint32_t);
++    if (reduce_in_rows)
++        shmem_req += 256 * 2 * sizeof(uint32_t);
+     if (use_histogram)
+         shmem_req += sizeof(uint32_t[HIST_BINS]);
+ 
+-    if (!sh_try_compute(sh, 16, 16, true, shmem_req)) {
++    if (!sh_try_compute(sh, 16, 16, !reduce_in_rows, shmem_req)) {
+         PL_ERR(sh, "HDR peak detection requires compute shaders with support "
+                "for at least %zu bytes of shared memory! (avail: %zu)",
+                shmem_req, sh_glsl(sh).max_shmem_size);
+@@ -1441,15 +1449,20 @@ retry_ssbo:
+         GLSLH("shared uint "$"[%u]; \n", wg_hist, HIST_BINS);
+     }
+ 
++    ident_t pixel_values = NULL_IDENT;
++    if (reduce_in_rows) {
++        pixel_values = sh_fresh(sh, "peak_samples");
++        GLSLH("shared uvec2 "$"[256]; \n", pixel_values);
++    }
+     sh_describe(sh, "peak detection");
+ #pragma GLSL /* pl_shader_detect_peak */                                        \
+     {                                                                           \
+     const uint wg_size = gl_WorkGroupSize.x * gl_WorkGroupSize.y;               \
+-    const uint wg_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;\
+-    const uint local_idx = gl_LocalInvocationIndex;                             \
+-    const uint slice = wg_idx % ${const uint: SLICES};                          \
+-    const uint hist_base = slice * ${const uint: HIST_BINS};                    \
+-    const vec4 color_orig = color;                                              \
++    uint wg_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;\
++    uint local_idx = gl_LocalInvocationIndex;                             \
++    uint slice = wg_idx % ${const uint: SLICES};                          \
++    uint hist_base = slice * ${const uint: HIST_BINS};                    \
++    vec4 color_orig = color;                                              \
+     if (local_idx == 0u)                                                        \
+         $wg_sum = $wg_max = $wg_black = $wg_lin = $wg_rgb = 0u;                 \
+     @if (use_histogram) {                                                       \
+@@ -1510,7 +1523,28 @@ retry_ssbo:
+         @}                                                                      \
+     @}                                                                          \
+                                                                                 \
+-    @if (has_subgroups) {                                                       \
++    @if (reduce_in_rows) {                                                      \
++        $pixel_values[local_idx] = uvec2(y_pq, m_lin);                          \
++        barrier();                                                              \
++        if (local_idx < 32u) {                                                  \
++            uvec2 sums = uvec2(0), maxima = uvec2(0);                           \
++            uint zeros = 0u;                                                    \
++            for (uint row = 0u; row < 256u; row += 32u) {                       \
++                uvec2 v = $pixel_values[row + local_idx];                       \
++                sums += v;                                                      \
++                maxima = max(maxima, v);                                        \
++                @if (cutoff)                                                    \
++                    zeros += uint(v.x == 0u);                                   \
++            }                                                                   \
++            atomicAdd($wg_sum, sums.x);                                         \
++            atomicAdd($wg_lin, sums.y);                                         \
++            atomicMax($wg_max, maxima.x);                                       \
++            atomicMax($wg_rgb, maxima.y);                                       \
++            @if (cutoff)                                                        \
++                atomicAdd($wg_black, zeros);                                    \
++        }                                                                       \
++    @} else {                                                                   \
++    @if (has_subgroups) {                                               \
+         uint group_sum = subgroupAdd(y_pq);                                     \
+         uint group_max = subgroupMax(y_pq);                                     \
+         uint group_lin = subgroupAdd(m_lin);                                    \
+@@ -1535,6 +1569,7 @@ retry_ssbo:
+                 atomicAdd($wg_black, 1u);                                       \
+         @}                                                                      \
+     @}                                                                          \
++    @}                                                                          \
+     barrier();                                                                  \
+                                                                                 \
+     @if (use_histogram) {                                                       \

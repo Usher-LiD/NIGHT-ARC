@@ -1,0 +1,30 @@
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -4127,6 +4127,27 @@
+ 
+ 	next_wr_vfe = provider_vf_peek(devp->vfp);
+ 
++	/* Compare the observed address to the epoch's slot map offline.
++	 * A stable base and a set DONE bit alone cannot authorize a read.
++	 */
++	if (!devp->index && devp->nac_ext_pool && !devp->double_wr &&
++	    !devp->afbce_mode && devp->frame_cnt >= 6 && devp->frame_cnt < 70) {
++		static DEFINE_RATELIMIT_STATE(sample_limit, HZ, 64);
++
++		if (__ratelimit(&sample_limit)) {
++			u32 base = rd(offset, VDIN_WR_BADDR_LUMA);
++			u32 status = rd(offset, VDIN_RO_WRMIF_STATUS);
++			u32 ctrl = rd(offset, VDIN_WR_CTRL);
++			u32 after = rd(offset, VDIN_WR_BADDR_LUMA);
++
++			pr_info("nac_mif_vsync epoch=%llu count=%u curr=%u next=%d base16=%#x after16=%#x status=%#x wr_en=%u\n",
++				(unsigned long long)devp->nac_ext_pool->epoch,
++				devp->frame_cnt, curr_wr_vf->index,
++				next_wr_vfe ? (int)next_wr_vfe->vf.index : -1,
++				base, after, status, (ctrl >> WR_REQ_EN_BIT) & 1);
++		}
++	}
++
+ 	/* Check whether frame written done */
+ 	if (devp->dts_config.chk_write_done_en && !devp->dbg_no_wr_check) {
+ 		if (!vdin_write_done_check(offset, devp)) {

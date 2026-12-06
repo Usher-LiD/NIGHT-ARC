@@ -1,0 +1,26 @@
+// T7 native slot candidate. Each eight-byte memory word is reversed.
+// Logical pixel: upper chroma byte, upper luma byte, packed low nibbles.
+layout(local_size_x=16, local_size_y=8) in;
+uniform highp sampler2D carrier;
+layout(rgba16ui, binding=0) writeonly uniform highp uimage2D decoded;
+
+uint readByte(int offset, int row)
+{
+    int physical = offset ^ 7;
+    vec4 bytes = texelFetch(carrier, ivec2(physical >> 2, row), 0);
+    return uint(round(bytes[physical & 3] * 255.0));
+}
+
+uvec2 components(int offset, int row)
+{
+    uint nibbles = readByte(offset + 2, row);
+    return uvec2((readByte(offset, row) << 4) | (nibbles >> 4),
+                 (readByte(offset + 1, row) << 4) | (nibbles & 15u));
+}
+
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int base = p.x * 6;
+    imageStore(decoded, p, uvec4(components(base, p.y), components(base + 3, p.y)));
+}

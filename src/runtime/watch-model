@@ -1,0 +1,41 @@
+#!/bin/sh
+# The operator arms the bounded test separately from the viewer's mapping choice.
+set -eu
+base=/storage/nac-file-owner
+rx=/sys/class/hdmirx/hdmirx0/info
+stable_samples=0
+from_osd=0
+[ "${1:-}" != --from-osd ] || from_osd=1
+while :; do
+    if [ "$from_osd" = 1 ] && [ ! -f /run/night-arc-mapping-request ]; then exit 0; fi
+    if { [ "$from_osd" = 1 ] || [ -f /run/night-arc-prepare-capture ]; } && systemctl is-active --quiet night-arc.service &&
+       [ ! -e /storage/v13d1_owned_mute.flag ] &&
+       awk -F': *' '$1=="Hactive"{w=$2} $1=="Vactive"{h=$2} $1=="Frame Rate"{r=$2} $1=="Color Space"{c=$2} $1=="Dolby Vision"{dv=$2} $1=="HDR EOTF"{e=$2} END{exit !(w==3840 && h==2160 && r>=2390 && r<=2409 && c=="1-YUV422" && dv=="0" && e=="SMPTE_ST_2048")}' "$rx"; then
+        stable_samples=$((stable_samples + 1))
+        [ "$stable_samples" -lt 3 ] || break
+    else
+        stable_samples=0
+    fi
+    sleep 1
+done
+rm -f /run/night-arc-prepare-capture
+systemctl reset-failed night-arc-model-capture 2>/dev/null || :
+runner=$base/run-night-arc-burst.sh
+release=$(dirname "$(readlink -f "$0")")
+if [ -f "$release/development.sha256" ]; then runner=$release/run-night-arc-burst.sh; fi
+if [ "$from_osd" = 1 ]; then
+    set -- /sys/module/*/parameters/nac_playback
+    if [ -f "$1" ] && [ -r "$release/playback-log.py" ] &&
+       grep -q '^PLAYBACK = ' "$release/foreground-reader.py" &&
+       grep -aq 'NIGHT_ARC_PLAYBACK' "$release/native-capture-trial"; then
+        dir=/run/night-arc-present/session
+        exec systemd-run --unit=night-arc-model-capture --no-block --property=RuntimeDirectory=night-arc-present \
+            --property="ExecStopPost=/bin/sh $runner $dir restore mapping-display" \
+            --setenv=NIGHT_ARC_PLAYBACK=1 --setenv=NIGHT_ARC_OSD_STARTED=1 --setenv=NIGHT_ARC_MANUAL_TRIAL=1 \
+            /bin/sh "$runner" "$dir" run mapping-display
+    fi
+    echo "Continuous playback components unavailable; keeping the native foreground" >&2
+    exit 1
+fi
+dir=$(mktemp -d "$base/integrated-test.XXXXXX")
+systemd-run --unit=night-arc-model-capture --no-block --property=RuntimeMaxSec=325 --property=RuntimeDirectory=night-arc-present     --property="ExecStopPost=/bin/sh $runner $dir restore mapping-display"     --setenv=NIGHT_ARC_FRAME_COUNT=2160 --setenv=NIGHT_ARC_HANDOFF_TRIAL=1 --setenv=NIGHT_ARC_OSD_STARTED="$from_osd"     --setenv=NIGHT_ARC_MANUAL_TRIAL=1 /bin/sh "$runner" "$dir" run mapping-display

@@ -1,0 +1,16 @@
+image_path	sha256
+/storage/nac-file-owner/a1h-cec-20261206/libplacebo.so.387	fd1c47e6cf77595d14b02eaf0e2716e78b37b476ec29bd9a5e2d32b434ec8fc7
+/storage/nac-file-owner/a1h-cec-20261206/native	bf51eb4934a0b887211d538c31d3b4558c73e2e6a304c86c9d55aa24278d9db1
+/storage/nac-file-owner/a1h-cec-20261206/native-capture-trial	f48654cc7d1956a343049f4b915c47985f002fb98d4253461108a2f7b87a45fc
+/storage/nac-file-owner/a1h-cec-20261206/night-arc-map.so	42e388a8c48a0501cc7356fb92decb1b975d3093e8bfe22552e8eeebdfb9de11
+/storage/nac-file-owner/a1h-cec-20261206/placebo-trial.lock	da22cf3d1ad744b7ffedace1baf150afa16d81e3e6d80fec9fe56e9592310f92
+/storage/nac-file-owner/a1h-cec-20261206/player/chain.so	b377afd3f1f6e6576dd8656ebefa5a364c8c4ef9306613d7d64f1593913c0e0f
+/storage/nac-file-owner/a1h-cec-20261206/player/display.so	3c6d2336cd0fb123bb7360f33796650f316a887c95fdf04d449c363338b5d64e
+/storage/nac-file-owner/a1h-cec-20261206/player/nac-ll422-queue-tvin.so	2a030e00a2a3cedf091b7c6dd27163372ab1125e550fd689fc763b7f78dcc310
+/storage/nac-file-owner/a1h-cec-20261206/player/native-ll422-candidate	f30a8179c91fb472364205268263953174712a6be8d0c9277ca20a94233a02a8
+/storage/nac-file-owner/a1h-cec-20261206/settings-display.so	18a73f0c35b6fed0c453a980118b50de4b563fff7cd201b1bfb05433f770c2ab
+/flash/DOVI.KO	f6c26659a255447685ceac9441e399c999b1fae9c6435c48d70e14a14dd7f8f7
+/flash/DTB.IMG	14b5cbe0a113d2254d9afb8b738a47777727a59af8003cc1e4afa89050bbd6ba
+/flash/KERNEL.IMG	d9ffc67b06a5e2247d6b817ed6de07a29d51fb57502cebc9108bedcd94fe9cca
+/flash/SYSTEM	8e0c6da27f03245b505088cfb698f9fb972f00b5004bcd2d91ba4e15350c1bbe
+/flash/RECOVERY.IMG	4919ed93d4fcb56dbe537c5fd4a1fdc1c4e6846c2b100adf4961aee842f9bed9

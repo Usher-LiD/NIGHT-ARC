@@ -1,0 +1,411 @@
+"""Exercise the candidate OSD on a temporary framebuffer without activating it."""
+import os
+import socket
+import tempfile
+from pathlib import Path
+from unittest.mock import Mock, patch
+import backend
+import settings
+import ui_language
+from ui_status import ResourceUsage
+from overlay import Overlay
+
+# Replay BlueZ registration, including a failure after the LE link comes up.
+# The user's existing bond must never be removed or paired again by this check.
+with tempfile.TemporaryDirectory() as folder:
+    cli=Path(folder)/"bluetoothctl"
+    cli.write_text("""#!/bin/sh
+if [ "$1" = info ]; then
+    printf '  Paired: no\\n'
+    exit 0
+fi
+[ "$1 $2" = '--agent NoInputNoOutput' ] || exit 1
+echo 'Agent registered'
+read -r cmd && [ "$cmd" = 'default-agent' ] || exit 1
+echo 'Default agent request successful'
+read -r cmd && [ "$cmd" = 'scan on' ] || exit 1
+read -r cmd && [ "$cmd" = 'pair 00:11:22:33:44:55' ] || exit 1
+echo "$BT_TEST_RESULT"
+read -r cmd
+""")
+    cli.chmod(0o700)
+    with patch.dict(os.environ,PATH=folder+os.pathsep+os.environ["PATH"],BT_TEST_RESULT="Pairing successful"):
+        backend.bond_bluetooth("00:11:22:33:44:55")
+        os.environ["BT_TEST_RESULT"]="Failed to pair: org.bluez.Error.AuthenticationFailed"
+        try: backend.bond_bluetooth("00:11:22:33:44:55")
+        except RuntimeError as exc: assert "AuthenticationFailed" in str(exc)
+        else: raise AssertionError("BlueZ rejected the bond")
+
+# Replay menu -> new HDR metadata -> presenter socket -> first GPU frame.
+# Pressing OK before readiness must not leave a pending request in /run.
+with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as server:
+    endpoint=Path(folder)/"present.sock"
+    ready=endpoint.with_suffix(".switchable")
+    request=Path(folder)/"request"
+    with patch.dict(os.environ,{"NIGHT_ARC_SELECT_FILM":"1","NIGHT_ARC_OSD_MAP_START":"1",
+                                "NIGHT_ARC_MANUAL_TRIAL":"0","NIGHT_ARC_PRESENT_SOCKET":str(endpoint)}), \
+         patch.object(backend,"MAPPING_REQUEST",request),patch.object(backend,"locked_input") as rx, \
+         patch.object(settings,"input_curve_key",return_value="ordinary_curve"), \
+         patch.object(backend,"run") as launch:
+        def check(available):
+            assert backend.mapping_available()==available
+            assert settings.video_rows()[0][2]==("mapping_request" if available else "bypass_only")
+            backend.set_mapping_requested(True)
+            assert request.exists()==available
+            backend.set_mapping_requested(False)
+        check(False)
+        with patch.dict(os.environ,{"NIGHT_ARC_MANUAL_TRIAL":"1","NIGHT_ARC_FILM_ENTRY":"1"}):
+            check(False)
+            server.bind(str(endpoint))
+            check(False)
+            ready.touch()
+            for _ in range(4): check(True)
+            ready.unlink()
+            check(False)
+        rx.assert_not_called()
+        launch.assert_not_called()
+
+with tempfile.TemporaryDirectory() as scratch:
+    proc=Path(scratch)
+    (proc/"stat").write_text("cpu 50 0 50 900 0 0 0 0 10 0")
+    (proc/"meminfo").write_text("MemTotal: 1000 kB\nMemAvailable: 625 kB\n")
+    (proc/"gpu").write_text("128")
+    zone=proc/"class/thermal/thermal_zone6"
+    zone.mkdir(parents=True)
+    (zone/"type").write_text("gpu_thermal")
+    (zone/"temp").write_text("55400")
+    cpu_zone=zone.with_name("thermal_zone7")
+    cpu_zone.mkdir()
+    (cpu_zone/"type").write_text("a53_thermal")
+    (cpu_zone/"temp").write_text("48600")
+    meter=ResourceUsage(proc,proc/"gpu",proc/"gpu-times",sysfs=proc)
+    initial=meter.sample()
+    assert (initial["cpu"],initial["gpu"],initial["memory"])==(None,50,38)
+    assert (initial["a73_c"],initial["a53_c"],initial["gpu_c"])==(None,49,55)
+    (zone/"temp").write_text("unavailable")
+    (proc/"stat").write_text("cpu 70 0 55 975 0 0 0 0 20 0")
+    meter.next_sample=0
+    assert meter.sample()["cpu"]==25
+    assert meter.sample()["gpu_c"] is None
+    (proc/"gpu").unlink()
+    meter.next_sample=0
+    assert meter.sample()["gpu"] is None
+    (proc/"gpu-times").write_text("busy_time: 4294967290 idle_time: 100")
+    meter.next_sample=0
+    meter.sample()
+    (proc/"gpu-times").write_text("busy_time: 4 idle_time: 130")
+    meter.next_sample=0
+    assert meter.sample()["gpu"]==25
+
+for width,height in ((1920,1080),(3840,2160)):
+    with tempfile.TemporaryFile() as fb, tempfile.TemporaryDirectory() as scratch:
+        fb.truncate(width*height*4)
+        ui=Overlay(fb.fileno(),width,height,width*4,0)
+        try:
+            with patch.object(settings,'run',return_value="") as command, \
+                 patch.object(settings,"technologies",return_value={"wifi":True}), \
+                 patch.object(settings,"connections",return_value=[("Test Wi-Fi","wifi_test",True,True)]), \
+                 patch.object(settings,"devices",return_value=[("00:11:22:33:44:55","测试遥控器")]):
+                assert ui.tab==0 and {"EDID","画面处理"}<={k for k,_,_ in ui.rows[:5]}
+                for key in (108,103,28):
+                    assert ui.key(key) and ui.index==0 and ui.detail is None
+                ui.draw()
+                # Measure the rendered glyphs against the selected tab cell.
+                from PIL import Image
+                z=ui.scale
+                frame=Image.frombytes("RGBA",(width,height),ui.fb[:],"raw","BGRA")
+                assert frame.getpixel((ui.x+10*z,ui.y+45*z))==(13,17,22,160)
+                assert frame.getpixel((ui.x+300*z,ui.y+9*z))[3]==215
+                assert frame.getpixel((0,0))[3]==0
+                for i in range(len(settings.TABS)):
+                    x=ui.x+(298,730,867)[i]*z
+                    y=ui.y+8*z
+                    cell=frame.crop((x,y,x+123*z,y+32*z))
+                    box=cell.getchannel("R").point(lambda r:255 if r>100 else 0).getbbox()
+                    assert box and abs(box[0]+box[2]-cell.width)<=3 and abs(box[1]+box[3]-cell.height)<=3,box
+                assert not ui.key(1)
+                ui.key(105)
+                assert settings.TABS[ui.tab]=="系统设置"
+                assert not ui.in_list and ui.system_section()=="网络" and ui.rows[0][:2]==("Wi-Fi","开启")
+                ui.key(108)
+                assert ui.in_list and ui.index==0
+                ui.key(106)
+                assert ui.detail==("system","网络")
+                ui.key(105)
+                assert ui.detail is None and ui.in_list
+                ui.key(108)
+                assert ui.system_section()=="连接" and ui.rows[1][0]=="Test Wi-Fi"
+                ui.key(108)
+                assert ui.system_section()=="蓝牙" and ui.rows[2][0]=="测试遥控器"
+                ui.draw()
+                sidebar=Image.frombytes("RGBA",(width,height),ui.fb[:],"raw","BGRA")
+                def pixel(image,x,y): return image.getpixel((ui.x+(720+x)*z,ui.y+y*z))
+                assert pixel(sidebar,11,134)[3]==215 and pixel(sidebar,112,59)[3]==160
+                ui.key(352)
+                ui.key(108)
+                scan=Mock()
+                scan.poll.return_value=None
+                with patch.object(settings,"bluetooth_discovery",return_value=scan) as discovery:
+                    ui.key(352)
+                    discovery.assert_called_once_with(60)
+                    assert ui.work is None and ui.rows[1][1]=="扫描中"
+                ui.key(108)
+                with patch.object(settings,"devices",return_value=[("AA:BB:CC:DD:EE:FF","Other"),("00:11:22:33:44:55","测试遥控器")]):
+                    assert ui.refresh_bluetooth(100) and ui.index==3
+                assert ui.refresh_bluetooth(102) and ui.index==2
+                ui.key(352)
+                assert ui.detail[:2]==("bt","测试遥控器") and ui.rows[0][0]=="配对并连接"
+                ui.draw()
+                ui.key(1)
+                assert ui.detail==("system","蓝牙") and ui.index==2
+                ui.key(105)
+                assert ui.detail is None and ui.index==2
+                ui.key(108)
+                scan.terminate.assert_called_once()
+                assert ui.system_section()=="服务" and [r[0] for r in ui.rows]==["SSH"]
+                ui.key(108)
+                assert ui.system_section()=="语言"
+                with patch.object(ui_language,"LANGUAGE_FILE",Path(scratch)/"language"):
+                    ui.key(106)
+                    ui.key(108)
+                    ui.key(28)
+                    assert ui.locale==ui_language.language()=="en" and ui.rows[1][1]=="使用中"
+                    ui.draw()
+                    ui.key(103)
+                    ui.key(28)
+                    assert ui.locale==ui_language.language()=="zh-CN"
+                    ui.key(1)
+                ui.key(108)
+                assert ui.system_section()=="重启" and ui.rows[0][2] is settings.reboot_device
+                ui.key(106)
+                command.reset_mock()
+                ui.key(28)
+                assert ui.pending
+                ui.draw()
+                ui.key(1)
+                command.assert_not_called()
+                ui.key(352)
+                ui.key(352)
+                ui.work.result()
+                ui.work=None
+                command.assert_called_once_with('systemctl','--no-block','reboot')
+                ui.key(1)
+                assert ui.in_list and ui.index==settings.SYSTEM_PAGES.index("重启")
+                ui.key(1)
+                assert not ui.in_list
+                ui.key(106)
+                assert settings.TABS[ui.tab]=="当前状态"
+                values={k:v for k,v,_ in ui.rows}
+                sink=backend.downstream_edid()
+                assert str(len(sink)) in values["EDID"]
+                assert "上游候选" not in values
+                assert values["输入口声明"] and values["DV 配置"]
+                ui.draw()
+                sample=(ui.y+150*z)*width*4+(ui.x+750*z)*4+3
+                assert ui.fb[sample-3:sample+1]==ui.fb[sample-740*z*4-3:sample-740*z*4+1]
+                outer=sample+400*z*4
+                assert ui.fb[outer]==0
+                ui.key(106)
+                ui.draw()
+                # Curve descriptions expand the right pane beyond the status-only width.
+                right_edge=(ui.y+150*z)*width*4+(ui.x+ui.paint_width-1)*4+3
+                # Compare panel padding; adding a row can put text at the old sample.
+                pad=(ui.y+150*z)*width*4+(ui.x+726*z)*4
+                assert ui.fb[right_edge]==0 and ui.fb[pad:pad+4]==ui.fb[pad-720*z*4:pad-720*z*4+4] and ui.tab==1
+                with patch.object(ui,"overview_rows",return_value=[("画面处理","81³ 映射",None)]):
+                    assert ui.refresh_overview()
+                    ui.draw()
+                    assert ui.overview==[("画面处理","81³ 映射",None)]
+                ui.key(105)
+                ui.draw()
+                assert ui.fb[sample-3:sample+1]==ui.fb[sample-740*z*4-3:sample-740*z*4+1]
+                ui.key(106)
+                screen=Path(scratch)/'screen'
+                with patch.object(settings,'mapping_available',return_value=True), patch.object(backend,'mapping_available',return_value=True), patch.object(settings,'calibration_path',return_value=screen), patch.object(backend,'calibration_path',return_value=screen), patch.object(backend,'MAPPING_REQUEST',Path(scratch)/'map'), patch.object(settings,'display_route',return_value='原生直通'), patch.object(backend,'input_hdr_text',return_value='HDR10+（PQ）') as hdr:
+                    ui.reload()
+                    assert [row[0] for row in ui.rows]==['映射开关','映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.SYNC_SWITCH]
+                    with patch.object(backend,"CONFIG_DIR",Path(scratch)/"cec-settings"):
+                        ui.key(108)
+                        while ui.rows[ui.index][0]!=settings.SYNC_SWITCH: ui.key(108)
+                        assert ui.rows[ui.index][1]=="开启"
+                        for key,want in ((106,False),(105,True)):
+                            ui.key(key)
+                            assert backend.cec_lipsync_enabled()!=want
+                            ui.key(352)
+                            ui.work.result()
+                            ui.work=None
+                            ui.reload()
+                            assert backend.cec_lipsync_enabled()==want
+                        ui.key(1)
+                    assert backend.curve_settings(screen)==("source","spline")
+                    for language in ("en","zh-CN"):
+                        ui.locale=language
+                        ui.draw()
+                        pixels=Image.frombytes("RGBA",(width,height),ui.fb[:],"raw","BGRA")
+                        left=ui.x+(720+22)*z
+                        height_per_row=min(27,244//len(ui.rows))
+                        for j in range(len(ui.rows)):
+                            y=ui.y+(46+j*height_per_row)*z
+                            cell=pixels.crop((left-3*z,y,left+75*z,y+(height_per_row-1)*z))
+                            box=cell.getchannel("A").point(lambda a:255 if a>205 else 0).getbbox()
+                            assert box and abs(box[0]-3*z)<=1,(language,j,box)
+                    assert not ui.in_list
+                    ui.key(108)
+                    while ui.rows[ui.index][0]!=settings.DEPTH_SWITCH: ui.key(108)
+                    assert ui.rows[ui.index][1]=="12-bit 优先"
+                    ui.key(106)
+                    assert not (screen/"lldv_depth").exists()
+                    ui.key(352)
+                    ui.work.result()
+                    ui.work=None
+                    ui.reload()
+                    assert ui.rows[ui.index][1]=="10-bit 兼容"
+                    ui.key(105)
+                    ui.key(352)
+                    ui.work.result()
+                    ui.work=None
+                    ui.reload()
+                    ui.key(108)
+                    assert ui.rows[ui.index][0]==settings.GAMUT_SWITCH
+                    ui.key(106)
+                    assert not (screen/"sdr_gamut").exists()
+                    ui.key(352)
+                    ui.work.result()
+                    ui.work=None
+                    ui.reload()
+                    assert ui.rows[ui.index][1]=="BT.709"
+                    ui.key(1)
+                    state={"phase":"off","manual422":"available"}
+                    with patch.object(ui,"edid_control",side_effect=lambda: settings.edid_row(state)), patch.object(settings,"edid_request") as submit:
+                        ui.key(108)
+                        while ui.rows[ui.index][0]!=settings.EDID_SWITCH: ui.key(108)
+                        assert ui.rows[ui.index]==(settings.EDID_SWITCH,"关闭","edid_switch")
+                        ui.key(105)
+                        submit.assert_not_called()
+                        ui.key(352)
+                        ui.work.result()
+                        submit.assert_called_once_with("ll422")
+                        ui.work=None
+                        state.update(phase="on",profile="ll422")
+                        ui.reload()
+                        ui.key(106)
+                        ui.key(352)
+                        ui.work.result()
+                        assert submit.call_args.args==("off",)
+                        ui.work=None
+                        for cap in ("native","unknown"):
+                            state.update(phase="off",manual422=cap)
+                            ui.reload()
+                            ui.key(105)
+                            ui.key(352)
+                            assert ui.rows[ui.index][2] is None and not ui.work
+                        state.update(phase="on",profile="444")
+                        ui.reload()
+                        assert ui.rows[ui.index][1]=="恢复原 EDID"
+                        ui.key(352)
+                        ui.work.result()
+                        assert submit.call_args.args==("off",) and submit.call_count==3
+                        ui.work=None
+                        ui.edid_state={"hdr10":{"capability":"native","enabled":False},
+                                       "hdr10plus":{"capability":"available","enabled":False}}
+                        ui.key(108)
+                        ui.key(105)
+                        ui.key(352)
+                        assert ui.rows[ui.index][1]=="显示设备已支持" and not ui.work
+                        ui.key(108)
+                        ui.key(105)
+                        assert submit.call_count==3
+                        ui.key(352)
+                        ui.work.result()
+                        assert submit.call_args.args==(("hdr10plus",True),)
+                        ui.work=None
+                        ui.key(1)
+                    ui.draw()
+                    rendered=Image.frombytes("RGBA",(width,height),ui.fb[:],"raw","BGRA")
+                    ui.key(108)
+                    assert ui.index==0 and ui.in_list
+                    with patch.object(settings,'mapping_available',return_value=False):
+                        ui.reload()
+                        assert ui.rows[0]==('映射开关','原生直通','bypass_only')
+                        ui.key(105)
+                        assert ui.switch_choice is None
+                        ui.key(352)
+                        assert not ui.work and not backend.mapping_requested()
+                    ui.reload()
+                    ui.key(106)
+                    assert settings.TABS[ui.tab]=='画面处理' and not ui.work
+                    ui.key(105)
+                    assert not ui.work and not backend.mapping_requested()
+                    ui.key(1)
+                    ui.key(108)
+                    ui.key(352)
+                    assert not ui.work and not backend.mapping_requested()
+                    ui.key(105)
+                    ui.key(352)
+                    ui.work.result()
+                    ui.work=None
+                    ui.reload()
+                    assert ui.rows[0][1]=='逐帧映射'
+                    ui.key(106)
+                    assert not ui.work and backend.mapping_requested()
+                    ui.key(28)
+                    ui.work.result()
+                    ui.work=None
+                    assert not backend.mapping_requested()
+                    ui.key(103)
+                    assert not ui.in_list
+                    ui.key(106)
+                    assert settings.TABS[ui.tab]=='系统设置'
+                    ui.key(105)
+                    ui.key(352)
+                    assert ui.in_list and ui.index==0
+                    ui.key(108)
+                    assert ui.index==1 and ui.rows[ui.index][0]=="映射曲线"
+                    ui.key(103)
+                    assert ui.index==0
+                    for key,setting in [('hdr10plus_choice','bt2390'),('gamma','1.10'),('peak','48'),('black','0.005')]:
+                        ui.key(108)
+                        ui.key(352)
+                        options=ui.picker[2]
+                        if key=="hdr10plus_choice":
+                            assert options[0]=="source" and set(options[1:])==set(settings.CURVE_HINTS)
+                            for curve in options[1:]:
+                                assert settings.option_text(key,curve)==f"{settings.TONE_CURVES[curve]} · {settings.CURVE_HINTS[curve]}"
+                        while ui.choice<options.index(setting): ui.key(108)
+                        while ui.choice>options.index(setting): ui.key(103)
+                        ui.draw()
+                        ui.key(352)
+                        ui.work.result()
+                        ui.work=None
+                        assert backend.calibration_value(screen,key)==setting
+                        ui.key(352)
+                        ui.key(108)
+                        ui.key(1)
+                        assert ui.picker is None and backend.calibration_value(screen,key)==setting
+                        if key=="hdr10plus_choice":
+                            assert backend.curve_settings(screen)==("bt2390","spline")
+                            ui.key(352)
+                            while ui.choice: ui.key(103)
+                            ui.key(352)
+                            ui.work.result()
+                            ui.work=None
+                            ui.reload()
+                            assert backend.curve_settings(screen)==("source","spline")
+                            assert ui.rows[ui.index][1]=="HDR10+ 自带曲线"
+                            hdr.return_value="HDR10（PQ）"
+                            ui.reload()
+                            ui.key(352)
+                            assert ui.picker[1]=="ordinary_curve" and "source" not in ui.picker[2]
+                            ui.key(108)
+                            ui.key(352)
+                            ui.work.result()
+                            ui.work=None
+                            assert backend.curve_settings(screen)==("source","bt2390")
+                            hdr.return_value="HDR10+（PQ）"
+                            ui.reload()
+                            assert ui.rows[ui.index][1]=="HDR10+ 自带曲线"
+                    assert ui.detail is None
+                print(width,height,values['EDID'],values['输入口声明'],values['DV 配置'],'OSD checks passed')
+        finally:
+            ui.pool.shutdown()
+            ui.fb.close()

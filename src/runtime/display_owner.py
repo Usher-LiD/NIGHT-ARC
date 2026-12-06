@@ -1,0 +1,413 @@
+"""Serve a single output pool using the native foreground's inherited DRM fd."""
+import array
+import fcntl
+import io
+import re
+import os
+from pathlib import Path
+import signal
+import socket
+import struct
+import sys
+import time
+from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+
+from backend import fields,mapping_requested
+from presentation import DisplayFileCleanupError,PlaneCommit,Presentation,receive_pool,register_output_pool,remove_framebuffer
+from plane_layout import properties,query
+
+
+@contextmanager
+def flip_trace(path):
+    if path is None:
+        yield None
+        return
+    # The bounded trial has at most 2160 lines. Keep storage writes outside
+    # the flip loop, including when the producer disconnects early.
+    with path.open("x") as sink, io.StringIO() as memory:
+        try:
+            yield memory
+        finally:
+            sink.write(memory.getvalue())
+
+
+def fractional_timing(fd, directory, *, fractional=True):
+    """Change the attached HDMI connector and its active CRTC in one commit."""
+    fcntl.ioctl(fd,0x4010640d,struct.pack('=QQ',3,1))
+    state=Path("/sys/kernel/debug/dri/0/state").read_text()
+    connector=int(re.search(r'^connector\[(\d+)\]: HDMI-A-1$',state,re.M)[1])
+    props=properties(fd,connector,0xc0c0c0c0)
+    crtc=props['CRTC_ID'][1]
+    mode,blob,_=properties(fd,crtc,0xcccccccc)['MODE_ID']
+    frac,original,_=props['FRAC_RATE_POLICY']
+    policy=Path('/sys/class/amhdmitx/amhdmitx0/frac_rate_policy')
+    old=policy.read_text().strip()
+    if old not in ('0','1') or original not in (0,1) or not blob:
+        raise RuntimeError('Unexpected initial HDMI timing state')
+    def apply(value):
+        objects=array.array('I',[connector,crtc])
+        counts=array.array('I',[1,1])
+        ids=array.array('I',[frac,mode])
+        values=array.array('Q',[value,blob])
+        for flags in (0x500,0x400):
+            arg=struct.pack('=II6Q',flags,2,objects.buffer_info()[0],counts.buffer_info()[0],
+                            ids.buffer_info()[0],values.buffer_info()[0],0,0)
+            fcntl.ioctl(fd,0xc03864bc,arg)
+    def revert():
+        try:
+            policy.write_text(str(original))
+            apply(original)
+        finally:
+            policy.write_text(old)
+    try:
+        policy.write_text(str(int(fractional)))
+        apply(int(fractional))
+        def edge(after):
+            _,seq,sec,usec=query(fd,0x3a,'=IIqq',1,after,0,0)
+            return seq,sec*1000000+usec
+        a,t=edge(2)
+        b,u=edge(24)
+        hz=((b-a)&0xffffffff)*1000000/(u-t)
+        info=Path('/sys/class/display/vinfo').read_text()
+        (directory/'fractional-vinfo').write_text(f'DRM measured Hz: {hz:.6f}\n'+info)
+        target=24000/1001 if fractional else 24
+        if abs(hz-target)>.008:
+            raise RuntimeError(f'Expected {target:.6f} Hz output, measured {hz:.6f} Hz')
+        print('NIGHT_ARC_FRAC',hz,flush=True)
+    except BaseException:
+        revert()
+        raise
+    return revert
+
+
+def mapped_gamut():
+    return "BT.709" if os.environ.get("NAC_SDR_PRIMARIES")=="bt709" else "BT.2020"
+
+def native_policy():
+    if os.environ.get("NAC_SINK_SDR_ONLY")=="1":
+        target=os.environ.get("NAC_NATIVE_SDR_PRIMARIES",os.environ.get("NAC_SDR_PRIMARIES"))
+        return "2","1" if target=="bt709" else "2"
+    return "1","0"
+
+def wait_output(eotf, enabled):
+    deadline=time.monotonic()+3
+    streak=0
+    while enabled() and time.monotonic()<deadline:
+        tx=fields("/sys/class/amhdmitx/amhdmitx0/config")
+        if eotf=="native":
+            # A follow-sink policy may already be outputting SDR here.
+            valid=(tx.get("EOTF")=="SDR" and tx.get("Colourimetry")==("BT.709" if native_policy()[1]=="1" else "BT.2020")
+                   if os.environ.get("NAC_SINK_SDR_ONLY")=="1" else
+                   tx.get("EOTF") in ("SDR","HDR10","HDR10+","HDR10Plus"))
+        else:
+            valid=tx.get("EOTF")==eotf and tx.get("Colourimetry")==mapped_gamut()
+        matches=tx.get("VIC","").endswith("3840x2160p24hz") and valid
+        streak=streak+1 if matches else 0
+        if streak>=3: return
+        time.sleep(.04)
+    raise RuntimeError(f"2160p24 {eotf} output did not stabilize")
+
+def prepare_sdr(enabled):
+    # Validate the HDR route during capture warm-up. Keep HDR on the wire
+    # until the producer sends its first fence-complete mapped buffer.
+    reader=Path(os.environ["NIGHT_ARC_READER_READY"])
+    started=reader.with_name("writer-started")
+    deadline=time.monotonic()+15
+    while not started.exists():
+        if not enabled() or time.monotonic()>=deadline:
+            raise RuntimeError("VDIN start not confirmed")
+        time.sleep(.01)
+    if started.read_text().strip()!=reader.read_text().strip():
+        raise RuntimeError("Unexpected VDIN epoch")
+    wait_output("native",enabled)
+    offset=int(os.environ.get("NIGHT_ARC_PHASE_MS","0"))
+    if offset not in (0,14,28): raise ValueError("Unexpected trial phase offset")
+    if offset: time.sleep(offset/1000)
+    params=Path("/sys/module/aml_media/parameters")
+    if ((params/"hdr_policy").read_text().strip(),(params/"force_output").read_text().strip())!=native_policy():
+        raise RuntimeError("Unexpected initial output policy")
+    def switch():
+        begin=time.monotonic_ns()
+        policy,native_force=native_policy()
+        force="1" if mapped_gamut()=="BT.709" else "2"
+        if force!=native_force:
+            (params/"force_output").write_text(force)
+        if policy!="2":
+            (params/"hdr_policy").write_text("2")
+        print("NIGHT_ARC_SDR_REQUEST",begin,time.monotonic_ns(),flush=True)
+        return begin
+    return switch
+
+def exchange(channel,queue,wait,enabled,trace=None,before_first=None,preview_frames=0,
+             native_trace=None,restore_hdr=None,first_ready=None,presented=None,playback=False,latency=None):
+    # The renderer sends READY only after GPU completion. Each reply grants
+    # exclusive write ownership of a slot, or ends this pool's session.
+    channel.settimeout(.2)
+    next_slot=None
+    switch=None
+    displayed=0
+    while enabled():
+        slot=next_slot if next_slot is not None else queue.acquire()
+        if slot is None: raise RuntimeError("No retired output buffer")
+        if next_slot is None: channel.sendall(bytes([slot]))
+        next_slot=None
+        if before_first:
+            switch=before_first()
+            before_first=None
+        while enabled():
+            receive_start=time.monotonic_ns()
+            try: packet=channel.recv(48)
+            except socket.timeout: continue
+            received=time.monotonic_ns()
+            if not packet: return
+            timing=None
+            if playback and len(packet) in (25,42,46):
+                timing=struct.unpack_from("=QQ",packet,len(packet)-16)
+                packet=packet[:-16]
+            native_only=playback and len(packet)==10 and packet[9:]==b"N"
+            if (not native_only and len(packet) not in (1,9,26,30)) or packet[0]!=slot: raise ValueError("Unexpected ready slot")
+            if (trace or playback) and len(packet)<9: raise ValueError("Missing capture sequence")
+            if not enabled(): return
+            if first_ready:
+                first_ready()
+                first_ready=None
+            if native_only or preview_frames or ((playback or native_trace is not None) and not mapping_requested()):
+                # This buffer has never been submitted to DRM. READY proves
+                # its GPU fence completed, so the same producer can reuse it.
+                if preview_frames:
+                    preview_frames-=1
+                else:
+                    if queue.current is not None:
+                        queue.detach()
+                        wait()
+                        restore_hdr()
+                    if native_trace is not None: native_trace.write(f"{struct.unpack_from('=Q',packet,1)[0]}\n")
+                channel.sendall(bytes([slot]))
+                next_slot=slot
+                break
+            if switch:
+                switch()
+                if native_trace is None and not playback: switch=None
+            submitted=time.monotonic_ns()
+            queue.ready(slot)
+            committed=time.monotonic_ns()
+            disconnected=False
+            if (trace or playback) and os.environ.get("NIGHT_ARC_OUTPUT_BUFFERS")=="3":
+                next_slot=queue.acquire()
+                if next_slot is not None:
+                    try: channel.sendall(bytes([next_slot]))
+                    except (BrokenPipeError,ConnectionResetError): disconnected=True
+            wait_start=time.monotonic_ns()
+            stages=wait()
+            wait_end=time.monotonic_ns()
+            if timing and latency is not None:
+                epoch,irq=timing
+                try:
+                    latency.sendto(struct.pack("=5Qc",epoch,struct.unpack_from("=Q",packet,1)[0],
+                                               irq,*queue.last_flip,b"H"),"/run/nac-lipsync/frames.sock")
+                except OSError:
+                    pass
+            if presented: presented(packet[9:])
+            if playback:
+                displayed+=1
+                if displayed==1 or displayed%120==0:
+                    progress=Path(os.environ["NIGHT_ARC_READER_READY"]).with_name("displayed")
+                    tmp=progress.with_suffix(".tmp")
+                    tmp.write_text(f"{displayed} {struct.unpack_from('=Q',packet,1)[0]} {queue.last_flip[0]}\n")
+                    tmp.replace(progress)
+            if trace:
+                seq=struct.unpack_from("=Q",packet,1)[0]
+                vblank,event_ns=queue.last_flip
+                done=time.monotonic_ns()
+                event_read,tx_start,tx_end=stages or (wait_end,0,0)
+                trace.write(f"{seq},{slot},{submitted},{vblank},{event_ns},{done},{receive_start},{received},{committed},{wait_start},{event_read},{tx_start},{tx_end},{wait_end}\n")
+            if disconnected: return
+            break
+
+
+def release_display_pool(drm_fd, queue, fbs, descriptors, remove_fb):
+    with ExitStack() as resources:
+        for fd in descriptors:
+            resources.callback(os.close,fd)
+        if queue is not None:
+            try:
+                queue.disable()
+                queue.wait(drm_fd,1)
+            except (OSError,ValueError,RuntimeError) as exc:
+                # A lost event cannot grant reuse. A successful blocking atomic
+                # disable serializes behind the old commit, without an event.
+                print("NIGHT_ARC_DETACH_RECOVERY",repr(exc),flush=True)
+                queue.submit.commit(None,0,0)
+        # Until detach succeeds, leave FB ownership on the native DRM file.
+        for fb in fbs:
+            resources.callback(remove_fb,drm_fd,fb)
+
+
+def read_tx():
+    start=time.monotonic_ns()
+    tx=fields("/sys/class/amhdmitx/amhdmitx0/config")
+    return start,time.monotonic_ns(),tx
+
+
+def serve(drm_fd,menu_fb,path):
+    owner_pid=os.getppid()
+    stopping=False
+    manual=os.environ.get("NIGHT_ARC_MANUAL_TRIAL")=="1"
+    def stop(*_):
+        nonlocal stopping
+        stopping=True
+    signal.signal(signal.SIGTERM,stop)
+    def enabled():
+        return not stopping and (manual or mapping_requested())
+    # Parent creates a private directory for this foreground generation.
+    path=Path(path)
+    route=path.with_suffix(".route")
+    with ThreadPoolExecutor(1) as monitor, socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as server:
+        tx_query=None
+        server.bind(str(path))
+        try:
+            server.listen(1)
+            server.settimeout(.2)
+            while not stopping:
+                try: channel,_=server.accept()
+                except socket.timeout: continue
+                with channel:
+                    if not enabled(): continue
+                    rx=fields("/sys/class/hdmirx/hdmirx0/info")
+                    if not (rx.get("Hactive")=="3840" and rx.get("Vactive")=="2160"
+                            and rx.get("HDR EOTF")=="SMPTE_ST_2048" and rx.get("Dolby Vision")=="0"
+                            and rx.get("Color Space")=="1-YUV422" and rx.get("Frame Rate","").isdecimal()
+                            and 2390<=int(rx["Frame Rate"])<=2409): continue
+                    channel.settimeout(1)
+                    try: descriptors,modifier=receive_pool(channel)
+                    except (OSError,ValueError): continue
+                    fbs=()
+                    queue=None
+                    revert=None
+                    restore_output=None
+                    file_error=None
+                    try:
+                        if os.environ.get('NIGHT_ARC_FRAC_TRIAL')=='1':
+                            rates=[]
+                            for _ in range(9):
+                                sample=fields("/sys/class/hdmirx/hdmirx0/info").get("Frame Rate","")
+                                if sample.isdecimal(): rates.append(int(sample))
+                                time.sleep(.04)
+                            if len(rates)<5 or not 2394<=sorted(rates)[len(rates)//2]<=2399:
+                                print("NIGHT_ARC_FRAC_RX",rates,flush=True)
+                                raise ValueError('Expected fractional input')
+                            revert=fractional_timing(drm_fd,Path(os.environ["NIGHT_ARC_READER_READY"]).parent)
+                        fbs=register_output_pool(drm_fd,descriptors,modifier)
+                        commit=PlaneCommit.for_owner(drm_fd,92,0,menu_fb,fbs,modifier)
+                        for slot in range(len(fbs)): commit.check(slot)
+                        queue=Presentation(len(fbs),92,commit)
+                        requested_ns=None
+                        stable=0
+                        def arm_sdr():
+                            nonlocal stable
+                            apply=prepare_sdr(enabled)
+                            def switch():
+                                nonlocal requested_ns,restore_output
+                                if requested_ns is None:
+                                    restore_output=restore_hdr
+                                    requested_ns=apply()
+                            if os.environ.get("NIGHT_ARC_EARLY_SDR_TRIAL")=="1":
+                                switch()
+                                wait_output("SDR",enabled)
+                                stable=3
+                                print("NIGHT_ARC_SDR_READY",requested_ns,time.monotonic_ns(),flush=True)
+                                return None
+                            return switch
+                        def restore_hdr():
+                            nonlocal requested_ns,stable,restore_output
+                            params=Path("/sys/module/aml_media/parameters")
+                            if native_policy()[0]!="2":
+                                try:
+                                    (params/"hdr_policy").write_text("1")
+                                finally:
+                                    (params/"force_output").write_text("0")
+                            else:
+                                native_force=native_policy()[1]
+                                if (params/"force_output").read_text().strip()!=native_force:
+                                    (params/"force_output").write_text(native_force)
+                            route.unlink(missing_ok=True)
+                            requested_ns=None
+                            stable=0
+                            restore_output=None
+                            print("NIGHT_ARC_NATIVE_REQUEST",time.monotonic_ns(),flush=True)
+                        def wait_flip():
+                            nonlocal stable,tx_query
+                            queue.wait(drm_fd,1)
+                            event_read=time.monotonic_ns()
+                            if os.environ.get("NIGHT_ARC_OUTPUT_PROFILE")=="sdr-bt2020" and queue.current is not None:
+                                if tx_query is None:
+                                    tx_query=monitor.submit(read_tx)
+                                if not tx_query.done(): return event_read,0,0
+                                start,end,tx=tx_query.result()
+                                tx_query=monitor.submit(read_tx)
+                                if requested_ns is None or start<requested_ns: return event_read,start,end
+                                matches=(tx.get("EOTF")=="SDR" and tx.get("Colourimetry")==mapped_gamut() and
+                                         tx.get("VIC","").endswith("3840x2160p24hz"))
+                                if matches and stable<3:
+                                    stable+=1
+                                    if stable==3:
+                                        print("NIGHT_ARC_SDR_READY",requested_ns,time.monotonic_ns(),flush=True)
+                                elif not matches and (stable==3 or time.monotonic_ns()-requested_ns>3_000_000_000):
+                                    raise RuntimeError(f"Unexpected mapped HDMI format: {tx}")
+                                elif not matches:
+                                    stable=0
+                                return event_read,start,end
+                            return event_read,0,0
+                        last_status=None
+                        def presented(status):
+                            nonlocal last_status
+                            if status!=last_status or not route.exists():
+                                if playback and not route.exists():
+                                    print("NIGHT_ARC_FIRST_FLIP",requested_ns,queue.last_flip[1],flush=True)
+                                tmp=route.with_suffix(".route.tmp")
+                                tmp.write_bytes(status or b"mapped")
+                                tmp.replace(route)
+                                last_status=status
+                        marker=os.environ.get("NIGHT_ARC_READER_READY")
+                        playback=os.environ.get("NIGHT_ARC_PLAYBACK")=="1"
+                        log=Path(marker).with_name("flips.csv") if marker and not playback else None
+                        with flip_trace(log) as trace, flip_trace(log.with_name("native-sequences") if manual and log else None) as native_trace:
+                            if trace:
+                                trace.write("capture_seq,output_slot,submit_ns,vblank,drm_event_ns,observed_ns,receive_start_ns,received_ns,commit_return_ns,wait_start_ns,event_read_ns,tx_start_ns,tx_end_ns,before_status_ns\n")
+                            with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as latency:
+                                latency.setblocking(False)
+                                exchange(channel,queue,wait_flip,enabled,trace,
+                                         arm_sdr if os.environ.get("NIGHT_ARC_OUTPUT_PROFILE")=="sdr-bt2020" else None,
+                                         360 if os.environ.get("NIGHT_ARC_HANDOFF_TRIAL")=="1" and not manual else 0,
+                                         native_trace,restore_hdr,path.with_suffix(".switchable").touch if manual else None,presented,playback,latency)
+                    except DisplayFileCleanupError as exc:
+                        file_error=exc
+                        print("NIGHT_ARC_PRESENT_ERROR",repr(exc),flush=True)
+                    except (OSError,ValueError,RuntimeError,StopIteration) as exc:
+                        print("NIGHT_ARC_PRESENT_ERROR",repr(exc),flush=True)
+                    finally:
+                        try:
+                            with ExitStack() as cleanup:
+                                cleanup.callback(route.unlink,missing_ok=True)
+                                if revert: cleanup.callback(revert)
+                                if restore_output: cleanup.callback(restore_output)
+                                cleanup.callback(release_display_pool,drm_fd,queue,fbs,descriptors,remove_framebuffer)
+                                path.with_suffix(".switchable").unlink(missing_ok=True)
+                            if file_error is not None:
+                                raise file_error
+                        except Exception:
+                            # fd 201 is a dup of the native parent's DRM file.
+                            # Its SIGTERM handler tears down that generation;
+                            # exiting only the Python child would retain FBs.
+                            owner_exe=Path(f"/proc/{owner_pid}/exe")
+                            if (owner_pid>1 and os.getppid()==owner_pid and
+                                owner_exe.resolve().name in ("native","native-capture-trial") and
+                                os.getppid()==owner_pid):
+                                os.kill(owner_pid,signal.SIGTERM)
+                            raise
+        finally:
+            path.unlink(missing_ok=True)
+
+if __name__=="__main__":
+    serve(int(sys.argv[1]),int(sys.argv[2]),sys.argv[3])

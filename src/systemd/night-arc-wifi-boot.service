@@ -1,0 +1,12 @@
+[Unit]
+Description=NIGHT ARC saved Wi-Fi boot reconnect
+After=connman.service
+Wants=connman.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /storage/.config/night-arc-wifi/wifi-boot.py
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

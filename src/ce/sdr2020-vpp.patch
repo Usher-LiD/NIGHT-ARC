@@ -1,0 +1,81 @@
+--- a/common_drivers/drivers/media/enhancement/amvecm/amcsc.c
++++ b/common_drivers/drivers/media/enhancement/amvecm/amcsc.c
+@@ -8891,6 +8891,20 @@
+ 			source_format[VD1_PATH] = get_hdr_source_type();
+ 			source_format[VD2_PATH] = get_hdr_source_type();
+ 			source_format[VD3_PATH] = get_hdr_source_type();
++			/* Follow the HDMI frame's explicit SDR primaries on its own
++			 * layer. Keep the HDR/DV classification and forced policies.
++			 */
++			if (get_hdr_policy() == 1 &&
++			    pre_src_type[vd_path] == VFRAME_SOURCE_TYPE_HDMI &&
++			    source_format[vd_path] == HDRTYPE_SDR &&
++			    (cur_signal_type[vd_path] & (BIT(29) | BIT(24))) ==
++				(BIT(29) | BIT(24)) &&
++			    signal_color_primaries == 9 &&
++			    (signal_transfer_characteristic == 1 ||
++			     signal_transfer_characteristic == 14)) {
++				source_format[vd_path] = HDRTYPE_SDR2020;
++				hdr_source_type = HDRTYPE_SDR2020;
++			}
+ 		}
+ 
+ 		get_cur_vd_signal_type(vd_path);
+--- a/common_drivers/drivers/media/enhancement/amvecm/amcsc_pip.c
++++ b/common_drivers/drivers/media/enhancement/amvecm/amcsc_pip.c
+@@ -119,7 +119,7 @@
+ 	"force_output"
+ };
+ 
+-static const char *input_str[10] = {
++static const char *input_str[MAX_SOURCE] = {
+ 	"NONE",
+ 	"HDR",
+ 	"HDR+",
+@@ -129,22 +129,21 @@
+ 	"SDR",
+ 	"MVC",
+ 	"CUVA_HDR",
+-	"CUVA_HLG"
++	"CUVA_HLG",
++	[HDRTYPE_SDR2020] = "SDR2020"
+ };
+ 
+ /* output_format_e */
+-static const char *output_str[11] = {
+-	"UNKNOWN",
+-	"709",
+-	"709_HDR",
+-	"2020",
+-	"HDR",
+-	"HDR+",
+-	"HLG",
+-	"IPT",
+-	"CUVA_HDR",
+-	"CUVA_HLG",
+-	"BYPASS"
++static const char *output_str[] = {
++	[UNKNOWN_FMT] = "UNKNOWN",
++	[BT709] = "709",
++	[BT2020] = "2020",
++	[BT2020_PQ] = "HDR",
++	[BT2020_PQ_DYNAMIC] = "HDR+",
++	[BT2020_HLG] = "HLG",
++	[BT2100_IPT] = "IPT",
++	[BT2020YUV_BT2020RGB_CUVA] = "CUVA_HDR",
++	[BT_BYPASS] = "BYPASS"
+ };
+ 
+ static const char *dv_output_str[6] = {
+@@ -2731,7 +2730,10 @@
+ 	/* none hdr+ and cuva*/
+ 	if (f_h) {
+ 		if (vd_signal.signal_type == SIGNAL_SDR &&
+-			last_signal_type == SIGNAL_SDR) {
++			last_signal_type == SIGNAL_SDR &&
++		    (cur_output_format == BT2020) == (output_format == BT2020) &&
++		    !(output_format == BT2020 &&
++		      (signal_change_flag & (SIG_OP_CHG | SIG_SRC_OUTPUT_CHG)))) {
+ 			return;
+ 		}
+ 		last_signal_type = vd_signal.signal_type;

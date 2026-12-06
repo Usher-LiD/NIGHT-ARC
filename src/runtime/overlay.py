@@ -1,0 +1,453 @@
+"""Paint only the lower-left rectangle of the live controller's framebuffer."""
+import mmap
+import os
+import sys
+import ctypes
+import json
+import time
+from ui_status import network_status, ResourceUsage, set_panel_visible
+from ui_language import translate
+from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
+from settings import ROOT, TABS, SYSTEM_PAGES, Settings, EDIT_LABELS, ENTER, BACK, VIDEO_SWITCHES, DEPTH_SWITCH, option_text, CURVE_CHOICES
+from backend import display_route, fields
+
+
+def output_ink():
+    eotf=fields("/sys/class/amhdmitx/amhdmitx0/config").get("EOTF","").upper()
+    if eotf.startswith(("HDR","HLG","DOLBY","DV","PQ")):
+        return {"#e7f0fb":"#858c94","#97dbff":"#7194a6","#c3d0da":"#78828a",
+                "#b7d3e4":"#788c98","#7bd1ff":"#63889d"}
+    return {}
+
+
+class Overlay(Settings):
+    usage_top = 256
+    usage_row_height = 22
+
+    def prepare_refresh(self):
+        if self.panel_path is None: return True
+        hidden=self.panel_path.with_suffix(".hidden").exists()
+        changed=hidden!=self.web_hidden
+        self.web_hidden=hidden
+        if hidden:
+            if changed: self.clear_panel()
+            return False
+        if getattr(self,"view",None)=="hidden":
+            if not self.resume_panel(): return False
+            self.view="menu"
+            changed=True
+        if changed: self.draw()
+        return True
+
+    def handle_hidden_key(self,k):
+        if not self.panel_path or not (self.web_hidden or self.panel_path.with_suffix(".hidden").exists()):
+            return False
+        if k in ENTER:
+            set_panel_visible(True,self.panel_path)
+        self.prepare_refresh()
+        return True
+
+    def save_panel(self,opened):
+        name=os.environ.get("NIGHT_ARC_PANEL_STATE")
+        if not name: return
+        path=Path(name)
+        if not opened:
+            path.unlink(missing_ok=True)
+            return
+        # Store navigation only. Credentials, pending actions and drafts are transient.
+        tmp=path.with_suffix(".tmp")
+        tmp.write_text(json.dumps([TABS[self.tab],self.index,self.in_list,self.detail]))
+        tmp.replace(path)
+
+    def resume_panel(self):
+        name=os.environ.get("NIGHT_ARC_PANEL_STATE")
+        if not name: return False
+        try:
+            tab,self.index,self.in_list,self.detail=json.loads(Path(name).read_text())
+            if isinstance(tab,int):
+                tab=("当前状态","EDID","画面处理","系统设置")[tab]
+                if tab=="EDID": tab="当前状态"
+            self.tab=TABS.index(tab)
+            if self.tab==0:
+                self.index,self.in_list,self.detail=0,False,None
+        except (OSError,ValueError,IndexError,TypeError):
+            return False
+        if self.detail: self.detail=tuple(self.detail)
+        self.reload()
+        return True
+
+    def key(self,k):
+        if self.handle_hidden_key(k): return True
+        opened=super().key(k)
+        if not opened: self.clear_panel()
+        self.save_panel(opened)
+        return opened
+
+    def __init__(self, fd, width, height, pitch, offset):
+        name=os.environ.get("NIGHT_ARC_PANEL_STATE")
+        self.panel_path=Path(name) if name else None
+        self.web_hidden=bool(self.panel_path and self.panel_path.with_suffix(".hidden").exists())
+        self.scale=2 if width>=3840 else 1
+        self.pitch=pitch
+        self.w,self.h=1440*self.scale,324*self.scale
+        self.x=min(48*self.scale,max(0,width-720*self.scale))
+        self.paint_width=min(self.w,width-self.x)
+        self.y=height-self.h-48*self.scale
+        if self.paint_width<=0 or self.y<0 or pitch<width*4:
+            raise ValueError("Invalid overlay geometry")
+        self.fb=mmap.mmap(fd,pitch*height,offset=offset)
+        self.font={size:ImageFont.truetype(str(ROOT/"ui.ttf"),size*self.scale) for size in (16,18,19,22)}
+        with Image.open(ROOT/"night-arc-logo.png") as brand:
+            arc=brand.getchannel("A").crop((0,0,114,brand.height))
+            arc=arc.crop(arc.getbbox())
+            self.arc=arc.resize((36*self.scale,round(36*self.scale*arc.height/arc.width)),
+                                Image.Resampling.LANCZOS)
+        self.input_gamut=ctypes.CDLL(str(ROOT/"settings-display.so")).settings_input_gamut
+        self.input_gamut.argtypes=[ctypes.c_int]
+        self.input_gamut.restype=ctypes.c_char_p
+        self.resources=ResourceUsage(interval=1)
+        self.usage=self.resources.sample()
+        self.painted_usage=()
+        self.usage_bar_left=round(self.font[16].getlength("CPU (A73 100°C / A53 100°C)"))+32*self.scale
+        self.init_navigation()
+        if self.web_hidden: self.clear_panel()
+
+    def status_rows(self):
+        rows=[("处理方式",display_route(),None) if k=="当前画面" else (k,v,a)
+              for k,v,a in super().status_rows()]
+        gamut="--" if rows[0][1]=="等待信号" else self.input_gamut(202).decode("ascii")
+        rows.insert(2,("输入色域","未声明或未锁定" if gamut=="--" else gamut,None))
+        rows.append(("局域网",network_status(),None))
+        return rows
+
+    def refresh_usage(self):
+        sample=self.resources.sample()
+        if sample is self.usage: return False
+        before=self.usage_rows()
+        self.usage=sample
+        return before!=self.usage_rows()
+
+    def usage_rows(self):
+        def temperature(sensor):
+            value=self.usage.get(sensor)
+            return "—" if value is None else f"{value}°C"
+        def gib(key):
+            kib=self.usage.get(key)
+            return "—" if kib is None else f"{kib / 1048576:.2f}"
+        memory=f"{translate('内存',self.locale)} ({gib('memory_available_kib')} / {gib('memory_total_kib')} GiB)"
+        return ((f"CPU (A73 {temperature('a73_c')} / A53 {temperature('a53_c')})",self.usage["cpu"]),
+                (f"GPU ({temperature('gpu_c')})",self.usage["gpu"]),
+                (memory,self.usage["memory"]))
+
+    def usage_row(self,label,value,ink):
+        z=self.scale
+        height=self.usage_row_height*z
+        row=Image.new("RGBA",(720*z,height),(20,27,35,160))
+        d=ImageDraw.Draw(row)
+        font=self.font[16]
+        accent=ink.get("#7bd1ff","#7bd1ff")
+        bar=self.usage_bar_left
+        right=703*z
+        end=right-round(font.getlength("100%"))-12*z
+        d.rectangle((0,0,3*z-1,height-1),fill=accent)
+        d.text((18*z,17*z),label,font=font,anchor="ls",fill=ink.get("#97dbff","#97dbff"))
+        d.rectangle((bar,8*z,end-1,14*z-1),fill="#405361")
+        if value:
+            d.rectangle((bar,8*z,bar+max(1,round((end-bar)*value/100))-1,14*z-1),fill=accent)
+        d.text((right,17*z),"—" if value is None else f"{value}%",font=font,anchor="rs",
+               fill=ink.get("#e7f0fb","#e7f0fb"))
+        return row
+
+    def draw_usage(self):
+        # The video display runs independently. Only copy the small changed OSD strip.
+        if self.web_hidden or getattr(self,"view","menu")!="menu": return
+        if self.paint_width!=self.w:
+            self.draw()
+            return
+        rows=self.usage_rows()
+        ink=output_ink()
+        for i,values in enumerate(rows):
+            if self.painted_usage and values==self.painted_usage[i] and ink==self.painted_usage_ink:
+                continue
+            image=self.usage_row(*values,ink)
+            pixels=memoryview(image.tobytes("raw","BGRa"))
+            stride=image.width*4
+            top=self.y+(self.usage_top+i*self.usage_row_height)*self.scale
+            for y in range(image.height):
+                start=(top+y)*self.pitch+self.x*4
+                self.fb[start:start+stride]=pixels[y*stride:(y+1)*stride]
+        self.painted_usage,self.painted_usage_ink=rows,ink
+
+    def refresh_overview(self):
+        overview=self.overview_rows()
+        changed=overview!=getattr(self,"overview",None)
+        self.overview=overview
+        return changed
+
+    def clear_panel(self):
+        blank=bytes(self.paint_width*4)
+        for y in range(self.h):
+            start=(self.y+y)*self.pitch+self.x*4
+            self.fb[start:start+len(blank)]=blank
+
+    def paint(self,im):
+        if self.paint_width<self.w:
+            height=round(self.h*self.paint_width/self.w)
+            im=im.resize((self.paint_width,height),Image.Resampling.LANCZOS)
+        data=memoryview(im.tobytes("raw","BGRa"))
+        n=self.paint_width*4
+        for y in range(im.height):
+            start=(self.y+self.h-im.height+y)*self.pitch+self.x*4
+            self.fb[start:start+n]=data[y*n:(y+1)*n]
+
+    def draw(self):
+        if self.web_hidden: return
+        z=self.scale
+        tr=lambda s:translate(s,self.locale)
+        ink=output_ink()
+        im=Image.new("RGBA",(self.w,self.h))
+        origin_x=0
+        d=ImageDraw.Draw(im)
+        def text(x,y,value,size=19,color="#e7f0fb",limit=None):
+            value=tr(str(value))
+            f=self.font[size]
+            if limit and f.getlength(value)>limit*z:
+                while value and f.getlength(value+"…")>limit*z: value=value[:-1]
+                value+="…"
+            d.text(((origin_x+x)*z,y*z),value,font=f,fill=ink.get(color,color))
+        def rect(x,y,w,h,color):
+            d.rectangle(((origin_x+x)*z,y*z,(origin_x+x+w)*z-1,(y+h)*z-1),fill=color)
+        def measure(label,size=19,raw=False):
+            return int(self.font[size].getlength(str(label) if raw else tr(str(label)))/z+1)
+        def cell_text(x,y,w,h,label,size=19,color="#e7f0fb",raw=False,left=False):
+            if not label: return
+            if not raw: label=tr(label)
+            font=self.font[size]
+            a,b,r,base=font.getbbox(str(label))
+            glyph=Image.new("RGBA",(max(1,r-a),max(1,base-b)))
+            ImageDraw.Draw(glyph).text((-a,-b),str(label),font=font,fill=ink.get(color,color))
+            bounds=glyph.getchannel("A").getbbox()
+            if not bounds: return
+            glyph=glyph.crop(bounds)
+            if glyph.width>(w-4)*z:
+                scale=(w-4)*z/glyph.width
+                glyph=glyph.resize(((w-4)*z,max(1,round(glyph.height*scale))),Image.Resampling.LANCZOS)
+            offset=0 if left else (w*z-glyph.width)//2
+            im.alpha_composite(glyph,((origin_x+x)*z+offset,y*z+(h*z-glyph.height)//2))
+        pane=286
+        if self.tab:
+            system=TABS[self.tab]=="系统设置"
+            content_x=30+max(map(measure,SYSTEM_PAGES))+16 if system else 0
+            names=min(260,max((measure(k,raw=isinstance(act,tuple) and act[0] in ("wifi","bt"))+12 for k,_,act in self.rows),default=80))
+            controls=content_x+22+names+10
+            options_width=0
+            for name,v,action in self.rows:
+                if TABS[self.tab]=="画面处理" and name in VIDEO_SWITCHES and action not in (None,"edid_restore"):
+                    required=2*(max(map(measure,VIDEO_SWITCHES[name]))+18)+4
+                else:
+                    required=measure(v)+18
+                    if action in ("peak","black"): required+=62
+                    if action in ("ordinary_curve","hdr10plus_choice"):
+                        required=max(measure(option_text(action,key)) for key in CURVE_CHOICES if key!="source" or action=="hdr10plus_choice")+30
+                options_width=max(options_width,required)
+            pane=min(720,max(content_x+pane,controls+options_width+22))
+            if self.pending or self.edit: pane=max(pane,360)
+            val_width=pane-controls-22
+        rect(0,0,720+pane,324,(20,27,35,160))
+        rect(0,0,3,324,ink.get("#7bd1ff","#7bd1ff"))
+        im.paste(ink.get("#7bd1ff","#7bd1ff"),(18*z,24*z-self.arc.height//2,
+                 18*z+self.arc.width,24*z-self.arc.height//2+self.arc.height),self.arc)
+        text(62,10,"NIGHT ARC",22)
+        for i,tab in enumerate(TABS):
+            tab=tr(tab)
+            x=(304,736,873)[i]
+            if i==self.tab:
+                if self.in_list: rect(x-6,38,123,2,ink.get("#7bd1ff","#7bd1ff"))
+                else: rect(x-6,8,123,32,(48,76,96,215))
+            bounds=d.textbbox((0,0),tab,font=self.font[19])
+            origin=((x-6+123/2)*z-(bounds[0]+bounds[2])/2,
+                    24*z-(bounds[1]+bounds[3])/2)
+            color="#97dbff" if i==self.tab else "#c3d0da"
+            d.text(origin,tab,font=self.font[19],fill=ink.get(color,color))
+        values={k:str(v) for k,v,_ in (self.rows if self.tab==0 else self.overview_rows())}
+        def value(key):
+            return values.get(key,"—")
+        groups=[
+            (("HDMI 输入",[value("HDMI 输入"),value("输入格式"),"色域  "+value("输入色域")]),
+             ("HDMI 输出",[value("HDMI 输出"),value("输出格式"),"色域  "+value("输出色域")])),
+            (("EDID",[value("EDID"),"显示设备声明  "+value("显示设备声明"),
+                          "输入口声明  "+value("输入口声明"),"手动注入  "+value("手动注入")]),
+             ("画面处理",["当前处理  "+value("画面处理")]+
+                         [k+"  "+value(k) for k in ("幕面亮度峰值","幕面黑位亮度") if k in values]))]
+        groups=[[(tr(title),[tr(line) for line in lines]) for title,lines in row] for row in groups]
+        font=self.font[16]
+        top=43
+        for row,sections in enumerate(groups):
+            needed=[max(font.getlength(line) for line in lines)/z+3 for _,lines in sections]
+            # Keep equal columns until one needs some of its neighbour's space.
+            left=max(190,min(484,round(337+max(0,needed[0]-337)-max(0,needed[1]-337))))
+            bottom=top
+            for (title,lines),x,width in zip(sections,(18,33+left),(left,674-left)):
+                text(x+(width-self.font[19].getlength(title)/z)/2,top,title,19,"#97dbff")
+                y=top+23
+                for line in lines:
+                    pixels=int(font.getlength(line))+2*z
+                    if pixels<=width*z:
+                        text(x,y,line,16)
+                        y+=19
+                    else:
+                        height=max(1,round(22*z*width*z/pixels))
+                        strip=Image.new("RGBA",(pixels,22*z))
+                        ImageDraw.Draw(strip).text((0,0),line,font=font,fill=ink.get("#e7f0fb","#e7f0fb"))
+                        im.alpha_composite(strip.resize((width*z,height),Image.Resampling.LANCZOS),
+                                           (x*z,y*z))
+                        y+=(height+z-1)//z
+                bottom=max(bottom,y)
+            rect(23+left,top+3,1,bottom-top,"#304452")
+            if row==0:
+                rect(16,bottom+3,688,1,"#304452")
+            top=bottom+7
+        rect(16,232,688,1,"#304452")
+        text(18,234,"局域网",16,"#97dbff")
+        text(94,234,value("局域网"),16,limit=610)
+        usage=self.usage_rows()
+        for i,values_in_row in enumerate(usage):
+            im.paste(self.usage_row(*values_in_row,ink),(0,(self.usage_top+i*self.usage_row_height)*z))
+        origin_x=720
+        if TABS[self.tab]=="画面处理":
+            row_height=min(27,244//max(1,len(self.rows)))
+            for j,(name,value,action) in enumerate(self.rows):
+                y=47+row_height*j
+                if self.in_list and self.index==j: rect(12,y-1,pane-24,row_height-1,(48,76,96,215))
+                cell_text(22,y-1,names,row_height-1,name,18,left=True)
+                if name in VIDEO_SWITCHES and action not in (None,"edid_restore"):
+                    for i,item in enumerate(VIDEO_SWITCHES[name]):
+                        w=(val_width-4)//2
+                        x=controls+(val_width-2*w-4)//2+(w+4)*i
+                        if value==item: rect(x,y-1,w,row_height-2,(51,91,116,240))
+                        if self.in_list and self.index==j and action and item==(self.switch_choice or value):
+                            rect(x,y-1,w,row_height-2,(52,82,72,240) if ink else (69,103,93,240))
+                        color="#97dbff" if item==value else "#b7d3e4"
+                        if i==0 and action=="bypass_only": color="#66727d"
+                        cell_text(x,y-1,w,row_height-2,item,18,color)
+                else:
+                    cell_text(controls,y-1,val_width-18,row_height-1,value+(" cd/m²" if action in ("peak","black") and value!="未标定" else ""),18,"#b7d3e4" if action else "#66727d")
+                    if action and action!="edid_restore": cell_text(controls+val_width-18,y-1,18,row_height-1,"▾")
+            hint=self.message
+            if self.in_list and self.rows and self.rows[self.index][0]==DEPTH_SWITCH and hint in ("","操作完成"):
+                hint="下次播放 LLDV 时生效"
+            if self.in_list and self.rows and self.rows[self.index][0]=="映射输出色域" and hint in ("","操作完成"):
+                hint="下次进片时生效"
+            if self.in_list and self.rows and self.rows[self.index][2]=="cec-lipsync" and hint in ("","操作完成"):
+                from backend import cec_lipsync_status
+                hint=cec_lipsync_status()
+            if self.in_list and self.rows and self.rows[self.index][0] in ("EDID 注入 HDR10","EDID 注入 HDR10+") and hint in ("","操作完成"):
+                hint="HDR10+ 注入包含基础 HDR10"
+            text(20,294,hint,16,"#97dbff",limit=pane-40)
+            if self.picker:
+                _,key,options=self.picker
+                first=min(max(0,self.choice-1),len(options)-3)
+                top=47+self.index*row_height+row_height-1
+                if top+84>320: top-=115
+                rect(controls,top,val_width,84,(29,47,60,250))
+                for i,item in enumerate(options[first:first+3],first):
+                    y=top+(i-first)*27
+                    if i==self.choice: rect(controls+2,y,val_width-4,26,(51,91,116,245))
+                    cell_text(controls,y,val_width,26,option_text(key,item),16)
+        elif TABS[self.tab]=="系统设置":
+            section=self.system_section()
+            for j,name in enumerate(SYSTEM_PAGES):
+                y=60+j*37
+                if name==section:
+                    if self.in_list and not self.detail: rect(10,y-2,content_x-14,32,(48,76,96,215))
+                    rect(10,y+4,2,20,ink.get("#7bd1ff","#7bd1ff"))
+                cell_text(15,y-2,content_x-23,32,name,19,"#97dbff" if name==section else "#c3d0da")
+            rect(content_x,54,1,len(SYSTEM_PAGES)*37,"#304452")
+            device=self.detail and self.detail[0] in ("wifi","bt")
+            if device: cell_text(content_x+12,44,pane-content_x-24,24,self.detail[1],16,"#97dbff",raw=True)
+            first=max(0,self.index-4) if self.detail else 0
+            for j,(k,v,act) in enumerate(self.rows[first:first+5],first):
+                y=(74 if device else 60)+(j-first)*37
+                if self.detail and j==self.index: rect(content_x+8,y-2,pane-content_x-20,32,(48,76,96,215))
+                cell_text(content_x+14,y-2,names+8 if v else pane-content_x-28,32,k,raw=isinstance(act,tuple) and act[0] in ("wifi","bt"))
+                if v: cell_text(controls,y-2,val_width,32,v,19,"#b7d3e4")
+            if len(self.rows)>5:
+                height=185*5//len(self.rows)
+                y=(74 if device else 60)+first*(185-height)//(len(self.rows)-5)
+                rect(pane-7,y,2,height,ink.get("#7bd1ff","#7bd1ff"))
+            if self.pending or self.edit:
+                rect(content_x+8,90,pane-content_x-20,108,(40,68,90,235))
+                cell_text(content_x+14,96,pane-content_x-32,40,self.pending[0] if self.pending else EDIT_LABELS[self.edit],22)
+                cell_text(content_x+14,143,pane-content_x-32,40,"确定 / 返回" if self.pending else ("•"*len(self.value) if self.edit=="password" else self.value))
+            text(19,264,self.message,16,"#97dbff",limit=pane-40)
+        self.paint(im)
+        self.painted_usage,self.painted_usage_ink=usage,ink
+        if os.environ.get("NIGHT_ARC_OUTPUT_PROFILE")=="sdr-bt2020":
+            snapshot={k:values.get(k,"—") for k in ("HDMI 输入","输入色域","HDMI 输出","输出格式","输出色域","画面处理")}
+            snapshot["栏目"]=TABS[self.tab]
+            if TABS[self.tab]=="画面处理" and self.in_list and self.rows:
+                snapshot["焦点"]=self.rows[self.index][0]
+            if snapshot!=getattr(self,"last_drawn_signal",None):
+                print("NIGHT_ARC_OSD_DRAWN",time.monotonic_ns(),json.dumps(snapshot,ensure_ascii=True),flush=True)
+                self.last_drawn_signal=snapshot
+
+
+class WaitingOverlay(Overlay):
+    view="status"
+
+    def key(self,k):
+        if self.view=="menu":
+            if not super().key(k): self.view="hidden"
+        elif self.handle_hidden_key(k):
+            return True
+        elif k in ENTER:
+            self.tab=self.index=0
+            self.detail=None
+            self.reload()
+            self.view="menu"
+            self.save_panel(True)
+        elif k in BACK:
+            self.view="hidden"
+        return True
+
+    def draw(self):
+        if self.web_hidden: return
+        if self.view=="menu":
+            return super().draw()
+        im=Image.new("RGBA",(self.w,self.h))
+        if self.view=="status":
+            z=self.scale
+            d=ImageDraw.Draw(im)
+            d.rectangle((0,self.h-44*z,478*z,self.h),fill=(20,27,35,160))
+            d.text((14*z,self.h-36*z),translate("NIGHT ARC   等待可用输入   ·   确定打开菜单",self.locale),
+                   font=self.font[19],fill=output_ink().get("#e7f0fb","#e7f0fb"))
+        self.paint(im)
+
+def waiting_display():
+    drm=ctypes.CDLL(str(ROOT/"settings-display.so"))
+    surface=ctypes.create_string_buffer(drm.surface_size())
+    if drm.open_display(surface): return 1
+    # The first fields of settings_surface describe the mmap-able framebuffer.
+    class Buffer(ctypes.Structure):
+        _fields_=[("fd",ctypes.c_int),("width",ctypes.c_uint32),("height",ctypes.c_uint32),
+                  ("pitch",ctypes.c_uint32),("offset",ctypes.c_uint64)]
+    b=Buffer.from_buffer(surface)
+    ui=WaitingOverlay(b.fd,b.width,b.height,b.pitch,b.offset)
+    if ui.resume_panel(): ui.view="menu"
+    elif os.environ.get("NIGHT_ARC_PANEL_STATE"): ui.view="hidden"
+    ui.draw()
+    if drm.present_display(surface): return 1
+    try: ui.loop()
+    finally: ui.clear_panel()
+    return 0
+
+if __name__=="__main__":
+    if sys.argv[1:]==["--waiting"]: sys.exit(waiting_display())
+    ui=Overlay(*map(int,sys.argv[1:]))
+    ui.resume_panel()
+    ui.save_panel(True)
+    ui.draw()
+    print("NIGHT_ARC_OVERLAY_READY",flush=True)
+    try: ui.loop()
+    finally: ui.clear_panel()

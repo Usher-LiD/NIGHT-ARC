@@ -1,0 +1,475 @@
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.h
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.h
+@@ -1265,6 +1265,8 @@
+ 	/* Serializes enqueue/rearm with the remove path (including IRQ context). */
+ 	spinlock_t async_lock;
+ 	bool async_enabled;
++	struct file *nac_session_file;
++	bool nac_removing;
+ };
+ 
+ void vdin_queue_work(struct vdin_dev_s *devp, struct delayed_work *work,
+@@ -1311,6 +1313,13 @@
+ /* One-way NAC Core -> VDIN0 external DMA-BUF adapter exports. */
+ struct device *vdin_nac_get_vdin0_device(void);
+ struct device *vdin_nac_get_vdin0_platform_device(void);
++/* Built-in Core passes a live file reference for admission. The adapter
++ * ends the session on the final release of that same open file. */
++typedef void (*vdin_nac_session_end_fn)(struct device *, u64, u64, bool);
++struct device *vdin_nac_capture_target(struct file *file);
++int vdin_nac_pool_bind_file(const struct vdin_nac_pool_request *req,
++			     struct file *file, struct device *expected,
++			     vdin_nac_session_end_fn end);
+ int vdin_nac_pool_bind_vdin0(const struct vdin_nac_pool_request *req);
+ int vdin_nac_pool_abort_vdin0_unstarted(void);
+ int vdin_start_dec(struct vdin_dev_s *devp);
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -122,6 +122,8 @@
+  * Take lookup_lock only around publication, withdrawal and token lookup.
+  */
+ static DEFINE_MUTEX(vdin_nac_lookup_lock);
++static DECLARE_WAIT_QUEUE_HEAD(vdin_nac_session_wait);
++static const struct file_operations vdin_fops;
+ static struct vdin_dev_s *vdin_nac_ready_devp;
+ 
+ /* A12B140D: declaration required by earlier stop/unregister call sites. */
+@@ -141,6 +143,7 @@
+ struct vdin_nac_binding {
+     struct vdin_nac_ext_pool view;
+     struct vdin_nac_attachment slots[VDIN_CANVAS_MAX_CNT];
++    vdin_nac_session_end_fn session_end;
+     bool stop_entered; /* protected by vdin_nac_lookup_lock */
+     bool ever_start_attempted;
+     bool prestart_trial_only; /* A140Q: immutable until unbind */
+@@ -173,7 +176,8 @@
+  * The in-kernel NAC owner must retain the allocation for the binding lifetime.
+  */
+ static int vdin_nac_pool_bind_core(struct vdin_dev_s *devp,
+-                        const struct vdin_nac_pool_request *req)
++                        const struct vdin_nac_pool_request *req,
++                        struct file *file, vdin_nac_session_end_fn end)
+ {
+     struct vdin_nac_binding *binding;
+     u64 max_addr = DMA_BIT_MASK(36);
+@@ -202,7 +206,14 @@
+     binding->prestart_trial_only = req->prestart_trial_only;
+ 
+     mutex_lock(&devp->fe_lock);
+-    if (devp->nac_ext_pool || devp->nac_binding ||
++    if (file && (file->f_op != &vdin_fops || file->private_data != devp ||
++                 !(file->f_mode & FMODE_WRITE) || devp->set_canvas_manual ||
++                 devp->fs_open_cnt != 1 || !(devp->flags & VDIN_FLAG_FS_OPENED) ||
++                 req->prestart_trial_only || !end)) {
++        ret = -EBUSY;
++        goto fail;
++    }
++    if (devp->nac_session_file || devp->nac_ext_pool || devp->nac_binding ||
+         (devp->flags & (VDIN_FLAG_DEC_STARTED | VDIN_FLAG_DEC_OPENED))) {
+         ret = -EBUSY;
+         goto fail;
+@@ -272,6 +283,12 @@
+         view->allocation_id = in->allocation_id;
+         view->generation = in->generation;
+     }
++    if (file) {
++        binding->session_end = end;
++        WRITE_ONCE(devp->nac_session_file, file);
++        devp->nac_mif_armed = true;
++        devp->nac_mif_arm_epoch = req->epoch;
++    }
+     mutex_lock(&vdin_nac_lookup_lock);
+     devp->nac_binding = binding;
+     devp->nac_ext_pool = &binding->view;
+@@ -288,7 +305,7 @@
+  * first start attempt, every attachment is quarantined until a new trusted
+  * per-slot producer retirement contract is implemented and verified.
+  */
+-static int vdin_nac_pool_abort_core(struct vdin_dev_s *devp)
++static int vdin_nac_pool_abort_core(struct vdin_dev_s *devp, struct file *file)
+ {
+     struct vdin_nac_binding *binding;
+ 
+@@ -300,7 +317,7 @@
+         mutex_unlock(&devp->fe_lock);
+         return -ENOENT;
+     }
+-    if (READ_ONCE(binding->ever_start_attempted) ||
++    if (devp->nac_session_file != file || READ_ONCE(binding->ever_start_attempted) ||
+         (devp->flags & VDIN_FLAG_DEC_STARTED)) {
+         mutex_unlock(&devp->fe_lock);
+         return -EBUSY;
+@@ -373,11 +390,50 @@
+     devp = vdin_nac_ready_devp;
+     if (devp && devp->dev && devp->index == 0 && devp->dtdata &&
+         devp->dtdata->hw_ver == VDIN_HW_T7)
+-        ret = vdin_nac_pool_bind_core(devp, req);
++        ret = vdin_nac_pool_bind_core(devp, req, NULL, NULL);
+     mutex_unlock(&vdin_nac_api_lock);
+     return ret;
+ }
+ EXPORT_SYMBOL_GPL(vdin_nac_pool_bind_vdin0);
++
++struct device *vdin_nac_capture_target(struct file *file)
++{
++    struct device *dev = NULL;
++    struct vdin_dev_s *devp;
++
++    if (!file || file->f_op != &vdin_fops || !(file->f_mode & FMODE_WRITE))
++        return NULL;
++    mutex_lock(&vdin_nac_api_lock);
++    devp = vdin_nac_ready_devp;
++    if (devp && file->private_data == devp) {
++        mutex_lock(&devp->fe_lock);
++        if (!devp->set_canvas_manual && devp->fs_open_cnt == 1 &&
++            (devp->flags & VDIN_FLAG_FS_OPENED) &&
++            !(devp->flags & (VDIN_FLAG_DEC_STARTED | VDIN_FLAG_DEC_OPENED)) &&
++            !devp->nac_binding && !devp->nac_session_file)
++            dev = get_device(devp->dev);
++        mutex_unlock(&devp->fe_lock);
++    }
++    mutex_unlock(&vdin_nac_api_lock);
++    return dev;
++}
++
++int vdin_nac_pool_bind_file(const struct vdin_nac_pool_request *req,
++                             struct file *file, struct device *expected,
++                             vdin_nac_session_end_fn end)
++{
++    struct vdin_dev_s *devp;
++    int ret = -ENODEV;
++
++    if (!file || !expected || !end)
++        return -EINVAL;
++    mutex_lock(&vdin_nac_api_lock);
++    devp = vdin_nac_ready_devp;
++    if (devp && devp->dev == expected)
++        ret = vdin_nac_pool_bind_core(devp, req, file, end);
++    mutex_unlock(&vdin_nac_api_lock);
++    return ret;
++}
+ 
+ int vdin_nac_pool_abort_vdin0_unstarted(void)
+ {
+@@ -388,7 +444,7 @@
+     devp = vdin_nac_ready_devp;
+     if (devp && devp->dev && devp->index == 0 && devp->dtdata &&
+         devp->dtdata->hw_ver == VDIN_HW_T7)
+-        ret = vdin_nac_pool_abort_core(devp);
++        ret = vdin_nac_pool_abort_core(devp, NULL);
+     mutex_unlock(&vdin_nac_api_lock);
+     return ret;
+ }
+@@ -524,6 +580,10 @@
+         devp->dtdata->hw_ver != VDIN_HW_T7)
+         return -ENODEV;
+     mutex_lock(&devp->fe_lock);
++    if (devp->nac_session_file) {
++        ret = -EBUSY;
++        goto out;
++    }
+     if (requested_epoch && (!devp->nac_ext_pool ||
+                             requested_epoch != devp->nac_ext_pool->epoch)) {
+         ret = -ESTALE;
+@@ -1920,7 +1980,7 @@
+  * 5. call the callback function of the frontend to start.
+  * 6. enable irq .
+  */
+-int vdin_start_dec(struct vdin_dev_s *devp)
++static int vdin_start_dec_for_file(struct vdin_dev_s *devp, struct file *file)
+ {
+ 	struct tvin_state_machine_ops_s *sm_ops;
+ 	struct vf_entry *vfe;
+@@ -1962,6 +2022,8 @@
+ 	 * No software signal here claims backing-specific completion.
+ 	 */
+ 	if (devp->nac_binding) {
++        if (devp->nac_session_file && devp->nac_session_file != file)
++            return -EPERM;
+         /* A140Q: transient prestart tests are never eligible for MIF start,
+          * even if another actor tries to arm the same epoch.
+          */
+@@ -2316,6 +2378,11 @@
+ 			jiffies_to_msecs(jiffies) - devp->start_time);
+ 
+ 	return 0;
++}
++
++int vdin_start_dec(struct vdin_dev_s *devp)
++{
++	return vdin_start_dec_for_file(devp, NULL);
+ }
+ 
+ void vdin_self_start_dec(struct vdin_dev_s *devp)
+@@ -4940,6 +5007,10 @@
+ 		return -ENXIO;
+ 
+ 	mutex_lock(&devp->fe_lock);
++	if (READ_ONCE(devp->nac_removing) || devp->nac_session_file) {
++		mutex_unlock(&devp->fe_lock);
++		return -EBUSY;
++	}
+ 	devp->fs_open_cnt++;
+ 	if (devp->flags & VDIN_FLAG_FS_OPENED) {
+ 		if (vdin_dbg_en)
+@@ -5050,9 +5121,29 @@
+  *	b.vdin_close_fe
+  *	c.free irq
+  */
++static void vdin_nac_finish_file(struct vdin_dev_s *devp, struct file *file)
++{
++	struct vdin_nac_binding *binding = devp->nac_binding;
++	vdin_nac_session_end_fn end = binding->session_end;
++	u64 epoch = binding->view.epoch;
++	u64 allocation = binding->view.slots[0].allocation_id;
++	int ret;
++
++	/* File admission stays closed through Core's completion callback.
++	 * Never call into Core while holding fe_lock or the public API lock.
++	 */
++	ret = vdin_nac_pool_abort_core(devp, file);
++	end(devp->dev, epoch, allocation, ret == 0);
++	mutex_lock(&devp->fe_lock);
++	WRITE_ONCE(devp->nac_session_file, NULL);
++	mutex_unlock(&devp->fe_lock);
++	wake_up_all(&vdin_nac_session_wait);
++}
++
+ static int vdin_release(struct inode *inode, struct file *file)
+ {
+ 	struct vdin_dev_s *devp = file->private_data;
++	bool managed;
+ 
+ 	if (devp->index == 0 && devp->dtdata->vdin0_en == 0) {
+ 		pr_err("%s vdin%d not enable\n", __func__, devp->index);
+@@ -5142,7 +5233,10 @@
+ 	pr_info("vdin%d close device %s ok flags=0x%x\n", devp->index,
+ 		dev_name(devp->dev),
+ 		devp->flags);
++	managed = devp->nac_session_file == file;
+ 	mutex_unlock(&devp->fe_lock);
++	if (managed)
++		vdin_nac_finish_file(devp, file);
+ 	return 0;
+ }
+ 
+@@ -5356,7 +5450,7 @@
+ 			mutex_unlock(&devp->fe_lock);
+ 			break;
+ 		}
+-		ret = vdin_start_dec(devp);
++		ret = vdin_start_dec_for_file(devp, file);
+ 		if (ret) {
+ 			pr_err("TVIN_IOC_START_DEC(%d) error, start_dec fail\n",
+ 			       devp->index);
+@@ -7636,11 +7730,16 @@
+ 	 */
+ 	if (devp->index == 0) {
+ 		mutex_lock(&vdin_nac_api_lock);
++		WRITE_ONCE(devp->nac_removing, true);
+ 		mutex_lock(&vdin_nac_lookup_lock);
+ 		if (vdin_nac_ready_devp == devp)
+ 			WRITE_ONCE(vdin_nac_ready_devp, NULL);
+ 		mutex_unlock(&vdin_nac_lookup_lock);
+ 		mutex_unlock(&vdin_nac_api_lock);
++		wait_event(vdin_nac_session_wait, !READ_ONCE(devp->nac_session_file));
++		/* Pair with the final session-file clear and unlock. */
++		mutex_lock(&devp->fe_lock);
++		mutex_unlock(&devp->fe_lock);
+ 		if (READ_ONCE(devp->nac_binding))
+ 			pr_err("vdin0 NAC binding present at removal; "
+ 			       "runtime owner activation is HOLD\n");
+--- a/common_drivers/drivers/media/nac_core/nac_core_owner.c
++++ b/common_drivers/drivers/media/nac_core/nac_core_owner.c
+@@ -71,6 +71,7 @@
+     u32 generations[NAC_CORE_OWNER_SLOTS];
+     u64 epoch;
+     bool bound;
++    bool file_managed;
+ };
+ 
+ static atomic64_t nac_core_allocation_seq = ATOMIC64_INIT(0);
+@@ -414,7 +415,32 @@
+  * externally supplied DMA-BUF array via its existing attach/map adapter.
+  * This stage does not expose an activation control. No runtime caller yet.
+  */
+-static int nac_core_owner_open_unstarted_mode(u64 epoch, bool trial_only)
++static void nac_core_file_ended(struct device *dev, u64 epoch,
++                                 u64 allocation, bool unbound)
++{
++    struct nac_core_owner_pool *owner;
++
++    mutex_lock(&nac_core_owner_lock);
++    owner = nac_core_owner_active;
++    if (WARN_ON(!owner || !owner->file_managed || owner->dev != dev ||
++                owner->epoch != epoch || owner->allocation_ids[0] != allocation))
++        goto out;
++    mutex_lock(&nac_core_lookup_lock);
++    owner->bound = false;
++    if (unbound)
++        nac_core_owner_active = NULL;
++    mutex_unlock(&nac_core_lookup_lock);
++    if (unbound)
++        nac_core_owner_free(owner);
++    else
++        pr_info("nac: capture epoch=%llu retained after writer attempt\n",
++                (unsigned long long)epoch);
++out:
++    mutex_unlock(&nac_core_owner_lock);
++}
++
++static int nac_core_owner_open_unstarted_mode(u64 epoch, bool trial_only,
++                                               struct file *file)
+ {
+     struct nac_core_owner_pool *owner = NULL;
+     struct vdin_nac_pool_request *req = NULL;
+@@ -429,7 +455,7 @@
+         ret = -EBUSY;
+         goto unlock;
+     }
+-    dev = vdin_nac_get_vdin0_device();
++    dev = file ? vdin_nac_capture_target(file) : vdin_nac_get_vdin0_device();
+     if (!dev) {
+         ret = -ENODEV;
+         goto unlock;
+@@ -476,7 +502,11 @@
+      * This cannot be called from VDIN and has no device activation side effect
+      * in the shipped, build-only module (no caller is registered).
+      */
+-    ret = vdin_nac_pool_bind_vdin0(req);
++    owner->file_managed = !!file;
++    if (file)
++        ret = vdin_nac_pool_bind_file(req, file, dev, nac_core_file_ended);
++    else
++        ret = vdin_nac_pool_bind_vdin0(req);
+     if (ret)
+         goto free_owner;
+     owner->bound = true;
+@@ -508,6 +538,10 @@
+     /* NO release after even one native MIF-start attempt: VDIN abort will
+      * refuse it; retain all backing instead of risking stale DMA addresses.
+      */
++    if (owner->file_managed) {
++        ret = -EBUSY;
++        goto unlock;
++    }
+     ret = vdin_nac_pool_abort_vdin0_unstarted();
+     if (ret)
+         goto unlock;
+@@ -553,9 +587,28 @@
+  * GPU import/read. The private VDIN binding has an immutable start deny bit.
+  * On abort failure the Core backing remains quarantined, never freed.
+  */
++int nac_core_owner_bind_file(u64 epoch, struct file *file)
++{
++    struct device *platform;
++    int ret = -EBUSY;
++
++    if (!file)
++        return -EINVAL;
++    platform = vdin_nac_get_vdin0_platform_device();
++    if (!platform)
++        return -ENODEV;
++    if (device_trylock(platform)) {
++        ret = platform->driver ?
++            nac_core_owner_open_unstarted_mode(epoch, false, file) : -ENODEV;
++        device_unlock(platform);
++    }
++    put_device(platform);
++    return ret;
++}
++
+ int nac_core_owner_open_unstarted(u64 epoch)
+ {
+-    return nac_core_owner_open_unstarted_mode(epoch, false);
++    return nac_core_owner_open_unstarted_mode(epoch, false, NULL);
+ }
+ 
+ int nac_core_owner_prestart_trial(u64 epoch)
+@@ -578,7 +631,7 @@
+         ret = -ENODEV;
+         goto unlock;
+     }
+-    ret = nac_core_owner_open_unstarted_mode(epoch, true);
++    ret = nac_core_owner_open_unstarted_mode(epoch, true, NULL);
+     if (ret)
+         goto unlock;
+     close_ret = nac_core_owner_close_unstarted();
+--- a/common_drivers/drivers/media/nac_core/nac_core_owner.h
++++ b/common_drivers/drivers/media/nac_core/nac_core_owner.h
+@@ -6,6 +6,8 @@
+ #include <linux/dma-buf.h>
+ #include "nac_core_token.h"
+ /* No in-tree caller is registered in A140M. Runtime access HOLD. */
++struct file;
++int nac_core_owner_bind_file(u64 epoch, struct file *file);
+ int nac_core_owner_open_unstarted(u64 epoch);
+ int nac_core_owner_close_unstarted(void);
+ /* A140Q: single-call prestart attach/abort only, never MIF or GPU. */
+--- a/common_drivers/drivers/media/nac_core/nac_core_receiver.c
++++ b/common_drivers/drivers/media/nac_core/nac_core_receiver.c
+@@ -17,6 +17,7 @@
+ #include <linux/dma-buf.h>
+ #include <linux/debugfs.h>
+ #include <linux/fs.h>
++#include <linux/file.h>
+ #include <linux/uaccess.h>
+ #include <linux/capability.h>
+ #include <linux/mutex.h>
+@@ -102,6 +103,45 @@
+     .llseek = default_llseek,
+ };
+ 
++static ssize_t capture_bind_write(struct file *ctl, const char __user *buf,
++                                  size_t count, loff_t *ppos)
++{
++    char cmd[64], *args, *fd_arg;
++    unsigned int fd;
++    u64 epoch;
++    struct file *vdin;
++    int ret;
++
++    if (!capable(CAP_SYS_ADMIN))
++        return -EPERM;
++    if (*ppos || !count || count >= sizeof(cmd))
++        return -EINVAL;
++    if (copy_from_user(cmd, buf, count))
++        return -EFAULT;
++    if (memchr(cmd, 0, count))
++        return -EINVAL;
++    cmd[count] = 0;
++    args = strim(cmd);
++    fd_arg = strsep(&args, " ");
++    if (!args || kstrtouint(fd_arg, 10, &fd) || kstrtou64(args, 10, &epoch) || !epoch)
++        return -EINVAL;
++    vdin = fget(fd);
++    if (!vdin)
++        return -EBADF;
++    ret = nac_core_owner_bind_file(epoch, vdin);
++    fput(vdin);
++    if (ret)
++        return ret;
++    *ppos += count;
++    return count;
++}
++
++static const struct file_operations capture_bind_fops = {
++    .owner = THIS_MODULE,
++    .write = capture_bind_write,
++    .llseek = no_llseek,
++};
++
+ static void nac_trial_debugfs_init(void)
+ {
+     struct dentry *dir;
+@@ -111,7 +151,9 @@
+         pr_warn("NAC Core: debugfs trial unavailable, no trial entry\n");
+         return;
+     }
+-    if (IS_ERR_OR_NULL(debugfs_create_file("prestart_trial", 0200, dir,
++    if (IS_ERR_OR_NULL(debugfs_create_file("capture_bind", 0200, dir, NULL,
++                                           &capture_bind_fops)) ||
++        IS_ERR_OR_NULL(debugfs_create_file("prestart_trial", 0200, dir,
+                                            NULL, &nac_trial_fops)) ||
+         IS_ERR_OR_NULL(debugfs_create_file("prestart_status", 0400, dir,
+                                            NULL, &nac_trial_status_fops))) {

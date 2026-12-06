@@ -1,0 +1,29 @@
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -483,6 +483,7 @@
+                             return;
+                         ll422 = d->nac_ext_pool->stride_bytes == NAC_LL422_STRIDE;
+-                        if (ll422 && (!d->nac_binding || READ_ONCE(d->nac_binding->stop_entered)))
++                        if ((ll422 || fp->nac_hold.playback) &&
++                            (!d->nac_binding || READ_ONCE(d->nac_binding->stop_entered)))
+                             return;
+                         if (!(v->flag & VF_FLAG_NORMAL_FRAME) ||
+                             (state != VF_STATUS_WM && state != VF_STATUS_RL && state != VF_STATUS_RM) ||
+@@ -2986,12 +2987,15 @@
+     /* After hardware close, fe_lock excludes new fd claims. Only cancel
+      * notifications that never granted a GPU read; exported frames still
+      * require their successful input fence. Preserve the display reference. */
+-    if (b->view.stride_bytes == NAC_LL422_STRIDE && b->stop_entered &&
++    if ((b->view.stride_bytes == NAC_LL422_STRIDE ||
++         (b->view.stride_bytes == NAC_AMLY422_STRIDE && fp->nac_hold.playback)) &&
++        d->nac_session_file && b->stop_entered &&
+         fp->nac_hold.epoch == b->view.epoch) {
+         struct nac_frame_notice item;
++        bool ll422 = b->view.stride_bytes == NAC_LL422_STRIDE;
+         spin_lock(&nac_fifo_lock);
+         while (kfifo_peek(&nac_frame_fifo, &item) &&
+-               item.ll422 && item.epoch == b->view.epoch)
++               item.ll422 == ll422 && item.epoch == b->view.epoch)
+             kfifo_skip(&nac_frame_fifo);
+         spin_unlock(&nac_fifo_lock);
+         for (i = 0; i < ARRAY_SIZE(fp->nac_hold.burst); i++) {

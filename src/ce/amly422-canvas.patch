@@ -1,0 +1,31 @@
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -849,6 +849,28 @@
+         held->mif_paddr != pool->slots[index].mif_paddr ||
+         (u64)vf->canvas0_config[0].phy_addr != (u64)held->mif_paddr)
+         goto out_unlock;
++    /* Check the live canvas against the Owner layout again at handoff.
++     * Source changes may preserve the slot address but change its geometry.
++     * Only linear, one-plane full-pack 422 is accepted by this consumer.
++     */
++    if (!(vf->type & VIDTYPE_VIU_422) || (vf->type & VIDTYPE_COMPRESS) ||
++        vf->bitdepth != (FULL_PACK_422_MODE | BITDEPTH_Y10 |
++                         BITDEPTH_U10 | BITDEPTH_V10)) {
++        ret = -EOPNOTSUPP;
++        goto out_unlock;
++    }
++    if (READ_ONCE(devp->double_wr) || READ_ONCE(devp->afbce_mode) ||
++        vf->plane_num != 1 || vf->canvas0_config[0].block_mode ||
++        vf->canvas0_config[0].width != pool->stride_bytes ||
++        vf->canvas0_config[0].height != pool->height ||
++        vf->width != 3840 || vf->height != pool->height ||
++        (u64)vf->width * 5 / 2 != pool->stride_bytes ||
++        vf->height != 2160 ||
++        (u64)pool->stride_bytes * pool->height > held->frame_bytes ||
++        held->frame_bytes > pool->slots[index].mapped_bytes) {
++        ret = -ERANGE;
++        goto out_unlock;
++    }
+     out->epoch = held->epoch;
+     out->allocation_id = held->allocation_id;
+     out->slot_id = held->slot_id;
