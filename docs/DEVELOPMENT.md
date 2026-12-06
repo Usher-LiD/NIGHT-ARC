@@ -25,9 +25,9 @@ To inspect the renderer, check out the pinned libplacebo revision with its submo
 
 复核渲染器时，按固定提交检出 libplacebo 并初始化其子模块，通过上述两个环境变量指定源码和工具链。原生控制器使用仓库内的基础源码和 CoreELEC 内核 UAPI。内核增量构建脚本需要已有配置的树及私有挂载命名空间。当前公开的是组件构建方法，仍需完成整盘从零重建验证。
 
-A local rebuild passed the controller self-test. Its SHA-256 did not match the installed native controller, so this tree is a source preview, not a verified complete source release for the image. Installed binary fingerprints are listed in [component hashes](component-hashes.tsv). The matched libplacebo binary is recorded there, too.
+All three controller binaries on the storage partition now reproduce byte for byte. The former mismatch came from comparing one generated controller against other build targets. The fallback controller in SYSTEM also has its own source revision. Build targets, checksums, the firmware inventory and distribution status are in the [Candidate-03 release audit](CANDIDATE-03.md).
 
-此次从公开目录重编，控制器自测通过，但产物与成品里的原生控制器哈希不同，尚待核对最后的生成输入。完整镜像对应源码仍在整理；可查看[成品组件哈希](component-hashes.tsv)。
+存储分区里的三个控制器已分别重编，与对应成品逐字节一致。此前比较时混用了不同的生成目标。SYSTEM 里的备用控制器也已找回对应版本。各构建入口、校验值、固件清单及公开发行状态见 [Candidate-03 核对记录](CANDIDATE-03.md)。
 
 ## Hardware evidence / 实机记录
 

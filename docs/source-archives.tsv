@@ -1,0 +1,7 @@
+component	revision	verified_archive_sha256	upstream_url
+linux-amlogic	968a93c28223f72ff94e706eabb0277292bac878	12c7fdb0ff331bbe357fa050d7a0e27c57dcb50329d00574bb86d3f0858b3b71	https://github.com/CoreELEC/linux-amlogic/archive/968a93c28223f72ff94e706eabb0277292bac878.tar.gz
+common_drivers	4dbe1c27ae176fde4c1cbef7506618fd7f62b976	aad2ce39aac2aa5f9288370d377e2a2cbb738742f08dab9b0c16a2e32deb2a00	https://github.com/CoreELEC/common_drivers/archive/4dbe1c27ae176fde4c1cbef7506618fd7f62b976.tar.gz
+system-glibc	2.44	37f600f2bef3c5e8300147059568b2a2e40a7ad6ccc65ce942556d49429cc667	https://ftp.gnu.org/pub/gnu/glibc/glibc-2.44.tar.xz
+systemd	262	6aa77506c0644aa67f940a48e3d3a7368601f787e4f249139516d353f107bcab	https://github.com/systemd/systemd/archive/v262.tar.gz
+BlueZ	5.87	26bdcf2cebd7310c6f598850606b037ef0c515fe6608ebc54d22c50c4c32b35f	https://www.kernel.org/pub/linux/bluetooth/bluez-5.87.tar.xz
+ConnMan	2.0	e0f879af3dfe6c1e4ec1cc31d71af34ee01ed87892be6c596ee42990a17bac53	https://git.kernel.org/pub/scm/network/connman/connman.git/snapshot/connman-2.0.tar.gz

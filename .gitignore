@@ -4,3 +4,7 @@ __pycache__/
 *.ko
 *.img
 *.squashfs
+/src/ce/appliance/native
+/src/ce/appliance/native-capture-trial
+/src/ce/appliance/native-ll422-candidate
+/src/ce/appliance/nac-hdr10plus-controller

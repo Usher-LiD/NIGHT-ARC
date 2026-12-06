@@ -6,6 +6,8 @@ NIGHT ARC turns the HDMI input of a third-generation Amazon Fire TV Cube (gazell
 
 ![A player feeds the AVR; video passes through the Cube to the display while the AVR handles audio. English and Chinese wiring diagram.](docs/wiring.png)
 
+**Download status.** GitHub currently offers the project source. The Rufus disk image is awaiting verification of third-party redistribution terms. [Candidate-03 release audit](docs/CANDIDATE-03.md)
+
 ## What Candidate-03 does
 
 | Signal arriving at HDMI IN | Available path |

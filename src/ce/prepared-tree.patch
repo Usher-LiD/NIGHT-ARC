@@ -1,0 +1,4081 @@
+--- a/Makefile
++++ b/Makefile
+@@ -546,7 +546,7 @@
+ 		$(USERINCLUDE)
+ 
+ KBUILD_AFLAGS   := -D__ASSEMBLY__ -fno-PIE
+-KBUILD_CFLAGS   := -Wall -Wundef -Werror=strict-prototypes -Wno-trigraphs \
++KBUILD_CFLAGS   := -Wno-format -Wno-unused-function -Wno-misleading-indentation -Wall -Wundef -Werror=strict-prototypes -Wno-trigraphs \
+ 		   -fno-strict-aliasing -fno-common -fshort-wchar -fno-PIE \
+ 		   -Werror=implicit-function-declaration -Werror=implicit-int \
+ 		   -Werror=return-type -Wno-format-security \
+@@ -562,7 +562,7 @@
+ KBUILD_AFLAGS_MODULE  := -DMODULE
+ KBUILD_CFLAGS_MODULE  := -DMODULE
+ KBUILD_LDFLAGS_MODULE :=
+-KBUILD_LDFLAGS :=
++KBUILD_LDFLAGS := $(call ld-option,--no-warn-rwx-segments)
+ CLANG_FLAGS :=
+ 
+ export ARCH SRCARCH CONFIG_SHELL BASH HOSTCC KBUILD_HOSTCFLAGS CROSS_COMPILE LD CC HOSTPKG_CONFIG
+--- a/arch/arm64/Makefile
++++ b/arch/arm64/Makefile
+@@ -118,18 +118,18 @@
+ CHECKFLAGS	+= -D__AARCH64EB__
+ # Prefer the baremetal ELF build target, but not all toolchains include
+ # it so fall back to the standard linux version if needed.
+-KBUILD_LDFLAGS	+= -EB $(call ld-option, -maarch64elfb, -maarch64linuxb -z norelro)
++KBUILD_LDFLAGS	+= -EB $(call ld-option, -maarch64elfb, -maarch64linuxb )
+ UTS_MACHINE	:= aarch64_be
+ else
+ KBUILD_CPPFLAGS	+= -mlittle-endian
+ CHECKFLAGS	+= -D__AARCH64EL__
+ # Same as above, prefer ELF but fall back to linux target if needed.
+-KBUILD_LDFLAGS	+= -EL $(call ld-option, -maarch64elf, -maarch64linux -z norelro)
++KBUILD_LDFLAGS	+= -EL $(call ld-option, -maarch64elf, -maarch64linux )
+ UTS_MACHINE	:= aarch64
+ endif
+ 
+ ifeq ($(CONFIG_LD_IS_LLD), y)
+-KBUILD_LDFLAGS	+= -z norelro
++KBUILD_LDFLAGS	+= 
+ endif
+ 
+ CHECKFLAGS	+= -D__aarch64__
+--- a/drivers/hid/Kconfig
++++ b/drivers/hid/Kconfig
+@@ -1174,6 +1174,13 @@
+ 	standard. Currently only supports the Xin-Mo Dual Arcade. Say Y here
+ 	if you have a Xin-Mo Dual Arcade controller.
+ 
++config HID_XPADNEO
++	tristate "XBOX ONE S and X controller over Bluetooth, including FF"
++	depends on HID
++	select INPUT_FF_MEMLESS
++	help
++	Support for Xbox One S and X controllers over BT, including force-feedback.
++
+ config HID_ZEROPLUS
+ 	tristate "Zeroplus based game controller support"
+ 	depends on HID
+--- a/drivers/hid/Makefile
++++ b/drivers/hid/Makefile
+@@ -128,6 +128,7 @@
+ obj-$(CONFIG_HID_UDRAW_PS3)	+= hid-udraw-ps3.o
+ obj-$(CONFIG_HID_LED)		+= hid-led.o
+ obj-$(CONFIG_HID_XINMO)		+= hid-xinmo.o
++obj-$(CONFIG_HID_XPADNEO)	+= hid-xpadneo.o
+ obj-$(CONFIG_HID_ZEROPLUS)	+= hid-zpff.o
+ obj-$(CONFIG_HID_ZYDACRON)	+= hid-zydacron.o
+ obj-$(CONFIG_HID_VIEWSONIC)	+= hid-viewsonic.o
+--- /dev/null
++++ b/drivers/hid/hid-xpadneo.c
+@@ -0,0 +1,1414 @@
++#define DRV_VER "0.6.0"
++
++/*
++ * Force feedback support for XBOX ONE S and X gamepads via Bluetooth
++ *
++ * This driver was developed for a student project at fortiss GmbH in Munich.
++ * Copyright (c) 2017 Florian Dollinger <dollinger.florian@gmx.de>
++ */
++
++#include <linux/hid.h>
++#include <linux/power_supply.h>
++#include <linux/input.h>	/* ff_memless(), ... */
++#include <linux/module.h>	/* MODULE_*, module_*, ... */
++#include <linux/slab.h>		/* kzalloc(), kfree(), ... */
++#include <linux/delay.h>	/* mdelay(), ... */
++#include "hid-ids.h"		/* VENDOR_ID... */
++
++
++#define DEBUG
++
++
++/* Module Information */
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("Florian Dollinger <dollinger.florian@gmx.de>");
++MODULE_DESCRIPTION("Linux kernel driver for Xbox ONE S+ gamepads (BT), incl. FF");
++MODULE_VERSION(DRV_VER);
++
++
++/* Module Parameters, located at /sys/module/hid_xpadneo/parameters */
++
++/* NOTE:
++ * In general it is not guaranteed that a short variable is no more than
++ * 16 bit long in C, it depends on the computer architecure. But as a kernel
++ * module parameter it is, since <params.c> does use kstrtou16 for shorts
++ * since version 3.14
++ */
++
++#ifdef DEBUG
++static u8 param_debug_level;
++module_param_named(debug_level, param_debug_level, byte, 0644);
++MODULE_PARM_DESC(debug_level, "(u8) Debug information level: 0 (none) to 3+ (most verbose).");
++#endif
++
++static u8 param_disable_ff;
++module_param_named(disable_ff, param_disable_ff, byte, 0644);
++MODULE_PARM_DESC(disable_ff, "(u8) Disable FF: 0 (all enabled), 1 (disable main), 2 (disable triggers), 3 (disable all).");
++
++#define PARAM_DISABLE_FF_NONE    0
++#define PARAM_DISABLE_FF_MAIN    1
++#define PARAM_DISABLE_FF_TRIGGER 2
++#define PARAM_DISABLE_FF_ALL     3
++
++static bool param_combined_z_axis;
++module_param_named(combined_z_axis, param_combined_z_axis, bool, 0644);
++MODULE_PARM_DESC(combined_z_axis, "(bool) Combine the triggers to form a single axis. 1: combine, 0: do not combine");
++
++static u8 param_trigger_rumble_damping = 4;
++module_param_named(trigger_rumble_damping, param_trigger_rumble_damping, byte, 0644);
++MODULE_PARM_DESC(trigger_rumble_damping, "(u8) Damp the trigger: 1 (none) to 2^8+ (max)");
++
++static u16 param_fake_dev_version = 0x1130;
++module_param_named(fake_dev_version, param_fake_dev_version, ushort, 0644);
++MODULE_PARM_DESC(fake_dev_version, "(u16) Fake device version # to hide from SDL's mappings. 0x0001-0xFFFF: fake version, others: keep original");
++
++
++/*
++ * Debug Printk
++ *
++ * Prints a debug message to kernel (dmesg)
++ * only if both is true, this is a DEBUG version and the
++ * param_debug_level-parameter is equal or higher than the level
++ * specified in hid_dbg_lvl
++ */
++
++#define DBG_LVL_NONE 0
++#define DBG_LVL_FEW  1
++#define DBG_LVL_SOME 2
++#define DBG_LVL_ALL  3
++
++
++#ifdef DEBUG
++#define hid_dbg_lvl(lvl, fmt_hdev, fmt_str, ...) \
++	do { \
++		if (param_debug_level >= lvl) \
++			hid_dbg(pr_fmt(fmt_hdev), \
++				pr_fmt(fmt_str), ##__VA_ARGS__); \
++	} while (0)
++#define dbg_hex_dump_lvl(lvl, fmt_prefix, data, size) \
++	do { \
++		if (param_debug_level >= lvl) \
++			print_hex_dump(KERN_DEBUG, pr_fmt(fmt_prefix), \
++				DUMP_PREFIX_NONE, 32, 1, data, size, false); \
++	} while (0)
++#else
++#define hid_dbg_lvl(lvl, fmt_hdev, fmt_str, ...) \
++		no_printk(KERN_DEBUG pr_fmt(fmt_str), ##__VA_ARGS__)
++#define dbg_hex_dump_lvl(lvl, fmt_prefix, data, size) \
++		no_printk(KERN_DEBUG pr_fmt(fmt_prefix))
++#endif
++
++
++static DEFINE_IDA(xpadneo_device_id_allocator);
++
++/*
++ * FF Output Report
++ *
++ * This is the structure for the rumble output report. For more information
++ * about this structure please take a look in the hid-report description.
++ * Please notice that the structs are __packed, therefore there is no "padding"
++ * between the elements (they behave more like an array).
++ *
++ */
++
++enum {
++	FF_ENABLE_NONE          = 0x00,
++	FF_ENABLE_RIGHT         = 0x01,
++	FF_ENABLE_LEFT          = 0x02,
++	FF_ENABLE_RIGHT_TRIGGER = 0x04,
++	FF_ENABLE_LEFT_TRIGGER  = 0x08,
++	FF_ENABLE_ALL           = 0x0F
++};
++
++struct ff_data {
++	u8 enable_actuators;
++	u8 magnitude_left_trigger;
++	u8 magnitude_right_trigger;
++	u8 magnitude_left;
++	u8 magnitude_right;
++	u8 duration;
++	u8 start_delay;
++	u8 loop_count;
++} __packed;
++
++struct ff_report {
++	u8 report_id;
++	struct ff_data ff;
++} __packed;
++
++/* static variables are zeroed => empty initialization struct */
++static const struct ff_data ff_clear;
++
++
++/*
++ * Device Data
++ *
++ * We attach information to hdev, which is therefore nearly globally accessible
++ * via hid_get_drvdata(hdev). It is attached to the hid_device via
++ * hid_set_drvdata(hdev) at the probing function.
++ */
++
++enum report_type {
++	UNKNOWN,
++	LINUX,
++	WINDOWS
++};
++
++// TODO: avoid data duplication
++
++const char *report_type_text[] = {
++	"unknown",
++	"linux/android",
++	"windows"
++};
++
++
++struct xpadneo_devdata {
++	/* mutual exclusion */
++	spinlock_t lock;
++
++	/* unique physical device id (randomly assigned) */
++	int id;
++
++	/* logical device interfaces */
++	struct hid_device *hdev;
++	struct input_dev *idev;
++	struct power_supply *batt;
++
++	/* report types */
++	enum report_type report_descriptor;
++	enum report_type report_behaviour;
++
++	/* battery information */
++	struct power_supply_desc batt_desc;
++	u8 ps_online;
++	u8 ps_present;
++	u8 ps_capacity_level;
++	u8 ps_status;
++
++	/* axis states */
++	s32 last_abs_z;
++	s32 last_abs_rz;
++};
++
++
++void create_ff_pck (struct ff_report *pck, u8 id, u8 en_act,
++	u8 mag_lt, u8 mag_rt, u8 mag_l, u8 mag_r,
++	u8 start_delay) {
++
++	pck->report_id = id;
++
++	pck->ff.enable_actuators = en_act;
++	pck->ff.magnitude_left_trigger = mag_lt;
++	pck->ff.magnitude_right_trigger = mag_rt;
++	pck->ff.magnitude_left = mag_l;
++	pck->ff.magnitude_right = mag_r;
++	pck->ff.duration = 0xFF;
++	pck->ff.start_delay = start_delay;
++	pck->ff.loop_count = 0xFF;
++
++	/* It is up to the Input-Subsystem to start and stop effects as needed.
++	 * All WE need to do is to play the effect at least 32767 ms long.
++	 * Take a look here:
++	 * https://stackoverflow.com/questions/48034091/
++	 * We therefore simply play the effect as long as possible, which is
++	 * 2, 55s * 255 = 650, 25s ~ = 10min
++	 */
++}
++
++/*
++ * Force Feedback Callback
++ *
++ * This function is called by the Input Subsystem.
++ * The effect data is set in userspace and sent to the driver via ioctl.
++ */
++
++static int xpadneo_ff_play(struct input_dev *dev, void *data,
++	struct ff_effect *effect)
++{
++	/* Q: where is drvdata set to hid_device?
++	 * A: hid_hw_start (called in probe)
++	 *    -> hid_connect -> hidinput_connect
++	 *    -> hidinput_allocate (sets drvdata to hid_device)
++	 */
++
++	struct ff_report ff_pck;
++	u16 weak, strong, direction, max, max_damped;
++	u8 mag_main_right, mag_main_left, mag_trigger_right, mag_trigger_left;
++	u8 ff_active;
++
++	const int fractions_milli[]
++		= {1000, 962, 854, 691, 500, 309, 146, 38, 0};
++	const int proportions_idx_max = 8;
++	u8 index_left, index_right;
++	int fraction_TL, fraction_TR;
++	u8 trigger_rumble_damping_nonzero;
++
++	enum {
++		DIRECTION_DOWN  = 0x0000,
++		DIRECTION_LEFT  = 0x4000,
++		DIRECTION_UP    = 0x8000,
++		DIRECTION_RIGHT = 0xC000,
++	};
++
++
++	struct hid_device *hdev = input_get_drvdata(dev);
++
++	if (param_disable_ff == PARAM_DISABLE_FF_ALL)
++		return 0;
++
++	if (effect->type != FF_RUMBLE)
++		return 0;
++
++	/* copy data from effect structure at the very beginning */
++	weak      = effect->u.rumble.weak_magnitude;
++	strong    = effect->u.rumble.strong_magnitude;
++	direction = effect->direction;
++
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "playing effect: strong: %#04x, weak: %#04x, direction: %#04x\n",
++		strong, weak, direction);
++
++	/* calculate the physical magnitudes */
++	mag_main_right = (u8)((weak & 0xFF00) >> 8);   /* u16 to u8 */
++	mag_main_left  = (u8)((strong & 0xFF00) >> 8); /* u16 to u8 */
++
++
++	/* get the proportions from a precalculated cosine table
++	 * calculation goes like:
++	 * cosine(a) * 1000 =  {1000, 924, 707, 383, 0, -383, -707, -924, -1000}
++	 * fractions_milli(a) = (1000 + (cosine * 1000)) / 2
++	 */
++
++	fraction_TL = 0;
++	fraction_TR = 0;
++
++	if (direction >= DIRECTION_LEFT && direction <= DIRECTION_RIGHT) {
++		index_left = (direction - DIRECTION_LEFT) >> 12;
++		index_right = proportions_idx_max - index_left;
++
++		fraction_TL = fractions_milli[index_left];
++		fraction_TR = fractions_milli[index_right];
++	}
++
++	/* we want to keep the rumbling at the triggers below the maximum
++	* of the weak and strong main rumble
++	*/
++	max = mag_main_right > mag_main_left ? mag_main_right : mag_main_left;
++
++	/* the user can change the damping at runtime, hence check the range */
++	trigger_rumble_damping_nonzero
++		= param_trigger_rumble_damping == 0 ? 1 : param_trigger_rumble_damping;
++
++	max_damped = max / trigger_rumble_damping_nonzero;
++
++	mag_trigger_left = (u8)((max_damped * fraction_TL) / 1000);
++	mag_trigger_right = (u8)((max_damped * fraction_TR) / 1000);
++
++
++	ff_active = FF_ENABLE_ALL;
++
++	if (param_disable_ff & PARAM_DISABLE_FF_TRIGGER)
++		ff_active &= ~(FF_ENABLE_LEFT_TRIGGER | FF_ENABLE_RIGHT_TRIGGER);
++
++	if (param_disable_ff & PARAM_DISABLE_FF_MAIN)
++		ff_active &= ~(FF_ENABLE_LEFT | FF_ENABLE_RIGHT);
++
++
++	create_ff_pck(
++		&ff_pck, 0x03,
++		ff_active,
++		mag_trigger_left, mag_trigger_right,
++		mag_main_left, mag_main_right,
++		0);
++
++
++	hid_dbg_lvl(DBG_LVL_FEW, hdev,
++		"active: %#04x, max: %#04x, prop_left: %#04x, prop_right: %#04x, left trigger: %#04x, right: %#04x\n",
++		ff_active,
++		max, fraction_TL, fraction_TR,
++		ff_pck.ff.magnitude_left_trigger,
++		ff_pck.ff.magnitude_right_trigger);
++
++	hid_hw_output_report(hdev, (u8 *)&ff_pck, sizeof(ff_pck));
++
++	return 0;
++}
++
++
++/*
++ * Device (Gamepad) Initialization
++ */
++
++static int xpadneo_initDevice(struct hid_device *hdev)
++{
++	int error;
++
++	struct xpadneo_devdata *xdata = hid_get_drvdata(hdev);
++	struct input_dev *idev = xdata->idev;
++
++
++	struct ff_report ff_pck;
++
++	/* TODO: outsource that */
++
++	ff_pck.ff = ff_clear;
++
++	/* 'HELLO' FROM THE OTHER SIDE */
++	if (!param_disable_ff) {
++		ff_pck.report_id = 0x03;
++		ff_pck.ff.magnitude_right = 0x80;
++		ff_pck.ff.magnitude_left  = 0x40;
++		ff_pck.ff.magnitude_right_trigger = 0x20;
++		ff_pck.ff.magnitude_left_trigger  = 0x20;
++		ff_pck.ff.duration = 33;
++
++		ff_pck.ff.enable_actuators = FF_ENABLE_RIGHT;
++		hid_hw_output_report(hdev, (u8 *)&ff_pck, sizeof(ff_pck));
++		mdelay(330);
++
++		ff_pck.ff.enable_actuators = FF_ENABLE_LEFT;
++		hid_hw_output_report(hdev, (u8 *)&ff_pck, sizeof(ff_pck));
++		mdelay(330);
++
++		ff_pck.ff.enable_actuators
++			= FF_ENABLE_RIGHT_TRIGGER | FF_ENABLE_LEFT_TRIGGER;
++		hid_hw_output_report(hdev, (u8 *)&ff_pck, sizeof(ff_pck));
++		mdelay(330);
++	}
++
++
++	/* Init Input System for Force Feedback (FF) */
++	input_set_capability(idev, EV_FF, FF_RUMBLE);
++	error = input_ff_create_memless(idev, NULL, xpadneo_ff_play);
++	if (error)
++		return error;
++
++
++	/*
++	 * Set default values, otherwise tools which depend on the joystick
++	 * subsystem, report arbitrary values until the first real event
++	 * TODO: Is this really necessary?
++	 */
++	input_report_abs(idev, ABS_X,      0);
++	input_report_abs(idev, ABS_Y,      0);
++	input_report_abs(idev, ABS_Z,      0);
++	input_report_abs(idev, ABS_RX,     0);
++	input_report_abs(idev, ABS_RY,     0);
++	input_report_abs(idev, ABS_RZ,     0);
++	input_report_key(idev, BTN_A,      0);
++	input_report_key(idev, BTN_B,      0);
++	input_report_key(idev, BTN_X,      0);
++	input_report_key(idev, BTN_Y,      0);
++	input_report_key(idev, BTN_TR,     0);
++	input_report_key(idev, BTN_TL,     0);
++	input_report_key(idev, BTN_THUMBL, 0);
++	input_report_key(idev, BTN_THUMBR, 0);
++	input_report_key(idev, BTN_START,  0);
++	input_report_key(idev, BTN_MODE,   0);
++	input_report_key(idev, ABS_HAT0X,  0);
++	input_report_key(idev, ABS_HAT0Y,  0);
++	input_sync(idev);
++
++	/* TODO: - do not hardcode codes and values but
++	 *         keep them in the mapping structures
++	 *       - maybe initDevice isn't the right place
++	 */
++
++	return 0;
++}
++
++
++/* Callback function which return the available properties to userspace */
++static int battery_get_property(struct power_supply *ps,
++	enum power_supply_property property, union power_supply_propval *val)
++{
++	struct xpadneo_devdata *xdata = power_supply_get_drvdata(ps);
++	unsigned long flags;
++	u8 capacity_level, present, online, status;
++
++	spin_lock_irqsave(&xdata->lock, flags);
++	capacity_level = xdata->ps_capacity_level;
++	present        = xdata->ps_present;
++	online         = xdata->ps_online;
++	status         = xdata->ps_status;
++	spin_unlock_irqrestore(&xdata->lock, flags);
++
++	switch (property) {
++	case POWER_SUPPLY_PROP_MANUFACTURER:
++		val->strval = "Microsoft";
++		break;
++	case POWER_SUPPLY_PROP_MODEL_NAME:
++		val->strval = "Xbox Wireless Controller";
++		break;
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = present;
++		break;
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = online;
++		break;
++	case POWER_SUPPLY_PROP_SCOPE:
++		val->intval = POWER_SUPPLY_SCOPE_DEVICE;
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
++		val->intval = capacity_level;
++		break;
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = status;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++
++static int xpadneo_initBatt(struct hid_device *hdev)
++{
++	int ret = 0;
++	struct xpadneo_devdata *xdata = hid_get_drvdata(hdev);
++
++	static enum power_supply_property battery_props[] = {
++		/* is a power supply available? always true */
++		POWER_SUPPLY_PROP_PRESENT,
++		/* critical, low, normal, high, full */
++		POWER_SUPPLY_PROP_CAPACITY_LEVEL,
++		/* powers a specific device */
++		POWER_SUPPLY_PROP_SCOPE,
++		/* charging (full, plugged), not_charging */
++		POWER_SUPPLY_PROP_STATUS,
++		/* cstring - manufacturer name */
++		POWER_SUPPLY_PROP_MANUFACTURER,
++		/* cstring - model name */
++		POWER_SUPPLY_PROP_MODEL_NAME,
++		POWER_SUPPLY_PROP_ONLINE
++	};
++
++
++	struct power_supply_config ps_config = {
++		/* pass the xpadneo_data to the get_property function */
++		.drv_data = xdata
++	};
++
++
++	/* Set up power supply */
++
++	/* Set the battery capacity to 'full' until we get our first real
++	 * battery event. Prevents false "critical low battery" notifications
++	 */
++	xdata->ps_capacity_level = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
++
++	/* NOTE: hdev->uniq is meant to be the MAC address and hence
++	 *       it should be unique. Unfortunately, here it is not unique
++	 *       neither is it the bluetooth MAC address.
++	 *       As a solution we add an unique id for every gamepad.
++	 */
++
++	xdata->batt_desc.name = kasprintf(GFP_KERNEL, "xpadneo_batt_%pMR_%i",
++				hdev->uniq, xdata->id);
++	if (!xdata->batt_desc.name)
++		return -ENOMEM;
++
++	xdata->batt_desc.type = POWER_SUPPLY_TYPE_BATTERY;
++
++	/* Which properties of the battery are accessible? */
++	xdata->batt_desc.properties = battery_props;
++	xdata->batt_desc.num_properties = ARRAY_SIZE(battery_props);
++
++	/*
++	 * We have to offer a function which returns the current
++	 * property values we defined above. Make sure that
++	 * the get_property functions covers all properties above.
++	 */
++	xdata->batt_desc.get_property = battery_get_property;
++
++
++	/* Advanced power management emulation */
++	xdata->batt_desc.use_for_apm = 0;
++
++	/* Register power supply for our gamepad device */
++	xdata->batt = devm_power_supply_register(&hdev->dev,
++						&xdata->batt_desc, &ps_config);
++	if (IS_ERR(xdata->batt)) {
++		ret = PTR_ERR(xdata->batt);
++		hid_err(hdev, "Unable to register battery device\n");
++		goto err_free;
++	} else {
++		hid_dbg_lvl(DBG_LVL_SOME, hdev, "battery registered\n");
++	}
++
++	power_supply_powers(xdata->batt, &hdev->dev);
++
++err_free:
++	kfree(xdata->batt_desc.name);
++	xdata->batt_desc.name = NULL;
++
++	return ret;
++}
++
++
++enum mapping_behaviour {
++	MAP_IGNORE, /* Completely ignore this field */
++	MAP_AUTO,   /* Do not really map it, let hid-core decide */
++	MAP_STATIC  /* Map to the values given */
++};
++
++struct input_ev {
++	/* Map to which input event (EV_KEY, EV_ABS, ...)? */
++	u8 event_type;
++	/* Map to which input code (BTN_A, ABS_X, ...)? */
++	u16 input_code;
++};
++
++u8 map_hid_to_input_windows(struct hid_usage *usage, struct input_ev *map_to)
++{
++
++	/*
++	 * Windows report-descriptor (307 byte):
++	 *
++	 * 05 01 09 05 a1 01 85 01 09 01 a1 00 09 30 09 31 15 00 27 ff
++	 * ff 00 00 95 02 75 10 81 02 c0 09 01 a1 00 09 33 09 34 15 00
++	 * 27 ff ff 00 00 95 02 75 10 81 02 c0 05 01 09 32 15 00 26 ff
++	 * 03 95 01 75 0a 81 02 15 00 25 00 75 06 95 01 81 03 05 01 09
++	 * 35 15 00 26 ff 03 95 01 75 0a 81 02 15 00 25 00 75 06 95 01
++	 * 81 03 05 01 09 39 15 01 25 08 35 00 46 3b 01 66 14 00 75 04
++	 * 95 01 81 42 75 04 95 01 15 00 25 00 35 00 45 00 65 00 81 03
++	 * 05 09 19 01 29 0a 15 00 25 01 75 01 95 0a 81 02 15 00 25 00
++	 * 75 06 95 01 81 03 05 01 09 80 85 02 a1 00 09 85 15 00 25 01
++	 * 95 01 75 01 81 02 15 00 25 00 75 07 95 01 81 03 c0 05 0f 09
++	 * 21 85 03 a1 02 09 97 15 00 25 01 75 04 95 01 91 02 15 00 25
++	 * 00 75 04 95 01 91 03 09 70 15 00 25 64 75 08 95 04 91 02 09
++	 * 50 66 01 10 55 0e 15 00 26 ff 00 75 08 95 01 91 02 09 a7 15
++	 * 00 26 ff 00 75 08 95 01 91 02 65 00 55 00 09 7c 15 00 26 ff
++	 * 00 75 08 95 01 91 02 c0 85 04 05 06 09 20 15 00 26 ff 00 75
++	 * 08 95 01 81 02 c0 00
++	 */
++
++	unsigned int hid_usage = usage->hid & HID_USAGE;
++	unsigned int hid_usage_page = usage->hid & HID_USAGE_PAGE;
++
++	switch (hid_usage_page) {
++	case HID_UP_BUTTON:
++		switch (hid_usage) {
++		case 0x01:
++			*map_to = (struct input_ev){EV_KEY, BTN_A};
++			return MAP_STATIC;
++		case 0x02:
++			*map_to = (struct input_ev){EV_KEY, BTN_B};
++			return MAP_STATIC;
++		case 0x03:
++			*map_to = (struct input_ev){EV_KEY, BTN_X};
++			return MAP_STATIC;
++		case 0x04:
++			*map_to = (struct input_ev){EV_KEY, BTN_Y};
++			return MAP_STATIC;
++		case 0x05:
++			*map_to = (struct input_ev){EV_KEY, BTN_TL};
++			return MAP_STATIC;
++		case 0x06:
++			*map_to = (struct input_ev){EV_KEY, BTN_TR};
++			return MAP_STATIC;
++		case 0x07:
++			*map_to = (struct input_ev){EV_KEY, BTN_SELECT};
++			return MAP_STATIC;
++		case 0x08:
++			*map_to = (struct input_ev){EV_KEY, BTN_START};
++			return MAP_STATIC;
++		case 0x09:
++			*map_to = (struct input_ev){EV_KEY, BTN_THUMBL};
++			return MAP_STATIC;
++		case 0x0A:
++			*map_to = (struct input_ev){EV_KEY, BTN_THUMBR};
++			return MAP_STATIC;
++		}
++	case HID_UP_GENDESK:
++		switch (hid_usage) {
++		case 0x30:
++			*map_to = (struct input_ev){EV_ABS, ABS_X};
++			return MAP_STATIC;
++		case 0x31:
++			*map_to = (struct input_ev){EV_ABS, ABS_Y};
++			return MAP_STATIC;
++		case 0x32:
++			*map_to = (struct input_ev){EV_ABS, ABS_Z};
++			return MAP_STATIC;
++		case 0x33:
++			*map_to = (struct input_ev){EV_ABS, ABS_RX};
++			return MAP_STATIC;
++		case 0x34:
++			*map_to = (struct input_ev){EV_ABS, ABS_RY};
++			return MAP_STATIC;
++		case 0x35:
++			*map_to = (struct input_ev){EV_ABS, ABS_RZ};
++			return MAP_STATIC;
++		case 0x39:
++			*map_to = (struct input_ev){0, 0};
++			return MAP_AUTO;
++		case 0x85:
++			*map_to = (struct input_ev){EV_KEY, BTN_MODE};
++			return MAP_STATIC;
++		}
++	}
++
++	return MAP_IGNORE;
++}
++
++u8 map_hid_to_input_linux(struct hid_usage *usage, struct input_ev *map_to)
++{
++
++	/*
++	 * Linux report-descriptor (335 byte):
++	 *
++	 * 05 01 09 05 a1 01 85 01 09 01 a1 00 09 30 09 31 15 00 27 ff
++	 * ff 00 00 95 02 75 10 81 02 c0 09 01 a1 00 09 32 09 35 15 00
++	 * 27 ff ff 00 00 95 02 75 10 81 02 c0 05 02 09 c5 15 00 26 ff
++	 * 03 95 01 75 0a 81 02 15 00 25 00 75 06 95 01 81 03 05 02 09
++	 * c4 15 00 26 ff 03 95 01 75 0a 81 02 15 00 25 00 75 06 95 01
++	 * 81 03 05 01 09 39 15 01 25 08 35 00 46 3b 01 66 14 00 75 04
++	 * 95 01 81 42 75 04 95 01 15 00 25 00 35 00 45 00 65 00 81 03
++	 * 05 09 19 01 29 0f 15 00 25 01 75 01 95 0f 81 02 15 00 25 00
++	 * 75 01 95 01 81 03 05 0c 0a 24 02 15 00 25 01 95 01 75 01 81
++	 * 02 15 00 25 00 75 07 95 01 81 03 05 0c 09 01 85 02 a1 01 05
++	 * 0c 0a 23 02 15 00 25 01 95 01 75 01 81 02 15 00 25 00 75 07
++	 * 95 01 81 03 c0 05 0f 09 21 85 03 a1 02 09 97 15 00 25 01 75
++	 * 04 95 01 91 02 15 00 25 00 75 04 95 01 91 03 09 70 15 00 25
++	 * 64 75 08 95 04 91 02 09 50 66 01 10 55 0e 15 00 26 ff 00 75
++	 * 08 95 01 91 02 09 a7 15 00 26 ff 00 75 08 95 01 91 02 65 00
++	 * 55 00 09 7c 15 00 26 ff 00 75 08 95 01 91 02 c0 85 04 05 06
++	 * 09 20 15 00 26 ff 00 75 08 95 01 81 02 c0 00
++	 */
++
++	unsigned int hid_usage = usage->hid & HID_USAGE;
++	unsigned int hid_usage_page = usage->hid & HID_USAGE_PAGE;
++
++	switch (hid_usage_page) {
++	case HID_UP_BUTTON:
++		switch (hid_usage) {
++		case 0x01:
++			*map_to = (struct input_ev){EV_KEY, BTN_A};
++			return MAP_STATIC;
++		case 0x02:
++			*map_to = (struct input_ev){EV_KEY, BTN_B};
++			return MAP_STATIC;
++		case 0x04:
++			*map_to = (struct input_ev){EV_KEY, BTN_X};
++			return MAP_STATIC;
++		case 0x05:
++			*map_to = (struct input_ev){EV_KEY, BTN_Y};
++			return MAP_STATIC;
++		case 0x07:
++			*map_to = (struct input_ev){EV_KEY, BTN_TL};
++			return MAP_STATIC;
++		case 0x08:
++			*map_to = (struct input_ev){EV_KEY, BTN_TR};
++			return MAP_STATIC;
++		case 0x0C:
++			*map_to = (struct input_ev){EV_KEY, BTN_START};
++			return MAP_STATIC;
++		case 0x0E:
++			*map_to = (struct input_ev){EV_KEY, BTN_THUMBL};
++			return MAP_STATIC;
++		case 0x0F:
++			*map_to = (struct input_ev){EV_KEY, BTN_THUMBR};
++			return MAP_STATIC;
++		}
++	case HID_UP_CONSUMER:
++		switch (hid_usage) {
++		case 0x223:
++			*map_to = (struct input_ev){EV_KEY, BTN_MODE};
++			return MAP_STATIC;
++		case 0x224:
++			*map_to = (struct input_ev){EV_KEY, BTN_SELECT};
++			return MAP_STATIC;
++		}
++	case HID_UP_GENDESK:
++		switch (hid_usage) {
++		case 0x30:
++			*map_to = (struct input_ev){EV_ABS, ABS_X};
++			return MAP_STATIC;
++		case 0x31:
++			*map_to = (struct input_ev){EV_ABS, ABS_Y};
++			return MAP_STATIC;
++		case 0x32:
++			*map_to = (struct input_ev){EV_ABS, ABS_RX};
++			return MAP_STATIC;
++		case 0x35:
++			*map_to = (struct input_ev){EV_ABS, ABS_RY};
++			return MAP_STATIC;
++		case 0x39:
++			*map_to = (struct input_ev){0, 0};
++			return MAP_AUTO;
++		}
++	case HID_UP_SIMULATION:
++		switch (hid_usage) {
++		case 0xC4:
++			*map_to = (struct input_ev){EV_ABS, ABS_RZ};
++			return MAP_STATIC;
++		case 0xC5:
++			*map_to = (struct input_ev){EV_ABS, ABS_Z};
++			return MAP_STATIC;
++		}
++	}
++
++	return MAP_IGNORE;
++}
++
++
++/*
++ * Input Mapping Hook
++ *
++ * Invoked at input registering before mapping an usage
++ * (called once for every hid-usage).
++ */
++
++static int xpadneo_mapping(struct hid_device *hdev, struct hid_input *hi,
++			   struct hid_field *field, struct hid_usage *usage,
++			   unsigned long **bit, int *max)
++{
++	/* Return values */
++	enum {
++		RET_MAP_IGNORE = -1,   /* completely ignore this input */
++		RET_MAP_AUTO,        /* let hid-core autodetect the mapping */
++		RET_MAP_STATIC       /* mapped by hand, no further processing */
++	};
++
++	struct input_ev map_to;
++	u8 (*perform_mapping)(struct hid_usage *usage, struct input_ev *map_to);
++	struct xpadneo_devdata *xdata = hid_get_drvdata(hdev);
++
++
++	switch (xdata->report_descriptor) {
++	case LINUX:
++		perform_mapping = map_hid_to_input_linux;
++		break;
++	case WINDOWS:
++		perform_mapping = map_hid_to_input_windows;
++		break;
++	default:
++		return RET_MAP_AUTO;
++	}
++
++
++	switch (perform_mapping(usage, &map_to)) {
++	case MAP_AUTO:
++		hid_dbg_lvl(DBG_LVL_FEW, hdev,
++		"UP: 0x%04X, USG: 0x%04X -> automatically\n",
++		usage->hid & HID_USAGE_PAGE, usage->hid & HID_USAGE);
++
++		return RET_MAP_AUTO;
++
++	case MAP_IGNORE:
++		hid_dbg_lvl(DBG_LVL_FEW, hdev,
++		"UP: 0x%04X, USG: 0x%04X -> ignored\n",
++		usage->hid & HID_USAGE_PAGE, usage->hid & HID_USAGE);
++
++		return RET_MAP_IGNORE;
++
++	case MAP_STATIC:
++		hid_dbg_lvl(DBG_LVL_FEW, hdev,
++		"UP: 0x%04X, USG: 0x%04X -> EV: 0x%03X, INP: 0x%03X\n",
++		usage->hid & HID_USAGE_PAGE, usage->hid & HID_USAGE,
++		map_to.event_type, map_to.input_code);
++
++		hid_map_usage_clear(hi, usage, bit, max,
++					map_to.event_type, map_to.input_code);
++		return RET_MAP_STATIC;
++
++	}
++
++	/* Something went wrong, ignore this field */
++	return RET_MAP_IGNORE;
++}
++
++
++/*
++ * Report Descriptor Fixup Hook
++ *
++ * You can either modify the original report in place and just
++ * return the original start address (rdesc) or you reserve a new
++ * one and return a pointer to it. In the latter, you mostly have to
++ * modify the rsize value too.
++ */
++
++static u8 *xpadneo_report_fixup(struct hid_device *hdev, u8 *rdesc,
++				unsigned int *rsize)
++{
++	hid_dbg_lvl(DBG_LVL_SOME, hdev,	"REPORT (DESCRIPTOR) FIXUP HOOK\n");
++	dbg_hex_dump_lvl(DBG_LVL_FEW, "xpadneo: report-descr: ", rdesc, *rsize);
++
++	return rdesc;
++}
++
++
++static void parse_raw_event_battery(struct hid_device *hdev, u8 *data,
++				    int reportsize)
++{
++	struct xpadneo_devdata *xdata = hid_get_drvdata(hdev);
++	unsigned long flags;
++	u8 capacity_level, present, online, status;
++
++
++	/*  msb          ID 04          lsb
++	 * +---+---+---+---+---+---+---+---+
++	 * | O | R | E | C | M | M | L | L |
++	 * +---+---+---+---+---+---+---+---+
++	 *
++	 * O: Online
++	 * R: Reserved / Unused
++	 * E: Error (?) / Unknown
++	 * C: Charging, I mean really charging the battery (P 'n C)
++	 *              not (only) the power cord powering the controller
++	 * M M: Mode
++	 *   00: Powered by USB
++	 *   01: Powered by (disposable) batteries
++	 *   10: Powered by Play 'n Charge battery pack (only, no cable)
++	 * L L: Capacity Level
++	 *   00: (Super) Critical
++	 *   01: Low
++	 *   10: Medium
++	 *   11: Full
++	 */
++
++
++	/* I think "online" means whether the dev is online or shutting down */
++	online = (data[1] & 0x80) >> 7;
++
++	/* The _battery_ is only present if not powered by USB */
++	present = ((data[1] & 0x0C) != 0x00);
++
++	/* Capacity level, only valid as long as the battery is present */
++	switch (data[1] & 0x03) {
++	case 0x00:
++		capacity_level = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
++		break;
++	case 0x01:
++		capacity_level = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
++		break;
++	case 0x02:
++		capacity_level = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
++		break;
++	case 0x03:
++		capacity_level = POWER_SUPPLY_CAPACITY_LEVEL_HIGH;
++		break;
++	}
++
++	/* Is the (Play 'n Charge) battery charging right now? */
++	switch ((data[1] & 0x10) >> 4) {
++	case 0:
++		status = POWER_SUPPLY_STATUS_DISCHARGING;
++		break;
++	case 1:
++		status = POWER_SUPPLY_STATUS_CHARGING;
++		break;
++	}
++
++	spin_lock_irqsave(&xdata->lock, flags);
++	xdata->ps_status = status;
++	xdata->ps_capacity_level = capacity_level;
++	xdata->ps_online = online;
++	xdata->ps_present = present;
++	spin_unlock_irqrestore(&xdata->lock, flags);
++
++	power_supply_changed(xdata->batt);
++}
++
++static void check_report_behaviour(struct hid_device *hdev, u8 *data,
++				   int reportsize)
++{
++	struct xpadneo_devdata *xdata = hid_get_drvdata(hdev);
++
++	/*
++	 * The length of the first input report with an ID of 0x01
++	 * reveals which report-type the controller is actually
++	 * sending (windows: 16, or linux: 17).
++	 */
++	if (xdata->report_behaviour == UNKNOWN) {
++		switch (reportsize) {
++		case 16:
++			xdata->report_behaviour = WINDOWS;
++			break;
++		case 17:
++			xdata->report_behaviour = LINUX;
++			break;
++		default:
++			xdata->report_behaviour = UNKNOWN;
++			break;
++		}
++	}
++
++	hid_dbg_lvl(DBG_LVL_SOME, hdev, "desc: %s, beh: %s\n",
++		report_type_text[xdata->report_descriptor],
++		report_type_text[xdata->report_behaviour]);
++
++	/* TODO:
++	 * Maybe the best solution would be to replace the report descriptor
++	 * in case that the wrong reports are sent. Unfortunately we do not
++	 * know if the report descriptor is the right one until the first
++	 * report is sent to us. At this time, the report_fixup hook is
++	 * already over and the original descriptor is parsed into hdev
++	 * i.e. report_enum and collection.
++	 *
++	 * The next best solution would be to replace the report with
++	 * ID 0x01 with the right one in report_enum (and collection?).
++	 * I don't know yet how this would works, perhaps like this:
++	 * - create a new report struct
++	 * - fill it by hand
++	 * - add all neccessary fields (automatic way?)
++	 *
++	 * Another way to fix it is:
++	 * - Register another report with a _new_ ID by hand
++	 *   (unfortunately we cannot use the same id again)
++	 * - in raw_event: change the ID from 0x01 to the new one if
++	 *   necessary. leave it if not.
++	 *
++	 * What we currently do is:
++	 * We examine every report and fire the input events by hand.
++	 * That's not very generic.
++	 *
++	 */
++
++
++	// TODO:
++	// * remove old report using list operations
++	// * create new one like they do in hid_register_report
++	// * add it to output_reports->report_list and array
++
++}
++
++/*
++ * HID Raw Event Hook
++ */
++
++int xpadneo_raw_event(struct hid_device *hdev, struct hid_report *report,
++		      u8 *data, int reportsize)
++{
++	/* Return Codes */
++	enum {
++		RAWEV_CONT_PROCESSING, /* Let the hid-core autodetect the event */
++		RAWEV_STOP_PROCESSING  /* Stop further processing */
++	};
++
++	//hid_dbg_lvl(DBG_LVL_SOME, hdev, "RAW EVENT HOOK\n");
++
++	dbg_hex_dump_lvl(DBG_LVL_SOME, "xpadneo: raw_event: ", data, reportsize);
++	//hid_dbg_lvl(DBG_LVL_ALL, hdev, "report->size: %d\n", (report->size)/8);
++	//hid_dbg_lvl(DBG_LVL_ALL, hdev, "data size (wo id): %d\n", reportsize-1);
++
++
++	switch (report->id) {
++	case 01:
++		check_report_behaviour(hdev, data, reportsize);
++		break;
++	case 04:
++		parse_raw_event_battery(hdev, data, reportsize);
++		return RAWEV_STOP_PROCESSING;
++	}
++
++	/* Continue processing */
++	return RAWEV_CONT_PROCESSING;
++}
++
++
++void xpadneo_report(struct hid_device *hdev, struct hid_report *report)
++{
++	hid_dbg_lvl(DBG_LVL_SOME, hdev, "REPORT HOOK\n");
++}
++
++
++/*
++ * Input Configured Hook
++ *
++ * We have to fix up the key-bitmap, because there is
++ * no DPAD_UP, _RIGHT, _DOWN, _LEFT on the device by default
++ *
++ */
++
++static int xpadneo_input_configured(struct hid_device *hdev,
++				    struct hid_input *hi)
++{
++	struct xpadneo_devdata *xdata = hid_get_drvdata(hdev);
++
++	/* set a pointer to the logical input device at the device structure */
++	xdata->idev = hi->input;
++
++	hid_dbg_lvl(DBG_LVL_SOME, hdev, "INPUT CONFIGURED HOOK\n");
++
++	if (param_fake_dev_version) {
++		xdata->idev->id.version = (u16) param_fake_dev_version;
++		hid_dbg_lvl(DBG_LVL_FEW, hdev, "Fake device version: 0x%04X\n",
++			param_fake_dev_version);
++	}
++
++
++	// The HID device descriptor defines a range from 0 to 65535 for all
++	// absolute axis (like ABS_X), this is in contrary to what the linux
++	// gamepad specification defines [–32.768; 32.767].
++	// Therefore, we have to set the min, max, fuzz and flat values by hand:
++
++	input_set_abs_params(xdata->idev, ABS_X, -32768, 32767, 255, 4095);
++	input_set_abs_params(xdata->idev, ABS_Y, -32768, 32767, 255, 4095);
++
++	input_set_abs_params(xdata->idev, ABS_RX, -32768, 32767, 255, 4095);
++	input_set_abs_params(xdata->idev, ABS_RY, -32768, 32767, 255, 4095);
++
++	if (param_combined_z_axis)
++		input_set_abs_params(xdata->idev, ABS_Z, -1024, 1023, 3, 63);
++
++	// furthermore, we need to translate the incoming events to fit within
++	// the new range, we will do that in the xpadneo_event() hook.
++
++	// We remove the ABS_RZ event if param_combined_z_axis is enabled
++	if (param_combined_z_axis) {
++		__clear_bit(ABS_RZ, xdata->idev->absbit);
++	}
++
++	return 0;
++}
++
++
++/*
++ * Event Hook
++ *
++ * This hook is called whenever an event occurs that is listed on
++ * xpadneo_driver.usage_table (which is NULL in our case, therefore it is
++ * invoked on every event).
++ *
++ * Before we can send additional input events, we have to enable
++ * the corresponding keys in xpadneo_input_configured.
++ */
++
++int xpadneo_event(struct hid_device *hdev, struct hid_field *field,
++		  struct hid_usage *usage, __s32 value)
++{
++	/* Return Codes */
++	enum {
++		EV_CONT_PROCESSING, /* Let the hid-core autodetect the event */
++		EV_STOP_PROCESSING  /* Stop further processing */
++	};
++
++	struct xpadneo_devdata *xdata = hid_get_drvdata(hdev);
++	struct input_dev *idev = xdata->idev;
++
++	u16 usg_type = usage->type;
++	u16 usg_code = usage->code;
++
++
++	hid_dbg_lvl(DBG_LVL_ALL, hdev,
++		"hid-up: %02x, hid-usg: %02x, input-code: %02x, value: %02x\n",
++		(usage->hid & HID_USAGE_PAGE), (usage->hid & HID_USAGE),
++		usage->code, value);
++
++
++	// we have to shift the range of the analogues sticks (ABS_X/Y/RX/RY)
++	// as already explained in xpadneo_input_configured() above
++	// furthermore we need to combine ABS_Z and ABS_RZ if param_combined_z_axis
++	// is set
++
++	if (usg_type == EV_ABS) {
++		if (usg_code == ABS_X || usg_code == ABS_Y
++				|| usg_code == ABS_RX || usg_code == ABS_RY) {
++			hid_dbg_lvl(DBG_LVL_ALL, hdev, "shifted axis %02x, old value: %i, new value: %i\n", usg_code, value, value - 32768);
++			input_report_abs(idev, usg_code, value - 32768);
++			goto sync_and_stop_processing;
++		}
++
++		if (param_combined_z_axis) {
++			if (usg_code == ABS_Z || usg_code == ABS_RZ) {
++				if (usg_code == ABS_Z)
++					xdata->last_abs_z = value;
++				if (usg_code == ABS_RZ)
++					xdata->last_abs_rz = value;
++
++				input_report_abs(idev, ABS_Z, 0 - xdata->last_abs_z + xdata->last_abs_rz);
++				goto sync_and_stop_processing;
++			}
++		}
++	}
++
++
++
++
++	/* TODO:
++	 * This is a workaround for the wrong report (Windows report but
++	 * Linux descriptor). We would prefer to fixup the descriptor, but we
++	 * cannot fix it anymore at the time we recognize the wrong behaviour,
++	 * hence we will fire the input events by hand.
++	 */
++
++	if (xdata->report_behaviour == WINDOWS
++					&& xdata->report_descriptor == LINUX) {
++
++		/*
++		 * we fix all buttons by hand. You may think that we
++		 * could do that by using the windows_map too, but it is more
++		 * like an coincidence that this would work in this case:
++		 * It would only, because HID_UP_BUTTONS has no special names
++		 * for the HID_USAGE's, therefore the first button stays 0x01
++		 * on both reports (windows and linux) - it is a 1: 1 mapping.
++		 * But this is not true in general (i.e. for other USAGE_PAGES)
++		 */
++
++		if ((usage->hid & HID_USAGE_PAGE) == HID_UP_BUTTON) {
++			switch (usage->hid & HID_USAGE) {
++			case 0x01:
++				input_report_key(idev, BTN_A, value);
++				break;
++			case 0x02:
++				input_report_key(idev, BTN_B, value);
++				break;
++			case 0x03:
++				input_report_key(idev, BTN_X, value);
++				break;
++			case 0x04:
++				input_report_key(idev, BTN_Y, value);
++				break;
++			case 0x05:
++				input_report_key(idev, BTN_TL, value);
++				break;
++			case 0x06:
++				input_report_key(idev, BTN_TR, value);
++				break;
++			case 0x07:
++				input_report_key(idev, BTN_SELECT, value);
++				break;
++			case 0x08:
++				input_report_key(idev, BTN_START, value);
++				break;
++			case 0x09:
++				input_report_key(idev, BTN_THUMBL, value);
++				break;
++			case 0x0A:
++				input_report_key(idev, BTN_THUMBR, value);
++				break;
++			}
++
++			hid_dbg_lvl(DBG_LVL_ALL, hdev,
++				"hid-upage: %02x, hid-usage: %02x fixed\n",
++				(usage->hid & HID_USAGE_PAGE),
++				(usage->hid & HID_USAGE));
++
++			goto sync_and_stop_processing;
++		}
++	}
++
++	return EV_CONT_PROCESSING;
++
++sync_and_stop_processing:
++	input_sync(idev);
++	return EV_STOP_PROCESSING;
++
++}
++
++
++/* Device Probe and Remove Hook */
++
++static int xpadneo_probe_device(struct hid_device *hdev,
++				const struct hid_device_id *id)
++{
++	int ret;
++	struct xpadneo_devdata *xdata;
++
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "probing device: %s\n", hdev->name);
++
++
++	/*
++	 * Create a per-device data structure which is "nearly globally" accessible
++	 * through hid_get_drvdata. The structure is freed automatically
++	 * as soon as hdev->dev (the device) is removed, since we use the devm_
++	 * derivate.
++	 */
++	xdata = devm_kzalloc(&hdev->dev, sizeof(*xdata), GFP_KERNEL);
++	if (xdata == NULL)
++		return -ENOMEM;
++
++	xdata->id = ida_simple_get(&xpadneo_device_id_allocator,
++			0, 0, GFP_KERNEL);
++
++	xdata->hdev = hdev;
++
++	/* Unknown until first report with ID 01 arrives (see raw_event) */
++	xdata->report_behaviour = UNKNOWN;
++
++	switch (hdev->dev_rsize) {
++	case 307:
++		xdata->report_descriptor = WINDOWS;
++		break;
++	case 335:
++		xdata->report_descriptor = LINUX;
++		break;
++	default:
++		xdata->report_descriptor = UNKNOWN;
++		break;
++	}
++
++	hid_set_drvdata(hdev, xdata);
++
++
++	/* Parse the raw report (includes a call to report_fixup) */
++	ret = hid_parse(hdev);
++	if (ret) {
++		hid_err(hdev, "parse failed\n");
++		goto return_error;
++	}
++
++	/* Debug Output*/
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "driver:\n");
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* version: %s\n", DRV_VER);
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "hdev:\n");
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* raw rdesc: (unfixed, see above)\n");
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* raw rsize: %u\n", hdev->dev_rsize);
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* bus: 0x%04X\n", hdev->bus);
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* report group: %u\n", hdev->group);
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* vendor: 0x%08X\n", hdev->vendor);
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* version: 0x%08X\n", hdev->version);
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* product: 0x%08X\n", hdev->product);
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* country: %u\n", hdev->country);
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* driverdata: %lu\n", id->driver_data);
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* serial: %pMR\n", hdev->uniq);
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "* physical location: %pMR\n", hdev->phys);
++
++	/* We start our hardware without FF, we will add it afterwards by hand
++	 * HID_CONNECT_DEFAULT = (HID_CONNECT_HIDINPUT | HID_CONNECT_HIDRAW
++	 *                        | HID_CONNECT_HIDDEV | HID_CONNECT_FF)
++	 * Our Input Device is created automatically since we defined
++	 * HID_CONNECT_HIDINPUT as one of the flags.
++	 */
++	ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT & ~HID_CONNECT_FF);
++	if (ret) {
++		hid_err(hdev, "hw start failed\n");
++		goto return_error;
++	}
++
++	/* Call the device initialization routines */
++	ret = xpadneo_initDevice(hdev);
++	if (ret) {
++		hid_err(hdev, "device initialization failed\n");
++		goto return_error;
++	}
++
++	ret = xpadneo_initBatt(hdev);
++	if (ret) {
++		hid_err(hdev, "battery initialization failed\n");
++		goto return_error;
++	}
++
++
++	/* Everything is fine */
++	return 0;
++
++return_error:
++	return ret;
++}
++
++
++static void xpadneo_remove_device(struct hid_device *hdev)
++{
++	struct xpadneo_devdata *xdata = hid_get_drvdata(hdev);
++
++	hid_hw_close(hdev);
++
++	/* Cleaning up here */
++	ida_simple_remove(&xpadneo_device_id_allocator, xdata->id);
++
++	hid_hw_stop(hdev);
++
++	hid_dbg_lvl(DBG_LVL_FEW, hdev, "Goodbye %s!\n", hdev->name);
++}
++
++
++
++/*
++ * Device ID Structure, define all supported devices here
++ */
++
++static const struct hid_device_id xpadneo_devices[] = {
++
++	/*
++	 * The ProductID is somehow related to the Firmware Version,
++	 * but it somehow changed back from 0x02FD (newer fw) to 0x02E0 (older)
++	 * and vice versa on one controller here.
++	 *
++	 * Unfortunately you cannot tell from product id how the gamepad really
++	 * behaves on reports, since the newer firmware supports both mappings
++	 * (the one which is standard in linux and the old one, which is still
++	 * used in windows).
++	 */
++
++	/* XBOX ONE S / X */
++	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_MICROSOFT, 0x02FD) },
++	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_MICROSOFT, 0x02E0) },
++	/* SENTINEL VALUE, indicates the end*/
++	{ }
++};
++
++static struct hid_driver xpadneo_driver = {
++	/* The name of the driver */
++	.name = "xpadneo",
++
++	/* Which devices is this driver for */
++	.id_table = xpadneo_devices,
++
++	/* Hooked as the input device is configured (before it is registered)
++	 * we need that because we do not configure the input-device ourself
++	 * but leave it up to hid_hw_start()
++	 */
++	.input_configured = xpadneo_input_configured,
++
++	/* Invoked on input registering before mapping an usage */
++	.input_mapping = xpadneo_mapping,
++
++	/* If usage in usage_table, this hook is called */
++	.event = xpadneo_event,
++
++	/* Called before report descriptor parsing (NULL means nop) */
++	.report_fixup = xpadneo_report_fixup,
++
++	/* Called when a new device is inserted */
++	.probe = xpadneo_probe_device,
++
++	/* Called when a device is removed */
++	.remove = xpadneo_remove_device,
++
++	/* If report in report_table, this hook is called */
++	.raw_event = xpadneo_raw_event,
++
++	.report = xpadneo_report
++};
++
++MODULE_DEVICE_TABLE(hid, xpadneo_devices);
++
++
++
++/*
++ * Module Init and Exit
++ *
++ * We may replace init and remove by module_hid_driver(xpadneo_driver)
++ * in future versions, as long as there is nothing special in these two
++ * functions (but registering and unregistering the driver). Up to now it is
++ * more useful for us to not "oversimplify" the whole driver-registering thing.
++ *
++ * Caution: do not use both! (module_hid_driver and hid_(un)register_driver)
++ */
++
++static int __init xpadneo_initModule(void)
++{
++	pr_info("%s: hello there!\n", xpadneo_driver.name);
++
++	return hid_register_driver(&xpadneo_driver);
++}
++
++static void __exit xpadneo_exitModule(void)
++{
++	hid_unregister_driver(&xpadneo_driver);
++
++	ida_destroy(&xpadneo_device_id_allocator);
++
++	pr_info("%s: goodbye!\n", xpadneo_driver.name);
++}
++
++/*
++ * Tell the driver system which functions to call at initialization and
++ * removal of the module
++ */
++module_init(xpadneo_initModule);
++module_exit(xpadneo_exitModule);
+--- a/common_drivers/drivers/media/video_sink/video.c
++++ b/common_drivers/drivers/media/video_sink/video.c
+@@ -1416,7 +1416,19 @@
+ static int video_receiver_event_fun(int type, void *data, void *private_data)
+ {
+ 	if (type == VFRAME_EVENT_PROVIDER_UNREG) {
++		if (cur_dev->display_module == T7_DISPLAY_MODULE)
++			pr_info("V12F15_TRACE: UNREG_BEFORE vd1_en=%d disable=%d force_disable=%d global=%d afbc=%d frames=%u dispbuf=%px\n",
++				vd_layer[0].enabled, vd_layer[0].disable_video,
++				vd_layer[0].force_disable, vd_layer[0].global_output,
++				is_afbc_enabled(0), vd_layer[0].new_vframe_count,
++				vd_layer[0].dispbuf);
+ 		video_vf_unreg_provider();
++		if (cur_dev->display_module == T7_DISPLAY_MODULE)
++			pr_info("V12F15_TRACE: UNREG_AFTER vd1_en=%d disable=%d force_disable=%d global=%d afbc=%d frames=%u dispbuf=%px\n",
++				vd_layer[0].enabled, vd_layer[0].disable_video,
++				vd_layer[0].force_disable, vd_layer[0].global_output,
++				is_afbc_enabled(0), vd_layer[0].new_vframe_count,
++				vd_layer[0].dispbuf);
+ 		drop_frame_count = 0;
+ 		receive_frame_count = 0;
+ 		display_frame_count = 0;
+@@ -1494,6 +1506,22 @@
+ 			(void *)1);
+ #endif
+ 		video_vf_light_unreg_provider(0);
++		if (cur_dev->display_module == T7_DISPLAY_MODULE)
++			pr_info("V12F15_TRACE: REG_AFTER_LIGHT vd1_en=%d disable=%d force_disable=%d global=%d afbc=%d frames=%u dispbuf=%px\n",
++				vd_layer[0].enabled, vd_layer[0].disable_video,
++				vd_layer[0].force_disable, vd_layer[0].global_output,
++				is_afbc_enabled(0), vd_layer[0].new_vframe_count,
++				vd_layer[0].dispbuf);
++		/*
++		 * V12E4A: Re-arm the existing T7 blend update path when
++		 * a new VFrame provider is registered.  This only requests
++		 * the regular VSYNC/RDMA update; no direct register writes.
++		 */
++		if (cur_dev->display_module == T7_DISPLAY_MODULE) {
++			vd_layer[0].property_changed = true;
++			force_vpp_blend_update = true;
++			pr_info("V12E4A: T7 provider REG requests VD1 blend rearm\n");
++		}
+ #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+ 		if (is_amdv_enable()) {
+ 			dv_vf_light_reg_provider();
+--- a/common_drivers/drivers/media/video_sink/video_func.c
++++ b/common_drivers/drivers/media/video_sink/video_func.c
+@@ -1732,6 +1732,17 @@
+ #endif
+ 
+ 	/* process cur frame for each vsync */
++	if (dispbuf && layer->new_frame &&
++	    layer->new_vframe_count <= 3 &&
++	    dispbuf->source_type == VFRAME_SOURCE_TYPE_HDMI &&
++	    cur_dev->display_module == T7_DISPLAY_MODULE)
++		pr_info("V12F15_TRACE: RENDER_FIRST layer=%u frame=%u en=%d force_disable=%d new_vpp=%d afbc_bit=%d compressed=%d frame_par=%px head=%lx body=%lx\n",
++			 layer->layer_id, layer->new_vframe_count, layer->enabled,
++			 layer->force_disable, layer->new_vpp_setting,
++			 is_afbc_enabled(layer->layer_id),
++			 !!(dispbuf->type & VIDTYPE_COMPRESS),
++			 layer->cur_frame_par, dispbuf->compHeadAddr,
++			 dispbuf->compBodyAddr);
+ 	if (dispbuf) {
+ 		int need_afbc =
+ 			(dispbuf->type & VIDTYPE_COMPRESS);
+@@ -4035,6 +4046,14 @@
+ 		vframe_walk_delay += frc_get_video_latency();
+ #endif
+ 		primary_swap_frame(&vd_layer[0], new_frame, __LINE__);
++		if (new_frame->source_type == VFRAME_SOURCE_TYPE_HDMI &&
++		    cur_dev->display_module == T7_DISPLAY_MODULE &&
++		    vd_layer[0].new_vframe_count <= 3)
++			pr_info("V12F15_TRACE: SWAP_FIRST frame=%u en=%d force_disable=%d new_vpp=%d type=%08x comp=%u\n",
++				vd_layer[0].new_vframe_count, vd_layer[0].enabled,
++				vd_layer[0].force_disable, vd_layer[0].new_vpp_setting,
++				new_frame->type,
++				!!(new_frame->type & VIDTYPE_COMPRESS));
+ #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
+ 		dvel_swap_frame(cur_dispbuf2);
+ #endif
+--- a/common_drivers/drivers/media/video_sink/video_hw.c
++++ b/common_drivers/drivers/media/video_sink/video_hw.c
+@@ -2189,6 +2189,13 @@
+ 		pr_info("%s vf NULL, return\n", __func__);
+ 		return;
+ 	}
++	if (cur_dev->display_module == T7_DISPLAY_MODULE &&
++	    vf->source_type == VFRAME_SOURCE_TYPE_HDMI &&
++	    layer->new_vframe_count <= 3)
++		pr_info("V12F15_TRACE: VD1_DCU_FIRST frame=%u en=%d afbc_bit=%d type=%08x depth=%08x head=%lx body=%lx\n",
++			layer->new_vframe_count, layer->enabled,
++			is_afbc_enabled(layer->layer_id), vf->type,
++			vf->bitdepth, vf->compHeadAddr, vf->compBodyAddr);
+ 
+ 	type = vf->type;
+ #ifdef ENABLE_PRE_LINK
+@@ -6831,6 +6838,30 @@
+ 	}
+ }
+ 
++/*
++ * HDMI RX can clamp VD1 to YUV black via rx_mute_vpp(). For a T7
++ * non-panel output the generic VPP unmute does not restore VD1's own
++ * clip registers. Recover only after all mute owners are gone, and
++ * never on the Dolby Vision path (which has its own mute handling).
++ */
++static inline void t7_restore_rx_vd1_black_clip(void)
++{
++	struct clip_setting_s setting;
++
++	if (cur_dev->display_module != T7_DISPLAY_MODULE ||
++	    is_tv_panel() || is_amdv_on())
++		return;
++	if (READ_VCBUS_REG(VPP_VD1_CLIP_MISC0) != 0x00080200 ||
++	    READ_VCBUS_REG(VPP_VD1_CLIP_MISC1) != 0x00080200)
++		return;
++
++	setting.clip_done = false;
++	setting.clip_max = 0x3fffffff;
++	setting.clip_min = 0x0;
++	vd_clip_setting(vd_layer[0].vpp_index, 0, &setting);
++	pr_info_ratelimited("V12F23: T7 recover stuck RX VD1 black clip queued\n");
++}
++
+ static inline void unmute_vpp(void)
+ {
+ 	u8 vpp_index = vd_layer[0].vpp_index;
+@@ -6843,6 +6874,9 @@
+ 		vd_clip_setting(vpp_index, 0, &setting);
+ 	else
+ 		vpp_clip_setting(vpp_index, &setting);
++
++	/* Cover the RX mute -> unmute edge. */
++	t7_restore_rx_vd1_black_clip();
+ }
+ 
+ void check_video_mute(void)
+@@ -6901,6 +6935,12 @@
+ 				if (is_aisr_enable(&vd_layer[0]))
+ 					aisr_sr1_nn_enable_sync(true);
+ 				pr_info("%s: VIDEO_MUTE_OFF vpp\n", __func__);
++			} else if (vd_layer[0].enabled && vd_layer[0].dispbuf) {
++				/* A new HDMI frame may arrive after a prior mute
++				 * owner cleared without an unmute edge. In that case
++				 * a stuck hardware clip must be recovered on render.
++				 */
++				t7_restore_rx_vd1_black_clip();
+ 			}
+ 			video_mute_status = VIDEO_MUTE_OFF;
+ 		}
+@@ -7340,6 +7380,106 @@
+ 		mode |= COMPOSE_MODE_BYPASS_CM;
+ 
+ 	vpp_misc_save = READ_VCBUS_REG(VPP_MISC + vpp_off);
++	/* V12E4B: compare real VD1 path registers before and after a mode switch.
++	 * No VCBUS writes. Printed at most once every two seconds.
++	 */
++	{
++		static unsigned long v12e4b_next_dump;
++
++		if (time_after_eq(jiffies, v12e4b_next_dump)) {
++			v12e4b_next_dump = jiffies + 2 * HZ;
++			{
++			    /* V12E4C: read-only, piggybacks V12E4B 2 s rate limit. */
++			    const struct vframe_s *v12e4c_vf = READ_ONCE(vd_layer[0].dispbuf);
++			    const struct hw_afbc_reg_s *v12e4c_r = &vd_layer[0].vd_afbc_reg;
++			    if (vd_layer[0].enabled && v12e4c_vf) {
++			        if (!(v12e4c_vf->type & VIDTYPE_COMPRESS)) {
++			            const struct hw_vd_reg_s *v12e4d_m = &vd_layer[0].vd_mif_reg;
++			            const struct hw_vd_linear_reg_s *v12e4d_l = &vd_layer[0].vd_mif_linear_reg;
++			            u32 v12e4d_planes = v12e4c_vf->plane_num;
++			            unsigned long long v12e4d_y = v12e4d_planes > 0 ?
++			                (unsigned long long)v12e4c_vf->canvas0_config[0].phy_addr : 0ULL;
++			            unsigned long long v12e4d_uv = v12e4d_planes > 1 ?
++			                (unsigned long long)v12e4c_vf->canvas0_config[1].phy_addr : 0ULL;
++			            u32 v12e4d_yw = v12e4d_planes > 0 ?
++			                v12e4c_vf->canvas0_config[0].width : 0;
++			            u32 v12e4d_yh = v12e4d_planes > 0 ?
++			                v12e4c_vf->canvas0_config[0].height : 0;
++			            u32 v12e4d_gen = v12e4d_m->vd_if0_gen_reg ?
++			                READ_VCBUS_REG(v12e4d_m->vd_if0_gen_reg) : 0;
++			            u32 v12e4d_gen2 = v12e4d_m->vd_if0_gen_reg2 ?
++			                READ_VCBUS_REG(v12e4d_m->vd_if0_gen_reg2) : 0;
++			            u32 v12e4d_gen3 = v12e4d_m->vd_if0_gen_reg3 ?
++			                READ_VCBUS_REG(v12e4d_m->vd_if0_gen_reg3) : 0;
++			            u32 v12e4d_canvas0 = v12e4d_m->vd_if0_canvas0 ?
++			                READ_VCBUS_REG(v12e4d_m->vd_if0_canvas0) : 0;
++			            u32 v12e4d_canvas1 = v12e4d_m->vd_if0_canvas1 ?
++			                READ_VCBUS_REG(v12e4d_m->vd_if0_canvas1) : 0;
++			            u32 v12e4d_luma_x = v12e4d_m->vd_if0_luma_x0 ?
++			                READ_VCBUS_REG(v12e4d_m->vd_if0_luma_x0) : 0;
++			            u32 v12e4d_luma_y = v12e4d_m->vd_if0_luma_y0 ?
++			                READ_VCBUS_REG(v12e4d_m->vd_if0_luma_y0) : 0;
++			            u32 v12e4d_fmt = v12e4d_m->viu_vd_fmt_ctrl ?
++			                READ_VCBUS_REG(v12e4d_m->viu_vd_fmt_ctrl) : 0;
++			            u32 v12e4d_fmtw = v12e4d_m->viu_vd_fmt_w ?
++			                READ_VCBUS_REG(v12e4d_m->viu_vd_fmt_w) : 0;
++			            u32 v12e4d_b_y = v12e4d_l->vd_if0_baddr_y ?
++			                READ_VCBUS_REG(v12e4d_l->vd_if0_baddr_y) : 0;
++			            u32 v12e4d_b_cb = v12e4d_l->vd_if0_baddr_cb ?
++			                READ_VCBUS_REG(v12e4d_l->vd_if0_baddr_cb) : 0;
++			            u32 v12e4d_b_cr = v12e4d_l->vd_if0_baddr_cr ?
++			                READ_VCBUS_REG(v12e4d_l->vd_if0_baddr_cr) : 0;
++			            u32 v12e4d_s0 = v12e4d_l->vd_if0_stride_0 ?
++			                READ_VCBUS_REG(v12e4d_l->vd_if0_stride_0) : 0;
++			            u32 v12e4d_s1 = v12e4d_l->vd_if0_stride_1 ?
++			                READ_VCBUS_REG(v12e4d_l->vd_if0_stride_1) : 0;
++			            pr_info("V12E4D_MIF: type=%08x planes=%u canvas=%08x sw_y=%016llx sw_uv=%016llx sw_wh=%ux%u "
++			                "gen=%08x gen2=%08x gen3=%08x c0=%08x c1=%08x lx=%08x ly=%08x fmt=%08x fmtw=%08x "
++			                "lin_y=%08x lin_cb=%08x lin_cr=%08x stride0=%08x stride1=%08x\n",
++			                v12e4c_vf->type, v12e4d_planes, v12e4c_vf->canvas0Addr,
++			                v12e4d_y, v12e4d_uv, v12e4d_yw, v12e4d_yh,
++			                v12e4d_gen, v12e4d_gen2, v12e4d_gen3, v12e4d_canvas0, v12e4d_canvas1,
++			                v12e4d_luma_x, v12e4d_luma_y, v12e4d_fmt, v12e4d_fmtw,
++			                v12e4d_b_y, v12e4d_b_cb, v12e4d_b_cr, v12e4d_s0, v12e4d_s1);
++			        }
++			        u32 v12e4c_hw_head = READ_VCBUS_REG(v12e4c_r->afbc_head_baddr);
++			        u32 v12e4c_hw_body = READ_VCBUS_REG(v12e4c_r->afbc_body_baddr);
++			        u32 v12e4c_stat = READ_VCBUS_REG(v12e4c_r->afbc_stat);
++			        u32 v12e4c_mode = READ_VCBUS_REG(v12e4c_r->afbc_mode);
++			        u32 v12e4c_size_in = READ_VCBUS_REG(v12e4c_r->afbc_size_in);
++			        u32 v12e4c_size_out = READ_VCBUS_REG(v12e4c_r->afbc_size_out);
++			        u32 v12e4c_top = READ_VCBUS_REG(v12e4c_r->afbc_top_ctrl);
++			        pr_info("V12E4C_AFBC: type=%08x compressed=%u "
++			            "vf_head=%016llx vf_body=%016llx "
++			            "hw_head=%08x hw_body=%08x "
++			            "exp_head=%08llx exp_body=%08llx "
++			            "stat=%08x mode=%08x size_in=%08x size_out=%08x top=%08x\n",
++			            v12e4c_vf->type,
++			            !!(v12e4c_vf->type & VIDTYPE_COMPRESS),
++			            (unsigned long long)v12e4c_vf->compHeadAddr,
++			            (unsigned long long)v12e4c_vf->compBodyAddr,
++			            v12e4c_hw_head, v12e4c_hw_body,
++			            (unsigned long long)(v12e4c_vf->compHeadAddr >> 4),
++			            (unsigned long long)(v12e4c_vf->compBodyAddr >> 4),
++			            v12e4c_stat, v12e4c_mode, v12e4c_size_in,
++			            v12e4c_size_out, v12e4c_top);
++			    }
++			}
++			pr_info("V12E4B_HW: vd1_en=%u onoff=%u post=%u "
++				"global=%u forced=%u buffer=%u "
++				"misc=%08x blend=%08x afbc=%08x mif=%08x\n",
++				vd_layer[0].enabled,
++				vd_layer[0].onoff_state,
++				vd_layer[0].post_blend_en,
++				vd_layer[0].global_output,
++				vd_layer[0].force_disable,
++				vd_layer[0].dispbuf != NULL,
++				vpp_misc_save,
++				READ_VCBUS_REG(VD1_BLEND_SRC_CTRL + vpp_off),
++				READ_VCBUS_REG(vd_layer[0].vd_afbc_reg.afbc_enable),
++				READ_VCBUS_REG(vd_layer[0].vd_mif_reg.vd_if0_gen_reg));
++		}
++	}
+ 
+ 	vpp_misc_set = vpp_misc_save;
+ 	if (is_amdv_on() && !is_tv_panel())
+--- a/common_drivers/drivers/media/vin/tvin/hdmirx/hdmi_rx_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/hdmirx/hdmi_rx_drv.c
+@@ -22,6 +22,7 @@
+ #include <linux/timer.h>
+ #include <linux/clk.h>
+ #include <linux/of.h>
++#include <linux/of_address.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/of_irq.h>
+ #include <linux/poll.h>
+@@ -392,6 +393,63 @@
+ 	int size = 0;
+ 	int ret = 0;
+ 
++	/*
++	 * Cube 3 / T7: the original board DT has eight reg slots, with
++	 * several intentionally empty placeholders.  Preserve DT slot
++	 * indexes rather than assuming that platform IORESOURCE_MEM
++	 * enumeration also preserves zero-length entries.
++	 *
++	 * This is a source-level candidate for a custom test kernel.
++	 * It is NOT a substitute for providing valid EDID or clocks.
++	 */
++	if (rx_info.chip_id == CHIP_ID_T7) {
++		struct device_node *np = pdev->dev.of_node;
++		int count = 0;
++
++		for (i = 0; i < MAP_ADDR_MODULE_NUM; i++) {
++			const __be32 *addr;
++			struct resource dt_res;
++			u64 dt_size = 0;
++
++			addr = of_get_address(np, i, &dt_size, NULL);
++			if (!addr)
++				break;
++			count++;
++			if (!dt_size) {
++				/* Unused hardware block: never ioremap(0, 0). */
++				rx_reg_maps[i].p = NULL;
++				rx_reg_maps[i].phy_addr = 0;
++				rx_reg_maps[i].size = 0;
++				continue;
++			}
++			ret = of_address_to_resource(np, i, &dt_res);
++			if (ret) {
++				rx_pr("T7 map[%d] OF translation error %d\n", i, ret);
++				return ret;
++			}
++			if (dt_res.start > U32_MAX || dt_size > U32_MAX)
++				return -EINVAL;
++			rx_reg_maps[i].phy_addr = (u32)dt_res.start;
++			rx_reg_maps[i].size = (u32)dt_size;
++			rx_reg_maps[i].p = devm_ioremap(&pdev->dev,
++						dt_res.start, dt_size);
++			if (!rx_reg_maps[i].p) {
++				rx_pr("T7 map[%d] ioremap failed\n", i);
++				return -ENOMEM;
++			}
++		}
++		if (count < 8 ||
++		    !rx_reg_maps[MAP_ADDR_MODULE_TOP].p ||
++		    !rx_reg_maps[MAP_ADDR_MODULE_CLK_CTRL].p) {
++			rx_pr("T7 RX essential reg maps missing: %d DT slots\n",
++			      count);
++			return -EINVAL;
++		}
++		rx_pr("T7 RX mapped %d DT reg slots (empty slots skipped)\n",
++		      count);
++		return 0;
++	}
++
+ 	for (i = 0; i < MAP_ADDR_MODULE_NUM; i++) {
+ 		res = platform_get_resource(pdev, IORESOURCE_MEM, i);
+ 		if (!res) {
+@@ -3416,6 +3474,9 @@
+ }
+ #endif
+ 
++/* Cube3V6Q: use the existing HDMI RX port/FSM implementation. */
++extern void hdmirx_open_port(u8 main_port, u8 sub_port);
++
+ static int hdmirx_probe(struct platform_device *pdev)
+ {
+ 	int ret = 0;
+@@ -4019,6 +4080,16 @@
+ 		} else {
+ 			hdevp->hdmirx_input_dev = input_dev;
+ 		}
++	}
++	/* Cube3V6Q: bring up HDMI0 after hardware, port state and timer init.
++	 * The existing FSM will raise HPD only after RX setup.
++	 * Do not interfere with later runtime port changes.
++	 */
++	if (rx_info.chip_id == CHIP_ID_T7 &&
++	    rx_info.port_num > E_PORT0 && !rx_info.main_port_open) {
++		rx_info.main_port = E_PORT0;
++		hdmirx_open_port(E_PORT0, 0xff);
++		rx_pr("Cube3V6Q: auto-open HDMI0 at probe\n");
+ 	}
+ 	rx_pr("hdmirx: driver probe ok\n");
+ 	return 0;
+--- a/common_drivers/drivers/media/vin/tvin/hdmirx/hdmi_rx_edid.c
++++ b/common_drivers/drivers/media/vin/tvin/hdmirx/hdmi_rx_edid.c
+@@ -4973,6 +4973,62 @@
+ 	rx_info.edid_cap.freesync_db |= get_edid_support(port, FREESYNC_DB);
+ }
+ 
++
++
++/* Cube3V6Q: verified 4K60 non-HDCP test EDID, one 256-byte base + CTA block.
++ * Used ONLY when the selected EDID in a T7 receiver is invalid.
++ * Valid runtime sysfs EDIDs remain authoritative.
++ */
++static const u8 cube3v6q_fallback_edid[256] = {
++	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x05, 0xac, 0x30, 0x00,
++	0x01, 0x00, 0x00, 0x00, 0x20, 0x19, 0x01, 0x03, 0x80, 0x73, 0x41, 0x78,
++	0x0a, 0xcf, 0x74, 0xa3, 0x57, 0x4c, 0xb0, 0x23, 0x09, 0x48, 0x4c, 0x21,
++	0x08, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
++	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x04, 0x74, 0x00, 0x30, 0xf2, 0x70,
++	0x5a, 0x80, 0xb0, 0x58, 0x8a, 0x00, 0x20, 0xc2, 0x31, 0x00, 0x00, 0x1e,
++	0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00,
++	0x20, 0xc2, 0x31, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x41,
++	0x4d, 0x4c, 0x20, 0x54, 0x56, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
++	0x00, 0x00, 0x00, 0xfd, 0x00, 0x3b, 0x46, 0x1f, 0x8c, 0x3c, 0x00, 0x0a,
++	0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x01, 0xda, 0x02, 0x03, 0x58, 0xf0,
++	0x4e, 0x60, 0x61, 0x5f, 0x5e, 0x5d, 0x10, 0x1f, 0x22, 0x21, 0x20, 0x04,
++	0x13, 0x03, 0x12, 0x2c, 0x0f, 0x7f, 0x05, 0x15, 0x07, 0x50, 0x57, 0x06,
++	0x01, 0x67, 0x54, 0x03, 0x83, 0x01, 0x00, 0x00, 0x6d, 0x03, 0x0c, 0x00,
++	0x10, 0x00, 0xb8, 0x3c, 0x2f, 0x80, 0x60, 0x01, 0x02, 0x03, 0x68, 0xd8,
++	0x5d, 0xc4, 0x01, 0x78, 0x80, 0x03, 0x02, 0xe3, 0x05, 0x40, 0x01, 0xe2,
++	0x0f, 0x03, 0xe3, 0x06, 0x0d, 0x01, 0xeb, 0x01, 0x46, 0xd0, 0x00, 0x44,
++	0x54, 0x23, 0x88, 0x52, 0x6b, 0x94, 0xe5, 0x01, 0x8b, 0x84, 0x90, 0x01,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0xdd,
++};
++
++static bool cube3v6q_seed_invalid_edid(unsigned int port)
++{
++	char *bank;
++
++	if (EDID_SIZE < sizeof(cube3v6q_fallback_edid) ||
++	    EDID_BUF_SIZE < EDID_SIZE + sizeof(cube3v6q_fallback_edid))
++		return false;
++
++	switch (port) {
++	case 0: bank = edid_buf1; break;
++	case 1: bank = edid_buf2; break;
++	case 2: bank = edid_buf3; break;
++	case 3: bank = edid_buf4; break;
++	default: return false;
++	}
++
++	if (!is_valid_edid_data(bank))
++		memcpy(bank, cube3v6q_fallback_edid,
++		       sizeof(cube3v6q_fallback_edid));
++	if (!is_valid_edid_data(bank + EDID_SIZE))
++		memcpy(bank + EDID_SIZE, cube3v6q_fallback_edid,
++		       sizeof(cube3v6q_fallback_edid));
++	return true;
++}
++
+ bool hdmi_rx_top_edid_update(void)
+ {
+ 	u_char *pedid = NULL;
+@@ -4988,6 +5044,12 @@
+ 	edid_reset_cnt = 0;
+ 	for (i = 0; i < rx_info.port_num; i++) {
+ 		pedid = rx_get_cur_def_edid(i);
++		if (!is_valid_edid_data(pedid) &&
++		    rx_info.chip_id == CHIP_ID_T7 &&
++		    cube3v6q_seed_invalid_edid(i)) {
++			rx_pr("Cube3V6Q: restoring valid default EDID port %u\n", i);
++			pedid = rx_get_cur_def_edid(i);
++		}
+ 		if (!is_valid_edid_data(pedid)) {
+ 			rx_pr("port-%d edid err!\n", i);
+ 			return false;
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_canvas.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_canvas.c
+@@ -709,7 +709,12 @@
+ 	}
+ 
+ 	if (devp->work_mode == VDIN_WORK_MD_V4L) {
+-		max_buffer_num       = devp->v4l2_req_buf_num;
++		pr_info("Cube3V6H CMA_BYPASS vdin=%d count=%d vf_Y0=0x%lx vf_Y1=0x%lx vf_Y2=0x%lx\n",
++			devp->index, devp->v4l2_req_buf_num,
++			(unsigned long)devp->vf_mem_start[0],
++			(unsigned long)devp->vf_mem_start[1],
++			(unsigned long)devp->vf_mem_start[2]);
++		max_buffer_num = devp->v4l2_req_buf_num;
+ 		devp->canvas_max_num = devp->v4l2_req_buf_num;
+ 		devp->vf_mem_max_cnt  = devp->v4l2_req_buf_num;
+ 		pr_info("%s vdin%d max_buffer_num = %d!\n", __func__,
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_ctl.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_ctl.c
+@@ -2693,6 +2693,7 @@
+ 	u32 stride_luma, stride_chroma = 0;
+ 	u32 hsize;
+ 	unsigned long phy_addr_luma = 0, phy_addr_chroma = 0;
++	static unsigned int cube3v6h_mif_n;
+ 
+ #ifndef CONFIG_AMLOGIC_ZAPPER_CUT
+ 	if (is_meson_s5_cpu()) {
+@@ -2729,6 +2730,10 @@
+ 	/*		stride_luma, stride_chroma);*/
+ 	/*}*/
+ 
++	if (devp->index == 0 && devp->work_mode == VDIN_WORK_MD_V4L && cube3v6h_mif_n++ < 6)
++		pr_info("Cube3V6H MIF rdma=%u vf=%d Y=0x%lx UV=0x%lx strideY=%u strideUV=%u canvas=%ux%u\n",
++			rdma_enable, vfe->vf.index, phy_addr_luma, phy_addr_chroma,
++			stride_luma, stride_chroma, devp->canvas_w, devp->canvas_h);
+ 	if (rdma_enable) {
+ 		rdma_write_reg(devp->rdma_handle,
+ 			       VDIN_WR_BADDR_LUMA + devp->addr_offset,
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -962,6 +962,13 @@
+ 			}
+ 			master->phy_y_addr_bak = vf->canvas0_config[0].phy_addr;
+ 			master->phy_c_addr_bak = vf->canvas0_config[1].phy_addr;
++			if (devp->index == 0 && devp->work_mode == VDIN_WORK_MD_V4L && i < 3)
++				pr_info("Cube3V6H VF_INIT vf=%d vf_Y=0x%llx vf_UV=0x%llx mem_Y=0x%lx canvas=%ux%u\n",
++					i,
++					(unsigned long long)vf->canvas0_config[0].phy_addr,
++					(unsigned long long)vf->canvas0_config[1].phy_addr,
++					(unsigned long)devp->vf_mem_start[i],
++					devp->canvas_w, devp->canvas_h);
+ 		} else {
+ 			vf->canvas0Addr = addr;
+ 			vf->canvas1Addr = addr;
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_v4l2_if.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_v4l2_if.c
+@@ -62,6 +62,7 @@
+ #include <linux/amlogic/meson_uvm_core.h>
+ #include <linux/amlogic/media/vout/vinfo.h>
+ #include <linux/amlogic/media/vout/vout_notify.h>
++#include <linux/timekeeping.h> /* Cube3V6P */
+ 
+ /* Local Headers */
+ /*#include "../tvin_global.h"*/
+@@ -141,6 +142,7 @@
+ 	struct vb2_queue *vb_que;
+ 	struct vb2_buffer *vb2buf;
+ 	struct vb2_v4l2_buffer *vb = NULL;
++	static unsigned int cube3v6h_isr_n;
+ 
+ 	if (!devp->vb_queue.streaming) {
+ 		dprintk(2, "not streaming\n");
+@@ -175,6 +177,15 @@
+ 	list_del(&devp->cur_buff->list);
+ 	spin_unlock(&devp->list_head_lock);
+ 	devp->vdin_v4l2.stats.done_cnt++;
++	if (devp->index == 0 && cube3v6h_isr_n++ < 6)
++		pr_info("Cube3V6H ISR vf_idx=%u vb_idx=%u vf_Y=0x%llx vb_dma=0x%llx streaming=%d\n",
++			vfp->index, vb2buf->index,
++			(unsigned long long)vfp->canvas0_config[0].phy_addr,
++			(unsigned long long)vb2_dma_contig_plane_dma_addr(vb2buf, 0),
++			devp->vb_queue.streaming);
++	/* Cube3V6P: software EOF timestamp; sequence counts delivered frames. */
++	vb->sequence = devp->vdin_v4l2.stats.done_cnt - 1;
++	vb2buf->timestamp = ktime_get_ns();
+ 	vb2_buffer_done(vb2buf, VB2_BUF_STATE_DONE);
+ 
+ 	return 0;
+@@ -582,8 +593,16 @@
+ 			dprintk(0, "err vf null\n");
+ 		}
+ 	} else {
+-		for (i = 0; i < num_planes; i++)
+-			vdin_v4l2_get_phy_addr(devp, p, i);
++			for (i = 0; i < num_planes; i++) {
++				int rc_addr = vdin_v4l2_get_phy_addr(devp, p, i);
++				pr_info("Cube3V6H QBUF idx=%u pl=%d mem=%u fd_or_offset=%d rc=%d vb_dma=0x%llx stored=0x%lx vf_y=0x%lx size=%x\n",
++					p->index, i, p->memory, p->m.planes[i].m.fd,
++					rc_addr,
++					(unsigned long long)vb2_dma_contig_plane_dma_addr(&vb->vb2_buf, i),
++					(unsigned long)devp->st_vdin_set_canvas_addr[p->index][i].paddr,
++					(unsigned long)devp->vf_mem_start[p->index],
++					(unsigned int)devp->st_vdin_set_canvas_addr[p->index][i].size);
++			}
+ 	}
+ 
+ 	return ret;
+@@ -649,21 +668,54 @@
+ }
+ 
+ static int vdin_vidioc_streamon(struct file *file, void *priv,
+-				enum v4l2_buf_type i)
++				 enum v4l2_buf_type i)
+ {
+ 	struct vdin_dev_s *devp = video_drvdata(file);
+-	unsigned int ret = 0;
+-
+-	dprintk(2, "%s\n", __func__);
++	int ret;
++	int attempt;
+ 
+ 	if (IS_ERR_OR_NULL(devp))
+ 		return -EFAULT;
+ 
+ 	ret = vb2_ioctl_streamon(file, priv, i);
+-	vdin_v4l2_start_tvin(devp);
++	if (ret)
++		return ret;
++
++	if (devp->index == 0 && IS_HDMI_SRC(devp->v4l2_port_cur)) {
++		/* Cube3V6I: S_INPUT opens the HDMI frontend asynchronously.
++		 * Do not start VDIN until both status and input format are valid.
++		 * Maximum wait: 50 x 50 ms = 2500 ms.
++		 */
++		for (attempt = 0; attempt < 50; attempt++) {
++			if (READ_ONCE(devp->parm.info.status) == TVIN_SIG_STATUS_STABLE &&
++			    tvin_get_fmt_info(READ_ONCE(devp->parm.info.fmt)))
++				break;
++			msleep(50);
++		}
++		pr_info("Cube3V6I SIGNAL waited_ms=%d status=%d fmt=%d\n",
++			attempt * 50, devp->parm.info.status,
++			devp->parm.info.fmt);
++		if (attempt == 50) {
++			ret = -ENOLINK;
++			goto fail_streamon;
++		}
++	}
++
++	ret = vdin_v4l2_start_tvin(devp);
++	if (ret) {
++		pr_err("Cube3V6I START_TVIN failed ret=%d fmt=%d\n",
++			ret, devp->parm.info.fmt);
++		goto fail_streamon;
++	}
++
+ 	memset(&devp->vdin_v4l2.stats, 0, sizeof(devp->vdin_v4l2.stats));
+-	dprintk(2, "%s\n", __func__);
+-	return 0;
++	pr_info("Cube3V6I STREAMON success\n");
++	return 0;
++
++fail_streamon:
++	/* Unwind VB2's streaming state on signal/start failure. */
++	vb2_ioctl_streamoff(file, priv, i);
++	return ret;
+ }
+ 
+ static int vdin_vidioc_streamoff(struct file *file, void *priv,
+@@ -763,7 +815,11 @@
+ 	f->fmt.pix_mp.ycbcr_enc = devp->v4l2_fmt.fmt.pix_mp.ycbcr_enc;
+ 	f->fmt.pix_mp.field = devp->v4l2_fmt.fmt.pix_mp.field;
+ 	f->fmt.pix_mp.pixelformat = devp->v4l2_fmt.fmt.pix_mp.pixelformat;
+-	f->fmt.pix_mp.num_planes = devp->v4l2_fmt.fmt.pix_mp.num_planes;
++        f->fmt.pix_mp.num_planes = devp->v4l2_fmt.fmt.pix_mp.num_planes;
++        /* Cube3 V6G: return plane geometry to V4L2 userspace, too. */
++        memcpy(f->fmt.pix_mp.plane_fmt,
++               devp->v4l2_fmt.fmt.pix_mp.plane_fmt,
++               sizeof(f->fmt.pix_mp.plane_fmt));
+ 	dprintk(1, "%s:wxh:%dx%d,quant:%d,enc:%d,field:%d,pixelformat:0x%x num_planes=%d\n",
+ 		__func__,
+ 		f->fmt.pix_mp.width, f->fmt.pix_mp.height,
+@@ -781,8 +837,9 @@
+ 					    void *priv,
+ 					    struct v4l2_format *fmt)
+ {
+-	int i;
+-	struct vdin_dev_s *devp = video_drvdata(file);
++        int i;
++        int ret;
++        struct vdin_dev_s *devp = video_drvdata(file);
+ 
+ 	if (IS_ERR_OR_NULL(devp))
+ 		return -EFAULT;
+@@ -798,6 +855,16 @@
+ 		dprintk(2, "%s:force pixelformat to 0x%x\n", __func__,
+ 			devp->v4l2_fmt.fmt.pix_mp.pixelformat);
+ 	}
++        /* Cube3 V6G: normalize multi-planar format in the driver, not userspace.
++         * NV12 = 1 memory plane; NV12M (NM12) = 2 memory planes.
++         * Also sets byte stride and minimum image sizes for 4K buffers.
++         */
++        ret = v4l2_fill_pixfmt_mp(&fmt->fmt.pix_mp,
++                                  fmt->fmt.pix_mp.pixelformat,
++                                  fmt->fmt.pix_mp.width,
++                                  fmt->fmt.pix_mp.height);
++        if (ret)
++                return ret;
+ #ifndef VDIN_V4L2_FILL_PIXFMT_MP
+ 	devp->v4l2_fmt.fmt.pix_mp.width	       = fmt->fmt.pix_mp.width;
+ 	devp->v4l2_fmt.fmt.pix_mp.height       = fmt->fmt.pix_mp.height;
+@@ -808,12 +875,21 @@
+ 	devp->v4l2_fmt.fmt.pix_mp.num_planes   = fmt->fmt.pix_mp.num_planes;
+ 
+ 	vdin_fill_pix_format(devp);
+-	for (i = 0; i < fmt->fmt.pix_mp.num_planes; i++) {
+-		fmt->fmt.pix_mp.plane_fmt[i].bytesperline =
+-			devp->v4l2_fmt.fmt.pix_mp.plane_fmt[i].bytesperline;
+-		fmt->fmt.pix_mp.plane_fmt[i].sizeimage =
+-			devp->v4l2_fmt.fmt.pix_mp.plane_fmt[i].sizeimage;
+-	}
++        for (i = 0; i < fmt->fmt.pix_mp.num_planes; i++) {
++                /* Keep any driver-required padding, but never undersize a
++                 * plane compared to the standard V4L2 format geometry. */
++                if (devp->v4l2_fmt.fmt.pix_mp.plane_fmt[i].sizeimage <
++                    fmt->fmt.pix_mp.plane_fmt[i].sizeimage)
++                        devp->v4l2_fmt.fmt.pix_mp.plane_fmt[i].sizeimage =
++                                fmt->fmt.pix_mp.plane_fmt[i].sizeimage;
++                if (!devp->v4l2_fmt.fmt.pix_mp.plane_fmt[i].bytesperline)
++                        devp->v4l2_fmt.fmt.pix_mp.plane_fmt[i].bytesperline =
++                                fmt->fmt.pix_mp.plane_fmt[i].bytesperline;
++                fmt->fmt.pix_mp.plane_fmt[i].bytesperline =
++                        devp->v4l2_fmt.fmt.pix_mp.plane_fmt[i].bytesperline;
++                fmt->fmt.pix_mp.plane_fmt[i].sizeimage =
++                        devp->v4l2_fmt.fmt.pix_mp.plane_fmt[i].sizeimage;
++        }
+ #else
+ 	v4l2_fill_pixfmt_mp(&devp->v4l2_fmt.fmt.pix_mp,
+ 		fmt->fmt.pix_mp.pixelformat, fmt->fmt.pix_mp.width, fmt->fmt.pix_mp.height);
+@@ -1267,8 +1343,14 @@
+ 	devp->afbce_flag = 0;
+ 
+ #ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
+-	if (IS_HDMI_SRC(devp->v4l2_port_cur))
+-		rx_update_edid_callback(devp->v4l2_port_cur, RX_EDID_REMOVE_HDR);
++	/* Cube3V6I: preserve the boot-configured EDID during VDIN0 capture. */
++	if (IS_HDMI_SRC(devp->v4l2_port_cur)) {
++		if (devp->index == 0)
++			pr_info("Cube3V6I S_INPUT retain HDMI0 EDID\n");
++		else
++			rx_update_edid_callback(devp->v4l2_port_cur,
++					RX_EDID_REMOVE_HDR);
++	}
+ #endif
+ 	if (devp->parm.port != TVIN_PORT_MIPI && devp->index == 0 &&
+ 		!(devp->flags & VDIN_FLAG_DEC_OPENED)) {
+@@ -1514,9 +1596,14 @@
+ 		devp->afbce_flag = devp->afbce_flag_backup;
+ 	}
+ 	devp->work_mode = VDIN_WORK_MD_NORMAL;
++	/* Cube3V6J: do not update EDID or request an HPD reset on release.
++	 * This complements the V6-I S_INPUT fix; the HDMI receiver should
++	 * retain the boot-configured EDID across V4L2 capture sessions.
++	 */
+ #ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
+ 	if (IS_HDMI_SRC(devp->v4l2_port_cur))
+-		rx_update_edid_callback(devp->v4l2_port_cur, RX_EDID_DEFAULT);
++		pr_info("Cube3V6J RELEASE retain HDMI EDID port=0x%x\n",
++			devp->v4l2_port_cur);
+ #endif
+ 	return ret;
+ }
+@@ -1602,10 +1689,15 @@
+ 	 * one for Y, one for UV
+ 	 * need return the num_planes per buffer
+ 	 */
+-	*num_planes = devp->v4l2_fmt.fmt.pix_mp.num_planes;
+-	for (i = 0; i < *num_planes; i++) {
+-		sizes[i] = devp->v4l2_fmt.fmt.pix_mp.plane_fmt[i].sizeimage;
+-		dprintk(1, "plane %d, size %x\n", i, sizes[i]);
++        *num_planes = devp->v4l2_fmt.fmt.pix_mp.num_planes;
++        /* Cube3 V6G: fail cleanly instead of entering VB2 WARN_ON(0). */
++        if (!*num_planes || *num_planes > VIDEO_MAX_PLANES)
++                return -EINVAL;
++        for (i = 0; i < *num_planes; i++) {
++                sizes[i] = devp->v4l2_fmt.fmt.pix_mp.plane_fmt[i].sizeimage;
++                if (!sizes[i])
++                        return -EINVAL;
++                dprintk(1, "plane %d, size %x\n", i, sizes[i]);
+ 		//if (devp->index == 0)
+ 		if (devp->debug.v4l2_buff_area == 0)
+ 			alloc_devs[i] = v4l_get_dev_from_codec_mm();/* codec_mm_cma area */
+@@ -1855,7 +1947,8 @@
+ 	/*que->mem_ops = &vb2_vmalloc_memops;*/
+ 	/*que->mem_ops = &vb2_dma_sg_memops;*/
+ 
+-	que->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
++	que->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC |
++		V4L2_BUF_FLAG_TSTAMP_SRC_EOF; /* Cube3V6P */
+ 	/*
+ 	 * Assume that this DMA engine needs to have at least two buffers
+ 	 * available before it can be started. The start_streaming() op
+--- /dev/null
++++ b/common_drivers/drivers/bootloader/gpio_data.h
+@@ -0,0 +1,1854 @@
++typedef struct bl30_gpio {
++    char *name;
++    uint32_t number;
++} bl30_gpio_t;
++
++typedef struct bl30_gpios_soc {
++    enum meson_cpuid_type_e cpuid;
++    bl30_gpio_t gpio[256];
++} bl30_gpios_soc_t;
++
++bl30_gpios_soc_t bl30_gpios[] = {
++  /* soc s4 */
++  { MESON_CPU_MAJOR_ID_S4, {
++    { "GPIOE_0", 0 },
++    { "GPIOE_1", 1 },
++    { "GPIOB_0", 32 },
++    { "GPIOB_1", 33 },
++    { "GPIOB_2", 34 },
++    { "GPIOB_3", 35 },
++    { "GPIOB_4", 36 },
++    { "GPIOB_5", 37 },
++    { "GPIOB_6", 38 },
++    { "GPIOB_7", 39 },
++    { "GPIOB_8", 40 },
++    { "GPIOB_9", 41 },
++    { "GPIOB_10", 42 },
++    { "GPIOB_11", 43 },
++    { "GPIOB_12", 44 },
++    { "GPIOB_13", 45 },
++    { "GPIOC_0", 64 },
++    { "GPIOC_1", 65 },
++    { "GPIOC_2", 66 },
++    { "GPIOC_3", 67 },
++    { "GPIOC_4", 68 },
++    { "GPIOC_5", 69 },
++    { "GPIOC_6", 70 },
++    { "GPIOC_7", 71 },
++    { "GPIOD_0", 96 },
++    { "GPIOD_1", 97 },
++    { "GPIOD_2", 98 },
++    { "GPIOD_3", 99 },
++    { "GPIOD_4", 100 },
++    { "GPIOD_5", 101 },
++    { "GPIOD_6", 102 },
++    { "GPIOD_7", 103 },
++    { "GPIOD_8", 104 },
++    { "GPIOD_9", 105 },
++    { "GPIOD_10", 106 },
++    { "GPIOD_11", 107 },
++    { "GPIOH_0", 128 },
++    { "GPIOH_1", 129 },
++    { "GPIOH_2", 130 },
++    { "GPIOH_3", 131 },
++    { "GPIOH_4", 132 },
++    { "GPIOH_5", 133 },
++    { "GPIOH_6", 134 },
++    { "GPIOH_7", 135 },
++    { "GPIOH_8", 136 },
++    { "GPIOH_9", 137 },
++    { "GPIOH_10", 138 },
++    { "GPIOH_11", 139 },
++    { "GPIOX_0", 160 },
++    { "GPIOX_1", 161 },
++    { "GPIOX_2", 162 },
++    { "GPIOX_3", 163 },
++    { "GPIOX_4", 164 },
++    { "GPIOX_5", 165 },
++    { "GPIOX_6", 166 },
++    { "GPIOX_7", 167 },
++    { "GPIOX_8", 168 },
++    { "GPIOX_9", 169 },
++    { "GPIOX_10", 170 },
++    { "GPIOX_11", 171 },
++    { "GPIOX_12", 172 },
++    { "GPIOX_13", 173 },
++    { "GPIOX_14", 174 },
++    { "GPIOX_15", 175 },
++    { "GPIOX_16", 176 },
++    { "GPIOX_17", 177 },
++    { "GPIOX_18", 178 },
++    { "GPIOX_19", 179 },
++    { "GPIOZ_0", 192 },
++    { "GPIOZ_1", 193 },
++    { "GPIOZ_2", 194 },
++    { "GPIOZ_3", 195 },
++    { "GPIOZ_4", 196 },
++    { "GPIOZ_5", 197 },
++    { "GPIOZ_6", 198 },
++    { "GPIOZ_7", 199 },
++    { "GPIOZ_8", 200 },
++    { "GPIOZ_9", 201 },
++    { "GPIOZ_10", 202 },
++    { "GPIOZ_11", 203 },
++    { "GPIOZ_12", 204 },
++  }},
++  /* soc sc2 */
++  { MESON_CPU_MAJOR_ID_SC2, {
++    { "GPIOA_14", 0 },
++    { "GPIOA_15", 1 },
++    { "GPIOB_0", 32 },
++    { "GPIOB_1", 33 },
++    { "GPIOB_2", 34 },
++    { "GPIOB_3", 35 },
++    { "GPIOB_4", 36 },
++    { "GPIOB_5", 37 },
++    { "GPIOB_6", 38 },
++    { "GPIOB_7", 39 },
++    { "GPIOB_8", 40 },
++    { "GPIOB_9", 41 },
++    { "GPIOB_10", 42 },
++    { "GPIOB_11", 43 },
++    { "GPIOB_12", 44 },
++    { "GPIOB_13", 45 },
++    { "GPIOB_14", 46 },
++    { "GPIOB_15", 47 },
++    { "GPIOC_0", 64 },
++    { "GPIOC_1", 65 },
++    { "GPIOC_2", 66 },
++    { "GPIOC_3", 67 },
++    { "GPIOC_4", 68 },
++    { "GPIOC_5", 69 },
++    { "GPIOC_6", 70 },
++    { "GPIOC_7", 71 },
++    { "GPIOE_0", 96 },
++    { "GPIOE_1", 97 },
++    { "GPIOE_2", 98 },
++    { "GPIOD_0", 128 },
++    { "GPIOD_1", 129 },
++    { "GPIOD_2", 130 },
++    { "GPIOD_3", 131 },
++    { "GPIOD_4", 132 },
++    { "GPIOD_5", 133 },
++    { "GPIOD_6", 134 },
++    { "GPIOD_7", 135 },
++    { "GPIOD_8", 136 },
++    { "GPIOD_9", 137 },
++    { "GPIOD_10", 138 },
++    { "GPIOD_11", 139 },
++    { "GPIOH_0", 160 },
++    { "GPIOH_1", 161 },
++    { "GPIOH_2", 162 },
++    { "GPIOH_3", 163 },
++    { "GPIOH_4", 164 },
++    { "GPIOH_5", 165 },
++    { "GPIOH_6", 166 },
++    { "GPIOH_7", 167 },
++    { "GPIOH_8", 168 },
++    { "GPIOX_0", 192 },
++    { "GPIOX_1", 193 },
++    { "GPIOX_2", 194 },
++    { "GPIOX_3", 195 },
++    { "GPIOX_4", 196 },
++    { "GPIOX_5", 197 },
++    { "GPIOX_6", 198 },
++    { "GPIOX_7", 199 },
++    { "GPIOX_8", 200 },
++    { "GPIOX_9", 201 },
++    { "GPIOX_10", 202 },
++    { "GPIOX_11", 203 },
++    { "GPIOX_12", 204 },
++    { "GPIOX_13", 205 },
++    { "GPIOX_14", 206 },
++    { "GPIOX_15", 207 },
++    { "GPIOX_16", 208 },
++    { "GPIOX_17", 209 },
++    { "GPIOX_18", 210 },
++    { "GPIOX_19", 211 },
++    { "GPIOZ_0", 224 },
++    { "GPIOZ_1", 225 },
++    { "GPIOZ_2", 226 },
++    { "GPIOZ_3", 227 },
++    { "GPIOZ_4", 228 },
++    { "GPIOZ_5", 229 },
++    { "GPIOZ_6", 230 },
++    { "GPIOZ_7", 231 },
++    { "GPIOZ_8", 232 },
++    { "GPIOZ_9", 233 },
++    { "GPIOZ_10", 234 },
++    { "GPIOZ_11", 235 },
++    { "GPIOZ_12", 236 },
++    { "GPIOZ_13", 237 },
++    { "GPIOZ_14", 238 },
++    { "GPIOZ_15", 239 },
++  }},
++  /* soc t3 */
++  { MESON_CPU_MAJOR_ID_T3, {
++    { "GPIOD_0", 0 },
++    { "GPIOD_1", 1 },
++    { "GPIOD_2", 2 },
++    { "GPIOD_3", 3 },
++    { "GPIOD_4", 4 },
++    { "GPIOD_5", 5 },
++    { "GPIOD_6", 6 },
++    { "GPIOD_7", 7 },
++    { "GPIOD_8", 8 },
++    { "GPIOD_9", 9 },
++    { "GPIOD_10", 10 },
++    { "GPIOE_0", 32 },
++    { "GPIOE_1", 33 },
++    { "GPIOZ_0", 64 },
++    { "GPIOZ_1", 65 },
++    { "GPIOZ_2", 66 },
++    { "GPIOZ_3", 67 },
++    { "GPIOZ_4", 68 },
++    { "GPIOZ_5", 69 },
++    { "GPIOZ_6", 70 },
++    { "GPIOZ_7", 71 },
++    { "GPIOZ_8", 72 },
++    { "GPIOZ_9", 73 },
++    { "GPIOZ_10", 74 },
++    { "GPIOZ_11", 75 },
++    { "GPIOZ_12", 76 },
++    { "GPIOZ_13", 77 },
++    { "GPIOZ_14", 78 },
++    { "GPIOZ_15", 79 },
++    { "GPIOZ_16", 96 },
++    { "GPIOZ_17", 97 },
++    { "GPIOZ_18", 98 },
++    { "GPIOZ_19", 99 },
++    { "GPIOH_0", 128 },
++    { "GPIOH_1", 129 },
++    { "GPIOH_2", 130 },
++    { "GPIOH_3", 131 },
++    { "GPIOH_4", 132 },
++    { "GPIOH_5", 133 },
++    { "GPIOH_6", 134 },
++    { "GPIOH_7", 135 },
++    { "GPIOH_8", 136 },
++    { "GPIOH_9", 137 },
++    { "GPIOH_10", 138 },
++    { "GPIOH_11", 139 },
++    { "GPIOH_12", 140 },
++    { "GPIOH_13", 141 },
++    { "GPIOH_14", 142 },
++    { "GPIOH_15", 143 },
++    { "GPIOH_16", 160 },
++    { "GPIOH_17", 161 },
++    { "GPIOH_18", 162 },
++    { "GPIOH_19", 163 },
++    { "GPIOH_20", 164 },
++    { "GPIOH_21", 165 },
++    { "GPIOH_22", 166 },
++    { "GPIOH_23", 167 },
++    { "GPIOH_24", 168 },
++    { "GPIOH_25", 169 },
++    { "GPIOH_26", 170 },
++    { "GPIOH_27", 171 },
++    { "GPIOB_0", 192 },
++    { "GPIOB_1", 193 },
++    { "GPIOB_2", 194 },
++    { "GPIOB_3", 195 },
++    { "GPIOB_4", 196 },
++    { "GPIOB_5", 197 },
++    { "GPIOB_6", 198 },
++    { "GPIOB_7", 199 },
++    { "GPIOB_8", 200 },
++    { "GPIOB_9", 201 },
++    { "GPIOB_10", 202 },
++    { "GPIOB_11", 203 },
++    { "GPIOB_12", 204 },
++    { "GPIOB_13", 205 },
++    { "GPIOC_0", 224 },
++    { "GPIOC_1", 225 },
++    { "GPIOC_2", 226 },
++    { "GPIOC_3", 227 },
++    { "GPIOC_4", 228 },
++    { "GPIOC_5", 229 },
++    { "GPIOC_6", 230 },
++    { "GPIOC_7", 231 },
++    { "GPIOC_8", 232 },
++    { "GPIOC_9", 233 },
++    { "GPIOC_10", 234 },
++    { "GPIOC_11", 235 },
++    { "GPIOC_12", 236 },
++    { "GPIOC_13", 237 },
++    { "GPIOC_14", 238 },
++    { "GPIOC_15", 239 },
++    { "GPIOW_0", 256 },
++    { "GPIOW_1", 257 },
++    { "GPIOW_2", 258 },
++    { "GPIOW_3", 259 },
++    { "GPIOW_4", 260 },
++    { "GPIOW_5", 261 },
++    { "GPIOW_6", 262 },
++    { "GPIOW_7", 263 },
++    { "GPIOW_8", 264 },
++    { "GPIOW_9", 265 },
++    { "GPIOW_10", 266 },
++    { "GPIOW_11", 267 },
++    { "GPIOW_12", 268 },
++    { "GPIOM_0", 288 },
++    { "GPIOM_1", 289 },
++    { "GPIOM_2", 290 },
++    { "GPIOM_3", 291 },
++    { "GPIOM_4", 292 },
++    { "GPIOM_5", 293 },
++    { "GPIOM_6", 294 },
++    { "GPIOM_7", 295 },
++    { "GPIOM_8", 296 },
++    { "GPIOM_9", 297 },
++    { "GPIOM_10", 298 },
++    { "GPIOM_11", 299 },
++    { "GPIOM_12", 300 },
++    { "GPIOM_13", 301 },
++    { "GPIOM_14", 302 },
++    { "GPIOM_15", 303 },
++    { "GPIOM_16", 320 },
++    { "GPIOM_17", 321 },
++    { "GPIOM_18", 322 },
++    { "GPIOM_19", 323 },
++    { "GPIOM_20", 324 },
++    { "GPIOM_21", 325 },
++    { "GPIOM_22", 326 },
++    { "GPIOM_23", 327 },
++    { "GPIOM_24", 328 },
++    { "GPIOM_25", 329 },
++    { "GPIOM_26", 330 },
++    { "GPIOM_27", 331 },
++    { "GPIOM_28", 332 },
++    { "GPIOM_29", 333 },
++    { "GPIOM_30", 334 },
++  }},
++  /* soc t5 */
++  { MESON_CPU_MAJOR_ID_T5, {
++    { "GPIOD_0", 0 },
++    { "GPIOD_1", 1 },
++    { "GPIOD_2", 2 },
++    { "GPIOD_3", 3 },
++    { "GPIOD_4", 4 },
++    { "GPIOD_5", 5 },
++    { "GPIOD_6", 6 },
++    { "GPIOD_7", 7 },
++    { "GPIOD_8", 8 },
++    { "GPIOD_9", 9 },
++    { "GPIOD_10", 10 },
++    { "GPIOH_0", 32 },
++    { "GPIOH_1", 33 },
++    { "GPIOH_2", 34 },
++    { "GPIOH_3", 35 },
++    { "GPIOH_4", 36 },
++    { "GPIOH_5", 37 },
++    { "GPIOH_6", 38 },
++    { "GPIOH_7", 39 },
++    { "GPIOH_8", 40 },
++    { "GPIOH_9", 41 },
++    { "GPIOH_10", 42 },
++    { "GPIOH_11", 43 },
++    { "GPIOH_12", 44 },
++    { "GPIOH_13", 45 },
++    { "GPIOH_14", 46 },
++    { "GPIOH_15", 47 },
++    { "GPIOH_16", 48 },
++    { "GPIOH_17", 49 },
++    { "GPIOH_18", 50 },
++    { "GPIOH_19", 51 },
++    { "GPIOH_20", 52 },
++    { "GPIOH_21", 53 },
++    { "GPIOB_0", 64 },
++    { "GPIOB_1", 65 },
++    { "GPIOB_2", 66 },
++    { "GPIOB_3", 67 },
++    { "GPIOB_4", 68 },
++    { "GPIOB_5", 69 },
++    { "GPIOB_6", 70 },
++    { "GPIOB_7", 71 },
++    { "GPIOB_8", 72 },
++    { "GPIOB_9", 73 },
++    { "GPIOB_10", 74 },
++    { "GPIOB_11", 75 },
++    { "GPIOB_12", 76 },
++    { "GPIOB_13", 77 },
++    { "GPIOZ_0", 96 },
++    { "GPIOZ_1", 97 },
++    { "GPIOZ_2", 98 },
++    { "GPIOZ_3", 99 },
++    { "GPIOZ_4", 100 },
++    { "GPIOZ_5", 101 },
++    { "GPIOZ_6", 102 },
++    { "GPIOW_0", 128 },
++    { "GPIOW_1", 129 },
++    { "GPIOW_2", 130 },
++    { "GPIOW_3", 131 },
++    { "GPIOW_4", 132 },
++    { "GPIOW_5", 133 },
++    { "GPIOW_6", 134 },
++    { "GPIOW_7", 135 },
++    { "GPIOW_8", 136 },
++    { "GPIOW_9", 137 },
++    { "GPIOW_10", 138 },
++    { "GPIOW_11", 139 },
++    { "GPIOW_12", 140 },
++    { "GPIOE_0", 160 },
++    { "GPIOE_1", 161 },
++    { "GPIOE_2", 162 },
++  }},
++  /* soc t5d */
++  { MESON_CPU_MAJOR_ID_T5D, {
++    { "GPIOD_0", 0 },
++    { "GPIOD_1", 1 },
++    { "GPIOD_2", 2 },
++    { "GPIOD_3", 3 },
++    { "GPIOD_4", 4 },
++    { "GPIOD_5", 5 },
++    { "GPIOD_6", 6 },
++    { "GPIOD_7", 7 },
++    { "GPIOD_8", 8 },
++    { "GPIOD_9", 9 },
++    { "GPIOD_10", 10 },
++    { "GPIOH_0", 32 },
++    { "GPIOH_1", 33 },
++    { "GPIOH_2", 34 },
++    { "GPIOH_3", 35 },
++    { "GPIOH_4", 36 },
++    { "GPIOH_5", 37 },
++    { "GPIOH_6", 38 },
++    { "GPIOH_7", 39 },
++    { "GPIOH_8", 40 },
++    { "GPIOH_9", 41 },
++    { "GPIOH_10", 42 },
++    { "GPIOH_11", 43 },
++    { "GPIOH_12", 44 },
++    { "GPIOH_13", 45 },
++    { "GPIOH_14", 46 },
++    { "GPIOH_15", 47 },
++    { "GPIOH_16", 48 },
++    { "GPIOH_17", 49 },
++    { "GPIOH_18", 50 },
++    { "GPIOH_19", 51 },
++    { "GPIOH_20", 52 },
++    { "GPIOH_21", 53 },
++    { "GPIOB_0", 64 },
++    { "GPIOB_1", 65 },
++    { "GPIOB_2", 66 },
++    { "GPIOB_3", 67 },
++    { "GPIOB_4", 68 },
++    { "GPIOB_5", 69 },
++    { "GPIOB_6", 70 },
++    { "GPIOB_7", 71 },
++    { "GPIOB_8", 72 },
++    { "GPIOB_9", 73 },
++    { "GPIOB_10", 74 },
++    { "GPIOB_11", 75 },
++    { "GPIOB_12", 76 },
++    { "GPIOB_13", 77 },
++    { "GPIOZ_0", 96 },
++    { "GPIOZ_1", 97 },
++    { "GPIOZ_2", 98 },
++    { "GPIOZ_3", 99 },
++    { "GPIOZ_4", 100 },
++    { "GPIOZ_5", 101 },
++    { "GPIOZ_6", 102 },
++    { "GPIOZ_7", 103 },
++    { "GPIOZ_8", 128 },
++    { "GPIOZ_9", 129 },
++    { "GPIOZ_10", 130 },
++    { "GPIOZ_11", 131 },
++    { "GPIOZ_12", 132 },
++    { "GPIOZ_13", 133 },
++    { "GPIOZ_14", 134 },
++    { "GPIOZ_15", 135 },
++    { "GPIOZ_16", 136 },
++    { "GPIOZ_17", 137 },
++    { "GPIOZ_18", 138 },
++    { "GPIOZ_19", 139 },
++    { "GPIOW_0", 160 },
++    { "GPIOW_1", 161 },
++    { "GPIOW_2", 162 },
++    { "GPIOW_3", 163 },
++    { "GPIOW_4", 164 },
++    { "GPIOW_5", 165 },
++    { "GPIOW_6", 166 },
++    { "GPIOW_7", 167 },
++    { "GPIOW_8", 168 },
++    { "GPIOW_9", 169 },
++    { "GPIOW_10", 170 },
++    { "GPIOW_11", 171 },
++    { "GPIOW_12", 172 },
++    { "GPIOE_0", 192 },
++    { "GPIOE_1", 193 },
++    { "GPIOE_2", 194 },
++    { "GPIOM_0", 224 },
++    { "GPIOM_1", 225 },
++    { "GPIOM_2", 226 },
++    { "GPIOM_3", 227 },
++    { "GPIOM_4", 228 },
++    { "GPIOM_5", 229 },
++    { "GPIOM_6", 230 },
++    { "GPIOM_7", 231 },
++    { "GPIOM_8", 232 },
++    { "GPIOM_9", 233 },
++    { "GPIOM_10", 234 },
++    { "GPIOM_11", 235 },
++    { "GPIOM_12", 236 },
++    { "GPIOM_13", 237 },
++    { "GPIOM_14", 238 },
++    { "GPIOM_15", 239 },
++    { "GPIOM_16", 240 },
++    { "GPIOM_17", 241 },
++    { "GPIOM_18", 242 },
++    { "GPIOM_19", 243 },
++    { "GPIOM_20", 244 },
++    { "GPIOM_21", 245 },
++    { "GPIOM_22", 246 },
++    { "GPIOM_23", 247 },
++    { "GPIOM_24", 248 },
++    { "GPIOM_25", 249 },
++    { "GPIOM_26", 250 },
++    { "GPIOM_27", 251 },
++    { "GPIOM_28", 252 },
++    { "GPIOM_29", 253 },
++  }},
++  /* soc t5w */
++  { MESON_CPU_MAJOR_ID_T5W, {
++    { "GPIOD_0", 0 },
++    { "GPIOD_1", 1 },
++    { "GPIOD_2", 2 },
++    { "GPIOD_3", 3 },
++    { "GPIOD_4", 4 },
++    { "GPIOD_5", 5 },
++    { "GPIOD_6", 6 },
++    { "GPIOD_7", 7 },
++    { "GPIOD_8", 8 },
++    { "GPIOD_9", 9 },
++    { "GPIOD_10", 10 },
++    { "GPIOH_0", 32 },
++    { "GPIOH_1", 33 },
++    { "GPIOH_2", 34 },
++    { "GPIOH_3", 35 },
++    { "GPIOH_4", 36 },
++    { "GPIOH_5", 37 },
++    { "GPIOH_6", 38 },
++    { "GPIOH_7", 39 },
++    { "GPIOH_8", 40 },
++    { "GPIOH_9", 41 },
++    { "GPIOH_10", 42 },
++    { "GPIOH_11", 43 },
++    { "GPIOH_12", 44 },
++    { "GPIOH_13", 45 },
++    { "GPIOH_14", 46 },
++    { "GPIOH_15", 47 },
++    { "GPIOH_16", 48 },
++    { "GPIOH_17", 49 },
++    { "GPIOH_18", 50 },
++    { "GPIOH_19", 51 },
++    { "GPIOH_20", 52 },
++    { "GPIOH_21", 53 },
++    { "GPIOH_22", 54 },
++    { "GPIOH_23", 55 },
++    { "GPIOB_0", 64 },
++    { "GPIOB_1", 65 },
++    { "GPIOB_2", 66 },
++    { "GPIOB_3", 67 },
++    { "GPIOB_4", 68 },
++    { "GPIOB_5", 69 },
++    { "GPIOB_6", 70 },
++    { "GPIOB_7", 71 },
++    { "GPIOB_8", 72 },
++    { "GPIOB_9", 73 },
++    { "GPIOB_10", 74 },
++    { "GPIOB_11", 75 },
++    { "GPIOB_12", 76 },
++    { "GPIOB_13", 77 },
++    { "GPIOZ_0", 96 },
++    { "GPIOZ_1", 97 },
++    { "GPIOZ_2", 98 },
++    { "GPIOZ_3", 99 },
++    { "GPIOZ_4", 100 },
++    { "GPIOZ_5", 101 },
++    { "GPIOZ_6", 102 },
++    { "GPIOZ_7", 103 },
++    { "GPIOZ_8", 128 },
++    { "GPIOZ_9", 129 },
++    { "GPIOZ_10", 130 },
++    { "GPIOZ_11", 131 },
++    { "GPIOZ_12", 132 },
++    { "GPIOZ_13", 133 },
++    { "GPIOZ_14", 134 },
++    { "GPIOZ_15", 135 },
++    { "GPIOZ_16", 136 },
++    { "GPIOZ_17", 137 },
++    { "GPIOZ_18", 138 },
++    { "GPIOZ_19", 139 },
++    { "GPIOW_0", 160 },
++    { "GPIOW_1", 161 },
++    { "GPIOW_2", 162 },
++    { "GPIOW_3", 163 },
++    { "GPIOW_4", 164 },
++    { "GPIOW_5", 165 },
++    { "GPIOW_6", 166 },
++    { "GPIOW_7", 167 },
++    { "GPIOW_8", 168 },
++    { "GPIOW_9", 169 },
++    { "GPIOW_10", 170 },
++    { "GPIOW_11", 171 },
++    { "GPIOW_12", 172 },
++    { "GPIOE_0", 192 },
++    { "GPIOE_1", 193 },
++    { "GPIOM_0", 224 },
++    { "GPIOM_1", 225 },
++    { "GPIOM_2", 226 },
++    { "GPIOM_3", 227 },
++    { "GPIOM_4", 228 },
++    { "GPIOM_5", 229 },
++    { "GPIOM_6", 230 },
++    { "GPIOM_7", 231 },
++    { "GPIOM_8", 232 },
++    { "GPIOM_9", 233 },
++    { "GPIOM_10", 234 },
++    { "GPIOM_11", 235 },
++    { "GPIOM_12", 236 },
++    { "GPIOM_13", 237 },
++    { "GPIOM_14", 238 },
++    { "GPIOM_15", 239 },
++    { "GPIOM_16", 240 },
++    { "GPIOM_17", 241 },
++    { "GPIOM_18", 242 },
++    { "GPIOM_19", 243 },
++    { "GPIOM_20", 244 },
++    { "GPIOM_21", 245 },
++    { "GPIOM_22", 246 },
++    { "GPIOM_23", 247 },
++    { "GPIOM_24", 248 },
++    { "GPIOM_25", 249 },
++    { "GPIOM_26", 250 },
++    { "GPIOM_27", 251 },
++    { "GPIOM_28", 252 },
++    { "GPIOM_29", 253 },
++    { "GPIOC_0", 256 },
++    { "GPIOC_1", 257 },
++    { "GPIOC_2", 258 },
++    { "GPIOC_3", 259 },
++    { "GPIOC_4", 260 },
++    { "GPIOC_5", 261 },
++    { "GPIOC_6", 262 },
++    { "GPIOC_7", 263 },
++    { "GPIOC_8", 288 },
++    { "GPIOC_9", 289 },
++    { "GPIOC_10", 290 },
++    { "GPIOC_11", 291 },
++    { "GPIOC_12", 292 },
++    { "GPIOC_13", 293 },
++    { "GPIOC_14", 294 },
++    { "GPIOC_15", 295 },
++    { "GPIOH_24", 320 },
++    { "GPIOH_25", 321 },
++  }},
++  /* soc t7 */
++  { MESON_CPU_MAJOR_ID_T7, {
++    { "GPIOD_0", 0 },
++    { "GPIOD_1", 1 },
++    { "GPIOD_2", 2 },
++    { "GPIOD_3", 3 },
++    { "GPIOD_4", 4 },
++    { "GPIOD_5", 5 },
++    { "GPIOD_6", 6 },
++    { "GPIOD_7", 7 },
++    { "GPIOD_8", 8 },
++    { "GPIOD_9", 9 },
++    { "GPIOD_10", 10 },
++    { "GPIOD_11", 11 },
++    { "GPIOD_12", 12 },
++    { "GPIOE_0", 32 },
++    { "GPIOE_1", 33 },
++    { "GPIOE_2", 34 },
++    { "GPIOE_3", 35 },
++    { "GPIOE_4", 36 },
++    { "GPIOE_5", 37 },
++    { "GPIOE_6", 38 },
++    { "GPIOZ_0", 64 },
++    { "GPIOZ_1", 65 },
++    { "GPIOZ_2", 66 },
++    { "GPIOZ_3", 67 },
++    { "GPIOZ_4", 68 },
++    { "GPIOZ_5", 69 },
++    { "GPIOZ_6", 70 },
++    { "GPIOZ_7", 71 },
++    { "GPIOZ_8", 72 },
++    { "GPIOZ_9", 73 },
++    { "GPIOZ_10", 74 },
++    { "GPIOZ_11", 75 },
++    { "GPIOZ_12", 76 },
++    { "GPIOZ_13", 77 },
++    { "GPIOH_0", 96 },
++    { "GPIOH_1", 97 },
++    { "GPIOH_2", 98 },
++    { "GPIOH_3", 99 },
++    { "GPIOH_4", 100 },
++    { "GPIOH_5", 101 },
++    { "GPIOH_6", 102 },
++    { "GPIOH_7", 103 },
++    { "GPIOC_0", 128 },
++    { "GPIOC_1", 129 },
++    { "GPIOC_2", 130 },
++    { "GPIOC_3", 131 },
++    { "GPIOC_4", 132 },
++    { "GPIOC_5", 133 },
++    { "GPIOC_6", 134 },
++    { "GPIOB_0", 160 },
++    { "GPIOB_1", 161 },
++    { "GPIOB_2", 162 },
++    { "GPIOB_3", 163 },
++    { "GPIOB_4", 164 },
++    { "GPIOB_5", 165 },
++    { "GPIOB_6", 166 },
++    { "GPIOB_7", 167 },
++    { "GPIOB_8", 168 },
++    { "GPIOB_9", 169 },
++    { "GPIOB_10", 170 },
++    { "GPIOB_11", 171 },
++    { "GPIOB_12", 172 },
++    { "GPIOX_0", 192 },
++    { "GPIOX_1", 193 },
++    { "GPIOX_2", 194 },
++    { "GPIOX_3", 195 },
++    { "GPIOX_4", 196 },
++    { "GPIOX_5", 197 },
++    { "GPIOX_6", 198 },
++    { "GPIOX_7", 199 },
++    { "GPIOX_8", 200 },
++    { "GPIOX_9", 201 },
++    { "GPIOX_10", 202 },
++    { "GPIOX_11", 203 },
++    { "GPIOX_12", 204 },
++    { "GPIOX_13", 205 },
++    { "GPIOX_14", 206 },
++    { "GPIOX_15", 207 },
++    { "GPIOX_16", 208 },
++    { "GPIOX_17", 209 },
++    { "GPIOX_18", 210 },
++    { "GPIOX_19", 211 },
++    { "GPIOT_0", 224 },
++    { "GPIOT_1", 225 },
++    { "GPIOT_2", 226 },
++    { "GPIOT_3", 227 },
++    { "GPIOT_4", 228 },
++    { "GPIOT_5", 229 },
++    { "GPIOT_6", 230 },
++    { "GPIOT_7", 231 },
++    { "GPIOT_8", 232 },
++    { "GPIOT_9", 233 },
++    { "GPIOT_10", 234 },
++    { "GPIOT_11", 235 },
++    { "GPIOT_12", 236 },
++    { "GPIOT_13", 237 },
++    { "GPIOT_14", 238 },
++    { "GPIOT_15", 239 },
++    { "GPIOT_16", 240 },
++    { "GPIOT_17", 241 },
++    { "GPIOT_18", 242 },
++    { "GPIOT_19", 243 },
++    { "GPIOT_20", 244 },
++    { "GPIOT_21", 245 },
++    { "GPIOT_22", 246 },
++    { "GPIOT_23", 247 },
++    { "GPIOY_0", 256 },
++    { "GPIOY_1", 257 },
++    { "GPIOY_2", 258 },
++    { "GPIOY_3", 259 },
++    { "GPIOY_4", 260 },
++    { "GPIOY_5", 261 },
++    { "GPIOY_6", 262 },
++    { "GPIOY_7", 263 },
++    { "GPIOY_8", 264 },
++    { "GPIOY_9", 265 },
++    { "GPIOY_10", 266 },
++    { "GPIOY_11", 267 },
++    { "GPIOY_12", 268 },
++    { "GPIOY_13", 269 },
++    { "GPIOY_14", 270 },
++    { "GPIOY_15", 271 },
++    { "GPIOY_16", 272 },
++    { "GPIOY_17", 273 },
++    { "GPIOY_18", 274 },
++    { "GPIOW_0", 288 },
++    { "GPIOW_1", 289 },
++    { "GPIOW_2", 290 },
++    { "GPIOW_3", 291 },
++    { "GPIOW_4", 292 },
++    { "GPIOW_5", 293 },
++    { "GPIOW_6", 294 },
++    { "GPIOW_7", 295 },
++    { "GPIOW_8", 296 },
++    { "GPIOW_9", 297 },
++    { "GPIOW_10", 298 },
++    { "GPIOW_11", 299 },
++    { "GPIOW_12", 300 },
++    { "GPIOW_13", 301 },
++    { "GPIOW_14", 302 },
++    { "GPIOW_15", 303 },
++    { "GPIOW_16", 304 },
++    { "GPIOM_0", 320 },
++    { "GPIOM_1", 321 },
++    { "GPIOM_2", 322 },
++    { "GPIOM_3", 323 },
++    { "GPIOM_4", 324 },
++    { "GPIOM_5", 325 },
++    { "GPIOM_6", 326 },
++    { "GPIOM_7", 327 },
++    { "GPIOM_8", 328 },
++    { "GPIOM_9", 329 },
++    { "GPIOM_10", 330 },
++    { "GPIOM_11", 331 },
++    { "GPIOM_12", 332 },
++    { "GPIOM_13", 333 },
++  }},
++  /* soc s1a */
++  { MESON_CPU_MAJOR_ID_S1A, {
++    { "GPIOZ_0", 0 },
++    { "GPIOZ_1", 1 },
++    { "GPIOZ_2", 2 },
++    { "GPIOZ_3", 3 },
++    { "GPIOZ_4", 4 },
++    { "GPIOZ_5", 5 },
++    { "GPIOZ_6", 6 },
++    { "GPIOZ_7", 7 },
++    { "GPIOZ_8", 8 },
++    { "GPIOZ_9", 9 },
++    { "GPIOH_0", 32 },
++    { "GPIOH_1", 33 },
++    { "GPIOH_2", 34 },
++    { "GPIOH_3", 35 },
++    { "GPIOH_4", 36 },
++    { "GPIOH_5", 37 },
++    { "GPIOH_6", 38 },
++    { "GPIOH_7", 39 },
++    { "GPIOH_8", 40 },
++    { "GPIOH_9", 41 },
++    { "GPIOH_10", 42 },
++    { "GPIOD_0", 64 },
++    { "GPIOD_1", 65 },
++    { "GPIOD_2", 66 },
++    { "GPIOD_3", 67 },
++    { "GPIOD_4", 68 },
++    { "GPIOD_5", 69 },
++    { "GPIOD_6", 70 },
++    { "GPIOD_7", 71 },
++    { "GPIOD_8", 72 },
++    { "GPIOD_9", 73 },
++    { "GPIOD_10", 74 },
++    { "GPIOD_11", 75 },
++    { "GPIOB_0", 96 },
++    { "GPIOB_1", 97 },
++    { "GPIOB_2", 98 },
++    { "GPIOB_3", 99 },
++    { "GPIOB_4", 100 },
++    { "GPIOB_5", 101 },
++  }},
++  /* soc s5 */
++  { MESON_CPU_MAJOR_ID_S5, {
++    { "GPIOA_0", 0 },
++    { "GPIOA_1", 1 },
++    { "GPIOA_2", 2 },
++    { "GPIOA_3", 3 },
++    { "GPIOA_4", 4 },
++    { "GPIOA_5", 5 },
++    { "GPIOA_6", 6 },
++    { "GPIOA_7", 7 },
++    { "GPIOA_8", 8 },
++    { "GPIOA_9", 9 },
++    { "GPIOA_10", 10 },
++    { "GPIOC_0", 32 },
++    { "GPIOC_1", 33 },
++    { "GPIOC_2", 34 },
++    { "GPIOC_3", 35 },
++    { "GPIOC_4", 36 },
++    { "GPIOC_5", 37 },
++    { "GPIOC_6", 38 },
++    { "GPIOC_7", 39 },
++    { "GPIOD_0", 64 },
++    { "GPIOD_1", 65 },
++    { "GPIOD_2", 66 },
++    { "GPIOD_3", 67 },
++    { "GPIOD_4", 68 },
++    { "GPIOD_5", 69 },
++    { "GPIOD_6", 70 },
++    { "GPIOD_7", 71 },
++    { "GPIOD_8", 72 },
++    { "GPIOD_9", 73 },
++    { "GPIOD_10", 74 },
++    { "GPIOD_11", 75 },
++    { "GPIOE_0", 96 },
++    { "GPIOE_1", 97 },
++    { "GPIOE_2", 98 },
++    { "GPIOE_3", 99 },
++    { "GPIOE_4", 100 },
++    { "GPIOH_0", 128 },
++    { "GPIOH_1", 129 },
++    { "GPIOH_2", 130 },
++    { "GPIOH_3", 131 },
++    { "GPIOH_4", 132 },
++    { "GPIOH_5", 133 },
++    { "GPIOH_6", 134 },
++    { "GPIOH_7", 135 },
++    { "GPIOH_8", 136 },
++    { "GPIOB_0", 160 },
++    { "GPIOB_1", 161 },
++    { "GPIOB_2", 162 },
++    { "GPIOB_3", 163 },
++    { "GPIOB_4", 164 },
++    { "GPIOB_5", 165 },
++    { "GPIOB_6", 166 },
++    { "GPIOB_7", 167 },
++    { "GPIOB_8", 168 },
++    { "GPIOB_9", 169 },
++    { "GPIOB_10", 170 },
++    { "GPIOB_11", 171 },
++    { "GPIOB_12", 172 },
++    { "GPIOT_0", 192 },
++    { "GPIOT_1", 193 },
++    { "GPIOT_2", 194 },
++    { "GPIOT_3", 195 },
++    { "GPIOT_4", 196 },
++    { "GPIOT_5", 197 },
++    { "GPIOT_6", 198 },
++    { "GPIOT_7", 199 },
++    { "GPIOT_8", 200 },
++    { "GPIOT_9", 201 },
++    { "GPIOT_10", 202 },
++    { "GPIOT_11", 203 },
++    { "GPIOT_12", 204 },
++    { "GPIOT_13", 205 },
++    { "GPIOT_14", 206 },
++    { "GPIOT_15", 207 },
++    { "GPIOT_16", 208 },
++    { "GPIOT_17", 209 },
++    { "GPIOT_18", 210 },
++    { "GPIOT_19", 211 },
++    { "GPIOT_20", 212 },
++    { "GPIOT_21", 213 },
++    { "GPIOT_22", 214 },
++    { "GPIOT_23", 215 },
++    { "GPIOT_24", 216 },
++    { "GPIOX_0", 224 },
++    { "GPIOX_1", 225 },
++    { "GPIOX_2", 226 },
++    { "GPIOX_3", 227 },
++    { "GPIOX_4", 228 },
++    { "GPIOX_5", 229 },
++    { "GPIOX_6", 230 },
++    { "GPIOX_7", 231 },
++    { "GPIOX_8", 232 },
++    { "GPIOX_9", 233 },
++    { "GPIOX_10", 234 },
++    { "GPIOX_11", 235 },
++    { "GPIOX_12", 236 },
++    { "GPIOX_13", 237 },
++    { "GPIOX_14", 238 },
++    { "GPIOX_15", 239 },
++    { "GPIOX_16", 240 },
++    { "GPIOX_17", 241 },
++    { "GPIOX_18", 242 },
++    { "GPIOX_19", 243 },
++    { "GPIOZ_0", 256 },
++    { "GPIOZ_1", 257 },
++    { "GPIOZ_2", 258 },
++    { "GPIOZ_3", 259 },
++    { "GPIOZ_4", 260 },
++    { "GPIOZ_5", 261 },
++    { "GPIOZ_6", 262 },
++    { "GPIOZ_7", 263 },
++    { "GPIOZ_8", 264 },
++    { "GPIOZ_9", 265 },
++    { "GPIOZ_10", 266 },
++    { "GPIOZ_11", 267 },
++    { "GPIOZ_12", 268 },
++    { "GPIOZ_13", 269 },
++    { "GPIOZ_14", 270 },
++    { "GPIOZ_15", 271 },
++  }},
++  /* soc s6 */
++  { MESON_CPU_MAJOR_ID_S6, {
++    { "GPIOD_8", 0 },
++    { "GPIOD_10", 0 },
++    { "GPIOE_0", 0 },
++    { "GPIOE_1", 1 },
++    { "GPIOE_2", 2 },
++    { "GPIOB_0", 32 },
++    { "GPIOB_1", 33 },
++    { "GPIOB_2", 34 },
++    { "GPIOB_3", 35 },
++    { "GPIOB_4", 36 },
++    { "GPIOB_5", 37 },
++    { "GPIOB_6", 38 },
++    { "GPIOB_7", 39 },
++    { "GPIOB_8", 40 },
++    { "GPIOB_9", 41 },
++    { "GPIOB_10", 42 },
++    { "GPIOB_11", 43 },
++    { "GPIOB_12", 44 },
++    { "GPIOB_13", 45 },
++    { "GPIOC_0", 64 },
++    { "GPIOC_1", 65 },
++    { "GPIOC_2", 66 },
++    { "GPIOC_3", 67 },
++    { "GPIOC_4", 68 },
++    { "GPIOC_5", 69 },
++    { "GPIOC_6", 70 },
++    { "GPIOC_7", 71 },
++    { "GPIOD_0", 96 },
++    { "GPIOD_1", 97 },
++    { "GPIOD_2", 98 },
++    { "GPIOD_3", 99 },
++    { "GPIOD_4", 100 },
++    { "GPIOD_5", 101 },
++    { "GPIOD_6", 102 },
++    { "GPIOF_0", 128 },
++    { "GPIOF_1", 129 },
++    { "GPIOF_2", 130 },
++    { "GPIOF_3", 131 },
++    { "GPIOF_4", 132 },
++    { "GPIOH_0", 160 },
++    { "GPIOH_1", 161 },
++    { "GPIOH_2", 162 },
++    { "GPIOH_3", 163 },
++    { "GPIOH_4", 164 },
++    { "GPIOH_5", 165 },
++    { "GPIOH_6", 166 },
++    { "GPIOH_7", 167 },
++    { "GPIOH_8", 168 },
++    { "GPIOX_0", 192 },
++    { "GPIOX_1", 193 },
++    { "GPIOX_2", 194 },
++    { "GPIOX_3", 195 },
++    { "GPIOX_4", 196 },
++    { "GPIOX_5", 197 },
++    { "GPIOX_6", 198 },
++    { "GPIOX_7", 199 },
++    { "GPIOX_8", 200 },
++    { "GPIOX_9", 201 },
++    { "GPIOX_10", 202 },
++    { "GPIOX_11", 203 },
++    { "GPIOX_12", 204 },
++    { "GPIOX_13", 205 },
++    { "GPIOX_14", 206 },
++    { "GPIOX_15", 207 },
++    { "GPIOX_16", 208 },
++    { "GPIOX_17", 209 },
++    { "GPIOX_18", 210 },
++    { "GPIOX_19", 211 },
++    { "GPIOZ_0", 224 },
++    { "GPIOZ_1", 225 },
++    { "GPIOZ_2", 226 },
++    { "GPIOZ_3", 227 },
++    { "GPIOZ_4", 228 },
++    { "GPIOZ_5", 229 },
++    { "GPIOZ_6", 230 },
++    { "GPIOZ_7", 231 },
++    { "GPIOZ_8", 232 },
++    { "GPIOZ_9", 233 },
++    { "GPIOZ_10", 234 },
++    { "GPIOZ_11", 235 },
++    { "GPIOZ_12", 236 },
++    { "GPIOZ_13", 237 },
++    { "GPIOZ_14", 238 },
++    { "GPIOZ_15", 239 },
++    { "GPIOA_0", 256 },
++    { "GPIOA_1", 257 },
++    { "GPIOA_2", 258 },
++    { "GPIOA_3", 259 },
++    { "GPIOA_4", 260 },
++    { "GPIOA_5", 261 },
++    { "GPIOA_6", 262 },
++    { "GPIOA_7", 263 },
++    { "GPIOA_8", 264 },
++    { "GPIOA_9", 265 },
++    { "GPIOA_10", 266 },
++    { "GPIOA_11", 267 },
++    { "GPIOA_12", 268 },
++    { "GPIOA_13", 269 },
++    { "GPIOA_14", 270 },
++    { "GPIOA_15", 271 },
++  }},
++  /* soc s7 */
++  { MESON_CPU_MAJOR_ID_S7, {
++    { "GPIOE_0", 0 },
++    { "GPIOE_1", 1 },
++    { "GPIOB_0", 32 },
++    { "GPIOB_1", 33 },
++    { "GPIOB_2", 34 },
++    { "GPIOB_3", 35 },
++    { "GPIOB_4", 36 },
++    { "GPIOB_5", 37 },
++    { "GPIOB_6", 38 },
++    { "GPIOB_7", 39 },
++    { "GPIOB_8", 40 },
++    { "GPIOB_9", 41 },
++    { "GPIOB_10", 42 },
++    { "GPIOB_11", 43 },
++    { "GPIOB_12", 44 },
++    { "GPIOB_13", 45 },
++    { "GPIOC_0", 64 },
++    { "GPIOC_1", 65 },
++    { "GPIOC_2", 66 },
++    { "GPIOC_3", 67 },
++    { "GPIOC_4", 68 },
++    { "GPIOC_5", 69 },
++    { "GPIOC_6", 70 },
++    { "GPIOC_7", 71 },
++    { "GPIOD_0", 96 },
++    { "GPIOD_1", 97 },
++    { "GPIOD_2", 98 },
++    { "GPIOD_3", 99 },
++    { "GPIOD_4", 100 },
++    { "GPIOD_5", 101 },
++    { "GPIOD_6", 102 },
++    { "GPIOD_7", 103 },
++    { "GPIOD_8", 104 },
++    { "GPIOD_9", 105 },
++    { "GPIOD_10", 106 },
++    { "GPIOD_11", 107 },
++    { "GPIOH_0", 128 },
++    { "GPIOH_1", 129 },
++    { "GPIOH_2", 130 },
++    { "GPIOH_3", 131 },
++    { "GPIOH_4", 132 },
++    { "GPIOH_5", 133 },
++    { "GPIOH_6", 134 },
++    { "GPIOH_7", 135 },
++    { "GPIOH_8", 136 },
++    { "GPIOH_9", 137 },
++    { "GPIOH_10", 138 },
++    { "GPIOH_11", 139 },
++    { "GPIOX_0", 160 },
++    { "GPIOX_1", 161 },
++    { "GPIOX_2", 162 },
++    { "GPIOX_3", 163 },
++    { "GPIOX_4", 164 },
++    { "GPIOX_5", 165 },
++    { "GPIOX_6", 166 },
++    { "GPIOX_7", 167 },
++    { "GPIOX_8", 168 },
++    { "GPIOX_9", 169 },
++    { "GPIOX_10", 170 },
++    { "GPIOX_11", 171 },
++    { "GPIOX_12", 172 },
++    { "GPIOX_13", 173 },
++    { "GPIOX_14", 174 },
++    { "GPIOX_15", 175 },
++    { "GPIOX_16", 176 },
++    { "GPIOX_17", 177 },
++    { "GPIOX_18", 178 },
++    { "GPIOX_19", 179 },
++    { "GPIOZ_0", 192 },
++    { "GPIOZ_1", 193 },
++    { "GPIOZ_2", 194 },
++    { "GPIOZ_3", 195 },
++    { "GPIOZ_4", 196 },
++    { "GPIOZ_5", 197 },
++    { "GPIOZ_6", 198 },
++    { "GPIOZ_7", 199 },
++    { "GPIOZ_8", 200 },
++    { "GPIOZ_9", 201 },
++    { "GPIOZ_10", 202 },
++    { "GPIOZ_11", 203 },
++    { "GPIOZ_12", 204 },
++  }},
++  /* soc s7d */
++  { MESON_CPU_MAJOR_ID_S7D, {
++    { "GPIOE_0", 0 },
++    { "GPIOE_1", 1 },
++    { "GPIOB_0", 32 },
++    { "GPIOB_1", 33 },
++    { "GPIOB_2", 34 },
++    { "GPIOB_3", 35 },
++    { "GPIOB_4", 36 },
++    { "GPIOB_5", 37 },
++    { "GPIOB_6", 38 },
++    { "GPIOB_7", 39 },
++    { "GPIOB_8", 40 },
++    { "GPIOB_9", 41 },
++    { "GPIOB_10", 42 },
++    { "GPIOB_11", 43 },
++    { "GPIOB_12", 44 },
++    { "GPIOB_13", 45 },
++    { "GPIOC_0", 64 },
++    { "GPIOC_1", 65 },
++    { "GPIOC_2", 66 },
++    { "GPIOC_3", 67 },
++    { "GPIOC_4", 68 },
++    { "GPIOC_5", 69 },
++    { "GPIOC_6", 70 },
++    { "GPIOC_7", 71 },
++    { "GPIOD_0", 96 },
++    { "GPIOD_1", 97 },
++    { "GPIOD_2", 98 },
++    { "GPIOD_3", 99 },
++    { "GPIOD_4", 100 },
++    { "GPIOH_0", 160 },
++    { "GPIOH_1", 161 },
++    { "GPIOH_2", 162 },
++    { "GPIOH_3", 163 },
++    { "GPIOH_4", 164 },
++    { "GPIOH_5", 165 },
++    { "GPIOH_6", 166 },
++    { "GPIOH_7", 167 },
++    { "GPIOH_8", 168 },
++    { "GPIOH_9", 169 },
++    { "GPIOH_10", 170 },
++    { "GPIOH_11", 171 },
++    { "GPIOX_0", 192 },
++    { "GPIOX_1", 193 },
++    { "GPIOX_2", 194 },
++    { "GPIOX_3", 195 },
++    { "GPIOX_4", 196 },
++    { "GPIOX_5", 197 },
++    { "GPIOX_6", 198 },
++    { "GPIOX_7", 199 },
++    { "GPIOX_8", 200 },
++    { "GPIOX_9", 201 },
++    { "GPIOX_10", 202 },
++    { "GPIOX_11", 203 },
++    { "GPIOX_12", 204 },
++    { "GPIOX_13", 205 },
++    { "GPIOX_14", 206 },
++    { "GPIOX_15", 207 },
++    { "GPIOX_16", 208 },
++    { "GPIOX_17", 209 },
++    { "GPIOX_18", 210 },
++    { "GPIOX_19", 211 },
++    { "GPIOZ_0", 224 },
++    { "GPIOZ_1", 225 },
++    { "GPIOZ_2", 226 },
++    { "GPIOZ_3", 227 },
++    { "GPIOZ_4", 228 },
++    { "GPIOZ_5", 229 },
++    { "GPIOZ_6", 230 },
++    { "GPIOZ_7", 231 },
++    { "GPIOZ_8", 232 },
++    { "GPIOZ_9", 233 },
++    { "GPIOZ_10", 234 },
++    { "GPIOZ_11", 235 },
++    { "GPIOZ_12", 236 },
++  }},
++  /* soc t3x */
++  { MESON_CPU_MAJOR_ID_T3X, {
++    { "GPIOD_0", 0 },
++    { "GPIOD_1", 1 },
++    { "GPIOD_2", 2 },
++    { "GPIOD_3", 3 },
++    { "GPIOD_4", 4 },
++    { "GPIOD_5", 5 },
++    { "GPIOD_6", 6 },
++    { "GPIOD_7", 7 },
++    { "GPIOD_8", 8 },
++    { "GPIOD_9", 9 },
++    { "GPIOD_10", 10 },
++    { "GPIOD_11", 11 },
++    { "GPIOD_12", 12 },
++    { "GPIOD_13", 13 },
++    { "GPIOD_14", 14 },
++    { "GPIOE_0", 32 },
++    { "GPIOE_1", 33 },
++    { "GPIOE_2", 34 },
++    { "GPIOZ_0", 64 },
++    { "GPIOZ_1", 65 },
++    { "GPIOZ_2", 66 },
++    { "GPIOZ_3", 67 },
++    { "GPIOZ_4", 68 },
++    { "GPIOZ_5", 69 },
++    { "GPIOZ_6", 70 },
++    { "GPIOZ_7", 71 },
++    { "GPIOZ_8", 72 },
++    { "GPIOZ_9", 73 },
++    { "GPIOZ_10", 74 },
++    { "GPIOZ_11", 75 },
++    { "GPIOZ_12", 76 },
++    { "GPIOZ_13", 77 },
++    { "GPIOZ_14", 78 },
++    { "GPIOZ_15", 79 },
++    { "GPIOZ_16", 96 },
++    { "GPIOZ_17", 97 },
++    { "GPIOZ_18", 98 },
++    { "GPIOZ_19", 99 },
++    { "GPIOH_0", 128 },
++    { "GPIOH_1", 129 },
++    { "GPIOH_2", 130 },
++    { "GPIOH_3", 131 },
++    { "GPIOH_4", 132 },
++    { "GPIOH_5", 133 },
++    { "GPIOH_6", 134 },
++    { "GPIOH_7", 135 },
++    { "GPIOH_8", 136 },
++    { "GPIOH_9", 137 },
++    { "GPIOH_10", 138 },
++    { "GPIOH_11", 139 },
++    { "GPIOH_12", 140 },
++    { "GPIOH_13", 141 },
++    { "GPIOH_14", 142 },
++    { "GPIOH_15", 143 },
++    { "GPIOH_16", 160 },
++    { "GPIOH_17", 161 },
++    { "GPIOH_18", 162 },
++    { "GPIOH_19", 163 },
++    { "GPIOH_20", 164 },
++    { "GPIOH_21", 165 },
++    { "GPIOH_22", 166 },
++    { "GPIOH_23", 167 },
++    { "GPIOH_24", 168 },
++    { "GPIOH_25", 169 },
++    { "GPIOH_26", 170 },
++    { "GPIOH_27", 171 },
++    { "GPIOH_28", 172 },
++    { "GPIOH_29", 173 },
++    { "GPIOB_0", 192 },
++    { "GPIOB_1", 193 },
++    { "GPIOB_2", 194 },
++    { "GPIOB_3", 195 },
++    { "GPIOB_4", 196 },
++    { "GPIOB_5", 197 },
++    { "GPIOB_6", 198 },
++    { "GPIOB_7", 199 },
++    { "GPIOB_8", 200 },
++    { "GPIOB_9", 201 },
++    { "GPIOB_10", 202 },
++    { "GPIOB_11", 203 },
++    { "GPIOB_12", 204 },
++    { "GPIOB_13", 205 },
++    { "GPIOC_0", 224 },
++    { "GPIOC_1", 225 },
++    { "GPIOC_2", 226 },
++    { "GPIOC_3", 227 },
++    { "GPIOC_4", 228 },
++    { "GPIOC_5", 229 },
++    { "GPIOC_6", 230 },
++    { "GPIOC_7", 231 },
++    { "GPIOC_8", 232 },
++    { "GPIOC_9", 233 },
++    { "GPIOC_10", 234 },
++    { "GPIOP_0", 256 },
++    { "GPIOP_1", 257 },
++    { "GPIOP_2", 258 },
++    { "GPIOP_3", 259 },
++    { "GPIOP_4", 260 },
++    { "GPIOP_5", 261 },
++    { "GPIOP_6", 262 },
++    { "GPIOP_7", 263 },
++    { "GPIOP_8", 264 },
++    { "GPIOP_9", 265 },
++    { "GPIOW_0", 288 },
++    { "GPIOW_1", 289 },
++    { "GPIOW_2", 290 },
++    { "GPIOW_3", 291 },
++    { "GPIOW_4", 292 },
++    { "GPIOW_5", 293 },
++    { "GPIOW_6", 294 },
++    { "GPIOW_7", 295 },
++    { "GPIOW_8", 296 },
++    { "GPIOW_9", 297 },
++    { "GPIOW_10", 298 },
++    { "GPIOW_11", 299 },
++    { "GPIOW_12", 300 },
++    { "GPIOW_13", 301 },
++    { "GPIOW_14", 302 },
++    { "GPIOW_15", 303 },
++    { "GPIOW_16", 320 },
++    { "GPIOM_0", 352 },
++    { "GPIOM_1", 353 },
++    { "GPIOM_2", 354 },
++    { "GPIOM_3", 355 },
++    { "GPIOM_4", 356 },
++    { "GPIOM_5", 357 },
++    { "GPIOM_6", 358 },
++    { "GPIOM_7", 359 },
++    { "GPIOM_8", 360 },
++    { "GPIOM_9", 361 },
++    { "GPIOM_10", 362 },
++    { "GPIOM_11", 363 },
++    { "GPIOM_12", 364 },
++    { "GPIOM_13", 365 },
++    { "GPIOM_14", 366 },
++    { "GPIOM_15", 367 },
++    { "GPIOM_16", 368 },
++    { "GPIOM_17", 369 },
++    { "GPIOM_18", 370 },
++    { "GPIOM_19", 371 },
++    { "GPIOM_20", 372 },
++    { "GPIOM_21", 373 },
++    { "GPIOM_22", 374 },
++    { "GPIOM_23", 375 },
++    { "GPIOM_24", 376 },
++    { "GPIOM_25", 377 },
++    { "GPIOM_26", 378 },
++    { "GPIOM_27", 379 },
++    { "GPIOM_28", 380 },
++    { "GPIOM_29", 381 },
++  }},
++  /* soc t5d */
++  { MESON_CPU_MAJOR_ID_T5D, {
++    { "GPIOD_0", 0 },
++    { "GPIOD_1", 1 },
++    { "GPIOD_2", 2 },
++    { "GPIOD_3", 3 },
++    { "GPIOD_4", 4 },
++    { "GPIOD_5", 5 },
++    { "GPIOD_6", 6 },
++    { "GPIOD_7", 7 },
++    { "GPIOD_8", 8 },
++    { "GPIOD_9", 9 },
++    { "GPIOD_10", 10 },
++    { "GPIOH_0", 32 },
++    { "GPIOH_1", 33 },
++    { "GPIOH_2", 34 },
++    { "GPIOH_3", 35 },
++    { "GPIOH_4", 36 },
++    { "GPIOH_5", 37 },
++    { "GPIOH_6", 38 },
++    { "GPIOH_7", 39 },
++    { "GPIOH_8", 40 },
++    { "GPIOH_9", 41 },
++    { "GPIOH_10", 42 },
++    { "GPIOH_11", 43 },
++    { "GPIOH_12", 44 },
++    { "GPIOH_13", 45 },
++    { "GPIOH_14", 46 },
++    { "GPIOH_15", 47 },
++    { "GPIOH_16", 48 },
++    { "GPIOH_17", 49 },
++    { "GPIOH_18", 50 },
++    { "GPIOH_19", 51 },
++    { "GPIOH_20", 52 },
++    { "GPIOH_21", 53 },
++    { "GPIOB_0", 64 },
++    { "GPIOB_1", 65 },
++    { "GPIOB_2", 66 },
++    { "GPIOB_3", 67 },
++    { "GPIOB_4", 68 },
++    { "GPIOB_5", 69 },
++    { "GPIOB_6", 70 },
++    { "GPIOB_7", 71 },
++    { "GPIOB_8", 72 },
++    { "GPIOB_9", 73 },
++    { "GPIOB_10", 74 },
++    { "GPIOB_11", 75 },
++    { "GPIOB_12", 76 },
++    { "GPIOB_13", 77 },
++    { "GPIOZ_0", 96 },
++    { "GPIOZ_1", 97 },
++    { "GPIOZ_2", 98 },
++    { "GPIOZ_3", 99 },
++    { "GPIOZ_4", 100 },
++    { "GPIOZ_5", 101 },
++    { "GPIOZ_6", 102 },
++    { "GPIOZ_7", 103 },
++    { "GPIOZ_8", 128 },
++    { "GPIOZ_9", 129 },
++    { "GPIOZ_10", 130 },
++    { "GPIOZ_11", 131 },
++    { "GPIOZ_12", 132 },
++    { "GPIOZ_13", 133 },
++    { "GPIOZ_14", 134 },
++    { "GPIOZ_15", 135 },
++    { "GPIOZ_16", 136 },
++    { "GPIOZ_17", 137 },
++    { "GPIOZ_18", 138 },
++    { "GPIOZ_19", 139 },
++    { "GPIOW_0", 160 },
++    { "GPIOW_1", 161 },
++    { "GPIOW_2", 162 },
++    { "GPIOW_3", 163 },
++    { "GPIOW_4", 164 },
++    { "GPIOW_5", 165 },
++    { "GPIOW_6", 166 },
++    { "GPIOW_7", 167 },
++    { "GPIOW_8", 168 },
++    { "GPIOW_9", 169 },
++    { "GPIOW_10", 170 },
++    { "GPIOW_11", 171 },
++    { "GPIOW_12", 172 },
++    { "GPIOE_0", 192 },
++    { "GPIOE_1", 193 },
++    { "GPIOE_2", 194 },
++    { "GPIOM_0", 224 },
++    { "GPIOM_1", 225 },
++    { "GPIOM_2", 226 },
++    { "GPIOM_3", 227 },
++    { "GPIOM_4", 228 },
++    { "GPIOM_5", 229 },
++    { "GPIOM_6", 230 },
++    { "GPIOM_7", 231 },
++    { "GPIOM_8", 232 },
++    { "GPIOM_9", 233 },
++    { "GPIOM_10", 234 },
++    { "GPIOM_11", 235 },
++    { "GPIOM_12", 236 },
++    { "GPIOM_13", 237 },
++    { "GPIOM_14", 238 },
++    { "GPIOM_15", 239 },
++    { "GPIOM_16", 240 },
++    { "GPIOM_17", 241 },
++    { "GPIOM_18", 242 },
++    { "GPIOM_19", 243 },
++    { "GPIOM_20", 244 },
++    { "GPIOM_21", 245 },
++    { "GPIOM_22", 246 },
++    { "GPIOM_23", 247 },
++    { "GPIOM_24", 248 },
++    { "GPIOM_25", 249 },
++    { "GPIOM_26", 250 },
++    { "GPIOM_27", 251 },
++    { "GPIOM_28", 252 },
++    { "GPIOM_29", 253 },
++  }},
++  /* soc t5m */
++  { MESON_CPU_MAJOR_ID_T5M, {
++    { "GPIOD_0", 0 },
++    { "GPIOD_1", 1 },
++    { "GPIOD_2", 2 },
++    { "GPIOD_3", 3 },
++    { "GPIOD_4", 4 },
++    { "GPIOD_5", 5 },
++    { "GPIOD_6", 6 },
++    { "GPIOD_7", 7 },
++    { "GPIOD_8", 8 },
++    { "GPIOD_9", 9 },
++    { "GPIOD_10", 10 },
++    { "GPIOD_11", 11 },
++    { "GPIOD_12", 12 },
++    { "GPIOD_13", 13 },
++    { "GPIOD_14", 14 },
++    { "GPIOE_0", 32 },
++    { "GPIOE_1", 33 },
++    { "GPIOZ_0", 64 },
++    { "GPIOZ_1", 65 },
++    { "GPIOZ_2", 66 },
++    { "GPIOZ_3", 67 },
++    { "GPIOZ_4", 68 },
++    { "GPIOZ_5", 69 },
++    { "GPIOZ_6", 70 },
++    { "GPIOZ_7", 71 },
++    { "GPIOZ_8", 72 },
++    { "GPIOZ_9", 73 },
++    { "GPIOZ_10", 74 },
++    { "GPIOZ_11", 75 },
++    { "GPIOZ_12", 76 },
++    { "GPIOZ_13", 77 },
++    { "GPIOZ_14", 78 },
++    { "GPIOZ_15", 79 },
++    { "GPIOZ_16", 96 },
++    { "GPIOZ_17", 97 },
++    { "GPIOZ_18", 98 },
++    { "GPIOZ_19", 99 },
++    { "GPIOH_0", 128 },
++    { "GPIOH_1", 129 },
++    { "GPIOH_2", 130 },
++    { "GPIOH_3", 131 },
++    { "GPIOH_4", 132 },
++    { "GPIOH_5", 133 },
++    { "GPIOH_6", 134 },
++    { "GPIOH_7", 135 },
++    { "GPIOH_8", 136 },
++    { "GPIOH_9", 137 },
++    { "GPIOH_10", 138 },
++    { "GPIOH_11", 139 },
++    { "GPIOH_12", 140 },
++    { "GPIOH_13", 141 },
++    { "GPIOH_14", 142 },
++    { "GPIOH_15", 143 },
++    { "GPIOH_16", 160 },
++    { "GPIOH_17", 161 },
++    { "GPIOH_18", 162 },
++    { "GPIOH_19", 163 },
++    { "GPIOH_20", 164 },
++    { "GPIOH_21", 165 },
++    { "GPIOH_22", 166 },
++    { "GPIOH_23", 167 },
++    { "GPIOH_24", 168 },
++    { "GPIOH_25", 169 },
++    { "GPIOH_26", 170 },
++    { "GPIOH_27", 171 },
++    { "GPIOH_28", 172 },
++    { "GPIOH_29", 173 },
++    { "GPIOB_0", 192 },
++    { "GPIOB_1", 193 },
++    { "GPIOB_2", 194 },
++    { "GPIOB_3", 195 },
++    { "GPIOB_4", 196 },
++    { "GPIOB_5", 197 },
++    { "GPIOB_6", 198 },
++    { "GPIOB_7", 199 },
++    { "GPIOB_8", 200 },
++    { "GPIOB_9", 201 },
++    { "GPIOB_10", 202 },
++    { "GPIOB_11", 203 },
++    { "GPIOB_12", 204 },
++    { "GPIOB_13", 205 },
++    { "GPIOC_0", 224 },
++    { "GPIOC_1", 225 },
++    { "GPIOC_2", 226 },
++    { "GPIOC_3", 227 },
++    { "GPIOC_4", 228 },
++    { "GPIOC_5", 229 },
++    { "GPIOC_6", 230 },
++    { "GPIOC_7", 231 },
++    { "GPIOC_8", 232 },
++    { "GPIOC_9", 233 },
++    { "GPIOC_10", 234 },
++    { "GPIOP_0", 256 },
++    { "GPIOP_1", 257 },
++    { "GPIOP_2", 258 },
++    { "GPIOP_3", 259 },
++    { "GPIOP_4", 260 },
++    { "GPIOP_5", 261 },
++    { "GPIOP_6", 262 },
++    { "GPIOP_7", 263 },
++    { "GPIOP_8", 264 },
++    { "GPIOP_9", 265 },
++    { "GPIOW_0", 288 },
++    { "GPIOW_1", 289 },
++    { "GPIOW_2", 290 },
++    { "GPIOW_3", 291 },
++    { "GPIOW_4", 292 },
++    { "GPIOW_5", 293 },
++    { "GPIOW_6", 294 },
++    { "GPIOW_7", 295 },
++    { "GPIOW_8", 296 },
++    { "GPIOW_9", 297 },
++    { "GPIOW_10", 298 },
++    { "GPIOW_11", 299 },
++    { "GPIOW_12", 300 },
++    { "GPIOW_13", 301 },
++    { "GPIOW_14", 302 },
++    { "GPIOW_15", 303 },
++    { "GPIOW_16", 320 },
++    { "GPIOM_0", 352 },
++    { "GPIOM_1", 353 },
++    { "GPIOM_2", 354 },
++    { "GPIOM_3", 355 },
++    { "GPIOM_4", 356 },
++    { "GPIOM_5", 357 },
++    { "GPIOM_6", 358 },
++    { "GPIOM_7", 359 },
++    { "GPIOM_8", 360 },
++    { "GPIOM_9", 361 },
++    { "GPIOM_10", 362 },
++    { "GPIOM_11", 363 },
++    { "GPIOM_12", 364 },
++    { "GPIOM_13", 365 },
++    { "GPIOM_14", 366 },
++    { "GPIOM_15", 367 },
++    { "GPIOM_16", 368 },
++    { "GPIOM_17", 369 },
++    { "GPIOM_18", 370 },
++    { "GPIOM_19", 371 },
++    { "GPIOM_20", 372 },
++    { "GPIOM_21", 373 },
++    { "GPIOM_22", 374 },
++    { "GPIOM_23", 375 },
++    { "GPIOM_24", 376 },
++    { "GPIOM_25", 377 },
++    { "GPIOM_26", 378 },
++    { "GPIOM_27", 379 },
++    { "GPIOM_28", 380 },
++    { "GPIOM_29", 381 },
++  }},
++  /* soc t5w */
++  { MESON_CPU_MAJOR_ID_T5W, {
++    { "GPIOD_0", 0 },
++    { "GPIOD_1", 1 },
++    { "GPIOD_2", 2 },
++    { "GPIOD_3", 3 },
++    { "GPIOD_4", 4 },
++    { "GPIOD_5", 5 },
++    { "GPIOD_6", 6 },
++    { "GPIOD_7", 7 },
++    { "GPIOD_8", 8 },
++    { "GPIOD_9", 9 },
++    { "GPIOD_10", 10 },
++    { "GPIOH_0", 32 },
++    { "GPIOH_1", 33 },
++    { "GPIOH_2", 34 },
++    { "GPIOH_3", 35 },
++    { "GPIOH_4", 36 },
++    { "GPIOH_5", 37 },
++    { "GPIOH_6", 38 },
++    { "GPIOH_7", 39 },
++    { "GPIOH_8", 40 },
++    { "GPIOH_9", 41 },
++    { "GPIOH_10", 42 },
++    { "GPIOH_11", 43 },
++    { "GPIOH_12", 44 },
++    { "GPIOH_13", 45 },
++    { "GPIOH_14", 46 },
++    { "GPIOH_15", 47 },
++    { "GPIOH_16", 48 },
++    { "GPIOH_17", 49 },
++    { "GPIOH_18", 50 },
++    { "GPIOH_19", 51 },
++    { "GPIOH_20", 52 },
++    { "GPIOH_21", 53 },
++    { "GPIOH_22", 54 },
++    { "GPIOH_23", 55 },
++    { "GPIOB_0", 64 },
++    { "GPIOB_1", 65 },
++    { "GPIOB_2", 66 },
++    { "GPIOB_3", 67 },
++    { "GPIOB_4", 68 },
++    { "GPIOB_5", 69 },
++    { "GPIOB_6", 70 },
++    { "GPIOB_7", 71 },
++    { "GPIOB_8", 72 },
++    { "GPIOB_9", 73 },
++    { "GPIOB_10", 74 },
++    { "GPIOB_11", 75 },
++    { "GPIOB_12", 76 },
++    { "GPIOB_13", 77 },
++    { "GPIOZ_0", 96 },
++    { "GPIOZ_1", 97 },
++    { "GPIOZ_2", 98 },
++    { "GPIOZ_3", 99 },
++    { "GPIOZ_4", 100 },
++    { "GPIOZ_5", 101 },
++    { "GPIOZ_6", 102 },
++    { "GPIOZ_7", 103 },
++    { "GPIOZ_8", 128 },
++    { "GPIOZ_9", 129 },
++    { "GPIOZ_10", 130 },
++    { "GPIOZ_11", 131 },
++    { "GPIOZ_12", 132 },
++    { "GPIOZ_13", 133 },
++    { "GPIOZ_14", 134 },
++    { "GPIOZ_15", 135 },
++    { "GPIOZ_16", 136 },
++    { "GPIOZ_17", 137 },
++    { "GPIOZ_18", 138 },
++    { "GPIOZ_19", 139 },
++    { "GPIOW_0", 160 },
++    { "GPIOW_1", 161 },
++    { "GPIOW_2", 162 },
++    { "GPIOW_3", 163 },
++    { "GPIOW_4", 164 },
++    { "GPIOW_5", 165 },
++    { "GPIOW_6", 166 },
++    { "GPIOW_7", 167 },
++    { "GPIOW_8", 168 },
++    { "GPIOW_9", 169 },
++    { "GPIOW_10", 170 },
++    { "GPIOW_11", 171 },
++    { "GPIOW_12", 172 },
++    { "GPIOE_0", 192 },
++    { "GPIOE_1", 193 },
++    { "GPIOM_0", 224 },
++    { "GPIOM_1", 225 },
++    { "GPIOM_2", 226 },
++    { "GPIOM_3", 227 },
++    { "GPIOM_4", 228 },
++    { "GPIOM_5", 229 },
++    { "GPIOM_6", 230 },
++    { "GPIOM_7", 231 },
++    { "GPIOM_8", 232 },
++    { "GPIOM_9", 233 },
++    { "GPIOM_10", 234 },
++    { "GPIOM_11", 235 },
++    { "GPIOM_12", 236 },
++    { "GPIOM_13", 237 },
++    { "GPIOM_14", 238 },
++    { "GPIOM_15", 239 },
++    { "GPIOM_16", 240 },
++    { "GPIOM_17", 241 },
++    { "GPIOM_18", 242 },
++    { "GPIOM_19", 243 },
++    { "GPIOM_20", 244 },
++    { "GPIOM_21", 245 },
++    { "GPIOM_22", 246 },
++    { "GPIOM_23", 247 },
++    { "GPIOM_24", 248 },
++    { "GPIOM_25", 249 },
++    { "GPIOM_26", 250 },
++    { "GPIOM_27", 251 },
++    { "GPIOM_28", 252 },
++    { "GPIOM_29", 253 },
++    { "GPIOC_0", 256 },
++    { "GPIOC_1", 257 },
++    { "GPIOC_2", 258 },
++    { "GPIOC_3", 259 },
++    { "GPIOC_4", 260 },
++    { "GPIOC_5", 261 },
++    { "GPIOC_6", 262 },
++    { "GPIOC_7", 263 },
++    { "GPIOC_8", 288 },
++    { "GPIOC_9", 289 },
++    { "GPIOC_10", 290 },
++    { "GPIOC_11", 291 },
++    { "GPIOC_12", 292 },
++    { "GPIOC_13", 293 },
++    { "GPIOC_14", 294 },
++    { "GPIOC_15", 295 },
++    { "GPIOH_24", 320 },
++    { "GPIOH_25", 321 },
++  }},
++  /* soc txhd2 */
++  { MESON_CPU_MAJOR_ID_TXHD2, {
++    { "GPIOH_IRQ_NUM_BASE", 14 },
++    { "GPIOH_0", 32 },
++    { "GPIOH_1", 33 },
++    { "GPIOH_2", 34 },
++    { "GPIOH_3", 35 },
++    { "GPIOH_4", 36 },
++    { "GPIOH_5", 37 },
++    { "GPIOH_6", 38 },
++    { "GPIOH_7", 39 },
++    { "GPIOH_8", 40 },
++    { "GPIOH_9", 41 },
++    { "GPIOH_10", 42 },
++    { "GPIOH_11", 43 },
++    { "GPIOH_12", 44 },
++    { "GPIOH_13", 45 },
++    { "GPIOH_14", 46 },
++    { "GPIOH_15", 47 },
++    { "GPIOB_IRQ_NUM_BASE", 30 },
++    { "GPIOB_0", 64 },
++    { "GPIOB_1", 65 },
++    { "GPIOB_2", 66 },
++    { "GPIOB_3", 67 },
++    { "GPIOB_4", 68 },
++    { "GPIOB_5", 69 },
++    { "GPIOB_6", 70 },
++    { "GPIOB_7", 71 },
++    { "GPIOB_8", 72 },
++    { "GPIOB_9", 73 },
++    { "GPIOB_10", 74 },
++    { "GPIOB_11", 75 },
++    { "GPIOB_12", 76 },
++    { "GPIOZ_IRQ_NUM_BASE", 43 },
++    { "GPIOZ_0", 96 },
++    { "GPIOZ_1", 97 },
++    { "GPIOZ_2", 98 },
++    { "GPIOZ_3", 99 },
++    { "GPIOZ_4", 100 },
++    { "GPIOZ_5", 101 },
++    { "GPIOZ_6", 102 },
++    { "GPIOZ_7", 103 },
++    { "GPIOW_IRQ_NUM_BASE", 51 },
++    { "GPIOW_0", 128 },
++    { "GPIOW_1", 129 },
++    { "GPIOW_2", 130 },
++    { "GPIOW_3", 131 },
++    { "GPIOW_4", 132 },
++    { "GPIOW_5", 133 },
++    { "GPIOW_6", 134 },
++    { "GPIOW_7", 135 },
++    { "GPIOC_IRQ_NUM_BASE", 59 },
++    { "GPIOC_0", 160 },
++    { "GPIOC_1", 161 },
++    { "GPIOC_2", 162 },
++    { "GPIOC_3", 163 },
++    { "GPIOC_4", 164 },
++    { "GPIOC_5", 165 },
++    { "GPIOC_6", 166 },
++    { "GPIOC_7", 167 },
++    { "GPIOC_8", 168 },
++    { "GPIOC_9", 169 },
++    { "GPIOC_10", 170 },
++  }},
++};

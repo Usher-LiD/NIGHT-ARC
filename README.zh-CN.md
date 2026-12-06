@@ -6,6 +6,8 @@ NIGHT ARC 把第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入用作家�
 
 ![推荐接线：播放器到功放，功放到 Cube HDMI IN，Cube HDMI OUT 到显示设备。图中附英文。](docs/wiring.png)
 
+**下载状态**　GitHub 目前提供项目源码。可用 Rufus 写入的整盘镜像仍待核实第三方组件的分发许可。[Candidate-03 核对记录](docs/CANDIDATE-03.md)
+
 ## Candidate-03 的实测范围
 
 | Cube 的 HDMI IN 实际收到 | 可用路径 |
