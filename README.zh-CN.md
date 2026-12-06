@@ -6,7 +6,7 @@ NIGHT ARC 把第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入用作家�
 
 ![推荐接线：播放器到功放，功放到 Cube HDMI IN，Cube HDMI OUT 到显示设备。图中附英文。](docs/wiring.png)
 
-**下载状态**　GitHub 目前提供项目源码。可用 Rufus 写入的整盘镜像仍待核实第三方组件的分发许可。[Candidate-03 核对记录](docs/CANDIDATE-03.md)
+**Windows 下载**　解压 [Candidate-03 一键制镜工具](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-03-windows-builder)，双击 **Build.cmd**。工具会从 CoreELEC 官方下载原盘并校验，在本地生成供 Rufus 写入的 IMG。[中文制镜说明](tools/image-builder/README.zh-CN.md)
 
 ## Candidate-03 的实测范围
 
@@ -28,7 +28,7 @@ NIGHT ARC 把第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入用作家�
 ## 推荐使用方式
 
 1. 使用已具备 USB 启动条件的第三代 Cube。先按 [XDA 刷机原帖](https://xdaforums.com/t/usb-emmc-bootable-os-coreelec-22-beta2-for-firetv-3nd-gen-cube-gazelle.4800618/) 核对机型、固件和 USB 启动条件。[CoreELEC 硬件帖](https://discourse.coreelec.org/t/firetv-3rd-gen-cube-soc-t7-pop1-g-a311d2-variant/59617) 也可核对机型及原帖出处。本项目实测采用 U 盘启动。
-2. 如果已持有对应镜像，请先比对 [SHA-256](checksums/NAC-20261206-Candidate-03.img.sha256)。用 [Rufus](https://rufus.ie/zh/) 将整盘 `.img` 写入备用 U 盘。写入会清除目标盘，请核对盘符和容量。镜像的公开分发状态见[开发与许可说明](docs/DEVELOPMENT.md)。
+2. 生成公开版 IMG 后，请比对[公开制镜版 SHA-256](checksums/NIGHT-ARC-Candidate-03-public-no-dovi.img.sha256)。用 [Rufus](https://rufus.ie/zh/) 将整盘 `.img` 写入备用 U 盘。写入会清除目标盘，请核对盘符和容量。镜像的公开分发状态见[开发与许可说明](docs/DEVELOPMENT.md)。
 3. 推荐接线为 **播放器 → 功放 → Cube HDMI IN；Cube HDMI OUT → 投影或电视**。排查问题可先让播放器直连 Cube。首次使用有线 DHCP 最方便；在同一可信局域网内，浏览器直接输入 OSD 显示的 IP。网页使用 HTTP 默认 80 端口，无访问码。
 4. 先确认原生直通正常，再播放熟悉的 4K24 HDR 片段，进入「画面处理」，待「逐帧映射」可用后按确定。在广色域设备上核对输出是否变为 **SDR / BT.2020**。比较曲线时固定在同一帧、关闭外部播放器的暂停变暗，保持显示设备设置一致。幕面亮度峰值和黑位优先填实测值。
 5. 初次使用让 EDID 注入保持关闭。注入只改变向播放器声明的接收能力，逐帧映射由独立开关控制。热插拔后无画面时，先在网页上标记故障，再试「重新握手」。

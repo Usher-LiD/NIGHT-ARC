@@ -1,0 +1,59 @@
+[
+  {
+    "url": "https://repo.msys2.org/msys/x86_64/gcc-libs-16.2.0-1-x86_64.pkg.tar.zst",
+    "sha256": "50e1bbbb1b4186ba1ed8c08cdbb5c0a8c2343e4b5747bace24273e26fb148471",
+    "members": [
+      "usr/bin/msys-gcc_s-seh-1.dll"
+    ]
+  },
+  {
+    "url": "https://repo.msys2.org/msys/x86_64/liblz4-1.11.1-1-x86_64.pkg.tar.zst",
+    "sha256": "b35db1392281429746698daaee05934d3eaa437a585f723b1723bca409189742",
+    "members": [
+      "usr/bin/msys-lz4-1.dll"
+    ]
+  },
+  {
+    "url": "https://repo.msys2.org/msys/x86_64/liblzma-5.8.5-1-x86_64.pkg.tar.zst",
+    "sha256": "943413b5329ec4d3e18a936f13ca0d88c06e30f1177bf5d9007cdd396d169d98",
+    "members": [
+      "usr/bin/msys-lzma-5.dll"
+    ]
+  },
+  {
+    "url": "https://repo.msys2.org/msys/x86_64/liblzo2-2.10-3-x86_64.pkg.tar.zst",
+    "sha256": "5881251a3b73ebf7a6b2491e092bafbd62a44925d538d69d0776903d26119794",
+    "members": [
+      "usr/bin/msys-lzo2-2.dll"
+    ]
+  },
+  {
+    "url": "https://repo.msys2.org/msys/x86_64/libzstd-1.6.0-1-x86_64.pkg.tar.zst",
+    "sha256": "a07c65034dccb9a3d6ce86910b540ce90e68c1f4d66a07258ea72b9409b520c6",
+    "members": [
+      "usr/bin/msys-zstd-1.dll"
+    ]
+  },
+  {
+    "url": "https://repo.msys2.org/msys/x86_64/msys2-runtime-3.6.12-1-x86_64.pkg.tar.zst",
+    "sha256": "c0dbaa624e29be6d08cf5c65609dca6c749431109e4572bf446a3ca9b4c4fd7c",
+    "members": [
+      "usr/bin/msys-2.0.dll"
+    ]
+  },
+  {
+    "url": "https://repo.msys2.org/msys/x86_64/squashfs-tools-4.7.5-1-x86_64.pkg.tar.zst",
+    "sha256": "e80c0303eb74d95318e3fdbe084403ead2d7141aee31c744ca24bb24a0f61fc7",
+    "members": [
+      "usr/bin/mksquashfs.exe",
+      "usr/bin/unsquashfs.exe"
+    ]
+  },
+  {
+    "url": "https://repo.msys2.org/msys/x86_64/zlib-1.4-1-x86_64.pkg.tar.zst",
+    "sha256": "bafd3abf8b773ec28b6571d465a53a4e7afed4824cc1eec52f3bfbd6fa556ab9",
+    "members": [
+      "usr/bin/msys-z.dll"
+    ]
+  }
+]

@@ -51,9 +51,9 @@ Candidate-03 was tested with a `dovi.ko` on the boot partition. Its embedded lic
 
 实测原盘的启动分区含 `dovi.ko`，内部许可证标记为 `AML`。镜像内加载器会依次尝试以上三个位置，然后尝试设备固件。自行合法取得与三代 Cube 和此内核匹配的模块时，放在 U 盘启动分区根目录即对应 `/flash/dovi.ko`。三代设备准备与 USB 刷写见原帖；本项目不托管模块，也尚未完成去模块的 TV-LED／LLDV 对照实测。[XDA original USB installation thread / XDA 刷机原帖](https://xdaforums.com/t/usb-emmc-bootable-os-coreelec-22-beta2-for-firetv-3nd-gen-cube-gazelle.4800618/)
 
-The source preview and original image checksum are public. Public binary distribution is pending a matching source inventory for the entire image and review of separate firmware, recovery-image and Mali userspace distribution terms. The original SHA-256 applies to the previously tested USB disk only.
+The [Windows builder](../tools/image-builder/README.md) obtains the official base on the user’s PC and reconstructs the public USB disk. The source preview and original image checksum are public. Public binary distribution is pending a matching source inventory for the entire image and review of separate firmware, recovery-image and Mali userspace distribution terms. The original SHA-256 applies to the previously tested USB disk only.
 
-源码预览及原盘校验值可公开取得。公开可刷镜像前，仍需对齐整盘所含组件的对应源码，并核实固件、恢复镜像和 Mali 用户态库各自的再分发条件。原盘校验值只适用于此前已验证的那份整盘文件。
+[Windows 制镜工具](../tools/image-builder/README.zh-CN.md) 在用户电脑上读取官方原盘，生成公开版 USB 镜像。源码及历史原盘校验值可公开取得。公开可刷镜像前，仍需对齐整盘所含组件的对应源码，并核实固件、恢复镜像和 Mali 用户态库各自的再分发条件。原盘校验值只适用于此前已验证的那份整盘文件。
 
 ## Licensing / 许可证
 

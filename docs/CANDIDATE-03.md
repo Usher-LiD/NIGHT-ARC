@@ -1,8 +1,14 @@
 # Candidate-03 release audit / 镜像核对记录
 
-GitHub provides the source update. The USB disk without `dovi.ko` has been assembled locally. The redistribution terms of several binaries and the whole-image source inventory are still open. Only the original disk has a hardware boot record. The two disk checksums are distinct. [Original disk](../checksums/NAC-20261206-Candidate-03.img.sha256) · [Disk without the module](../checksums/NAC-20261206-Candidate-03-no-dovi.img.sha256)
+The [Windows builder](../tools/image-builder/README.md) generates a separate public image locally. Its hardware-independent checks and [public checksum](../checksums/NIGHT-ARC-Candidate-03-public-no-dovi.img.sha256) apply to the serial-sanitized build. The remaining notes describe the original disks. GitHub provides the source update. The USB disk without `dovi.ko` has been assembled locally. The redistribution terms of several binaries and the whole-image source inventory are still open. Only the original disk has a hardware boot record. The two disk checksums are distinct. [Original disk](../checksums/NAC-20261206-Candidate-03.img.sha256) · [Disk without the module](../checksums/NAC-20261206-Candidate-03-no-dovi.img.sha256)
 
-去掉 `dovi.ko` 的 Rufus 镜像已在本地生成。启动分区的文件、长文件名记录和原数据簇均已清理，两张 FAT 表一致，第二分区与原盘完全相同。去模块版尚未独立上机验证。GitHub 先提供已核验的源码，整盘分发仍有下述第三方许可和源码清单问题。
+[Windows 制镜工具](../tools/image-builder/README.zh-CN.md) 在用户电脑上生成已清除 EDID 设备序列号的公开盘，使用独立的校验值。以下两份历史校验值用于核对原盘和内部去模块盘。去掉 `dovi.ko` 的 Rufus 镜像已在本地生成。启动分区的文件、长文件名记录和原数据簇均已清理，两张 FAT 表一致，第二分区与原盘完全相同。去模块版尚未独立上机验证。GitHub 先提供已核验的源码，整盘分发仍有下述第三方许可和源码清单问题。
+
+## Public Windows build verification / Windows 公开制镜验证
+
+Two clean-cache builds on x64 Windows produced the same 1,619,001,344-byte image. The second run used the unpacked public ZIP in a folder with Chinese characters. Both runs verified the official compressed and raw disk, the reconstructed kernel, SYSTEM and the final disk. Independent checks found identical FAT copies and a clean storage filesystem (`e2fsck -fn`, exit 0). The only changes from the internal module-free disk occupy three storage blocks for the two sanitized EDID files and their checksum list. This public disk has yet to be cold-booted on a fresh USB drive.
+
+在 64 位 Windows 两次从空缓存制镜，第二次在中文目录中运行完整发行包，两次生成的 IMG 哈希相同。核验覆盖官方下载、解压后的原盘、重建的内核、SYSTEM 和最终整盘。独立检查确认两张 FAT 一致，存储分区通过只读文件系统检查。公开盘与内部去模块盘仅有三个存储块不同，对应两个已去除序列号的 EDID 样本及其校验清单。新刷公开盘的冷启动仍待上机验证。
 
 ## Controller builds / 控制器重建
 

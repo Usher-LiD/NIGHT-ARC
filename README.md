@@ -6,7 +6,7 @@ NIGHT ARC turns the HDMI input of a third-generation Amazon Fire TV Cube (gazell
 
 ![A player feeds the AVR; video passes through the Cube to the display while the AVR handles audio. English and Chinese wiring diagram.](docs/wiring.png)
 
-**Download status.** GitHub currently offers the project source. The Rufus disk image is awaiting verification of third-party redistribution terms. [Candidate-03 release audit](docs/CANDIDATE-03.md)
+**Windows download.** Extract the [Candidate-03 Windows builder](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-03-windows-builder) and double-click **Build.cmd**. It downloads the official CoreELEC base, verifies it, and produces the Rufus image locally. [Step-by-step instructions](tools/image-builder/README.md)
 
 ## What Candidate-03 does
 
@@ -28,7 +28,7 @@ The 4K movie path uses libplacebo scene statistics and an 81³ lookup table. The
 ## Recommended first run
 
 1. Use a third-generation Cube prepared for USB boot. Check firmware eligibility and the device-specific USB instructions in the [original XDA guide](https://xdaforums.com/t/usb-emmc-bootable-os-coreelec-22-beta2-for-firetv-3nd-gen-cube-gazelle.4800618/). The [CoreELEC hardware thread](https://discourse.coreelec.org/t/firetv-3rd-gen-cube-soc-t7-pop1-g-a311d2-variant/59617) also identifies the board and links the guide. This project tested USB boot.
-2. If you have the verified image, compare its SHA-256 with the [published checksum](checksums/NAC-20261206-Candidate-03.img.sha256). Write the whole `.img` to a spare USB drive with [Rufus](https://rufus.ie/). Check the destination carefully; writing the image erases that drive. The status of binary distribution is documented in [Development and licenses](docs/DEVELOPMENT.md).
+2. Build the public image and compare its SHA-256 with the [public builder checksum](checksums/NIGHT-ARC-Candidate-03-public-no-dovi.img.sha256). Write the whole `.img` to a spare USB drive with [Rufus](https://rufus.ie/). Check the destination carefully; writing the image erases that drive. The status of binary distribution is documented in [Development and licenses](docs/DEVELOPMENT.md).
 3. Connect the player's HDMI output to the AVR, the AVR's display output to **Cube HDMI IN**, and **Cube HDMI OUT** to the projector or TV. For diagnosis, connect the player straight to the Cube. Ethernet with DHCP is the easiest first connection. Open the IP shown on the OSD in a browser on your trusted LAN. The console uses HTTP on port 80 without an access code.
 4. Start with native video. Play a familiar 4K24 HDR scene, open **Picture Processing**, then select frame-by-frame mapping once it becomes available. On a wide-gamut display check for **SDR / BT.2020** on output. For a curve comparison, keep the same frame and screen settings; disable dim-on-pause on the external player. Set screen peak luminance and black level to measured values when available.
 5. Leave EDID injection off initially. Enabling it changes what the **player is told it may send**. The mapping control determines what the Cube does with the incoming signal. For a failed hot-plug, mark the incident in the console first, then try the HDMI re-handshake action.
