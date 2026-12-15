@@ -278,7 +278,8 @@ class Overlay(Settings):
              ("HDMI 输出",[value("HDMI 输出"),value("输出格式"),"色域  "+value("输出色域")])),
             (("EDID",[value("EDID"),"显示设备声明  "+value("显示设备声明"),
                           "输入口声明  "+value("输入口声明"),"手动注入  "+value("手动注入")]),
-             ("画面处理",["当前处理  "+value("画面处理")]+
+             ("画面处理",["当前处理  "+value("画面处理"),
+                          "建议前端音频延迟  "+value("建议前端音频延迟")]+
                          [k+"  "+value(k) for k in ("幕面亮度峰值","幕面黑位亮度") if k in values]))]
         groups=[[(tr(title),[tr(line) for line in lines]) for title,lines in row] for row in groups]
         font=self.font[16]
@@ -340,8 +341,10 @@ class Overlay(Settings):
             if self.in_list and self.rows and self.rows[self.index][0]=="映射输出色域" and hint in ("","操作完成"):
                 hint="下次进片时生效"
             if self.in_list and self.rows and self.rows[self.index][2]=="cec-lipsync" and hint in ("","操作完成"):
-                from backend import cec_lipsync_status
-                hint=cec_lipsync_status()
+                from backend import cec_lipsync_status, suggested_audio_delay_text
+                hint=f"{cec_lipsync_status()} · 建议前端音频延迟 {suggested_audio_delay_text()}"
+            if self.in_list and self.rows and self.rows[self.index][2]=="bluray-1080p-hdr-compat" and hint in ("","操作完成"):
+                hint="非 4K 设备开启 HDR/DV 时追加 2160p24"
             if self.in_list and self.rows and self.rows[self.index][0] in ("EDID 注入 HDR10","EDID 注入 HDR10+") and hint in ("","操作完成"):
                 hint="HDR10+ 注入包含基础 HDR10"
             text(20,294,hint,16,"#97dbff",limit=pane-40)

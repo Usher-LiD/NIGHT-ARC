@@ -1,5 +1,6 @@
 """NIGHT ARC settings backends. Commands run directly on the appliance."""
 from pathlib import Path
+import json
 import os
 import re
 import select
@@ -11,6 +12,22 @@ import struct
 from decimal import Decimal, InvalidOperation
 
 CONFIG_DIR = Path("/storage/.config/night-arc")
+LIPSYNC_STATUS = Path("/run/nac-lipsync.json")
+
+
+def bluray_1080p_hdr_compat_enabled():
+    return (CONFIG_DIR / "bluray-1080p-hdr-compat").is_file()
+
+
+def set_bluray_1080p_hdr_compat(enabled):
+    if type(enabled) is not bool:
+        raise ValueError("无效开关")
+    flag = CONFIG_DIR / "bluray-1080p-hdr-compat"
+    if enabled:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        flag.touch()
+    else:
+        flag.unlink(missing_ok=True)
 
 
 def cec_lipsync_enabled():
@@ -305,6 +322,82 @@ def sink_capabilities(edid):
                 if data[1]&0x80: caps.add("BT.2020 RGB")
     return caps
 
+
+def parse_sink_edid(edid):
+    import dv_edid
+    return dv_edid.parse_sink_edid(edid)
+
+
+def _edid_override_active():
+    try:
+        import dv_edid
+        state = dv_edid.read_state() or {}
+    except (OSError, ValueError, ImportError):
+        return False
+    return state.get("phase") == "on" and (
+        state.get("profile", "off") != "off"
+        or bool(state.get("hdr10"))
+        or bool(state.get("hdr10plus"))
+    )
+
+
+def lipsync_delay_summary():
+    """Return Cube, sink, and recommended player audio delay (ms) for no-AVR setups."""
+    route = display_route()
+    mapped_active = route == "81³ 映射"
+    live = False
+    cube_ms = None
+    sink_ms = None
+    cec_reported_ms = None
+
+    try:
+        raw = json.loads(LIPSYNC_STATUS.read_text())
+    except (OSError, ValueError):
+        raw = None
+
+    if isinstance(raw, dict) and isinstance(raw.get("cube_latency_ms"), (int, float)):
+        live_route = raw.get("route") or ""
+        route_consistent = (
+            not raw.get("live")
+            or (mapped_active and live_route.startswith("mapped-"))
+            or (route == "原生直通" and live_route.startswith("native-"))
+            or route not in ("81³ 映射", "原生直通")
+        )
+        if raw.get("live") and route_consistent:
+            live = True
+            cube_ms = round(raw["cube_latency_ms"])
+            if raw.get("sink_latency_ms") is not None:
+                sink_ms = round(raw["sink_latency_ms"])
+            cec_reported_ms = raw.get("cec_reported_ms")
+        elif raw.get("sink_latency_ms") is not None:
+            sink_ms = round(raw["sink_latency_ms"])
+
+    if cube_ms is None:
+        cube_ms = 175 if (mapped_active or mapping_requested() or _edid_override_active()) else 60
+
+    if sink_ms is None:
+        try:
+            sink_ms = parse_sink_edid(downstream_edid())["video_latency_ms"]
+        except (OSError, ValueError, ImportError):
+            sink_ms = None
+
+    sink_declared = sink_ms is not None
+    total_ms = cube_ms + (sink_ms or 0)
+    sink_label = str(sink_ms) if sink_declared else "未声明"
+    return {
+        "cube_latency_ms": cube_ms,
+        "sink_latency_ms": sink_ms,
+        "sink_declared": sink_declared,
+        "recommended_player_delay_ms": total_ms,
+        "cec_reported_ms": cec_reported_ms,
+        "live": live,
+        "text": f"{total_ms} ms (NAC {cube_ms} + 显示 {sink_label})",
+    }
+
+
+def suggested_audio_delay_text():
+    return lipsync_delay_summary()["text"]
+
 def downstream_edid():
     connector=Path("/sys/class/drm/card0-HDMI-A-1")
     tx=Path("/sys/class/amhdmitx/amhdmitx0")
@@ -461,6 +554,82 @@ def upstream_caps(sink):
         pass
     _upstream_cache=(key,now+(60 if caps is not None else 5),caps)
     return caps
+
+
+def parse_sink_edid(edid):
+    import dv_edid
+    return dv_edid.parse_sink_edid(edid)
+
+
+def _edid_override_active():
+    try:
+        import dv_edid
+        state = dv_edid.read_state() or {}
+    except (OSError, ValueError, ImportError):
+        return False
+    return state.get("phase") == "on" and (
+        state.get("profile", "off") != "off"
+        or bool(state.get("hdr10"))
+        or bool(state.get("hdr10plus"))
+    )
+
+
+def lipsync_delay_summary():
+    """Return Cube, sink, and recommended player audio delay (ms) for no-AVR setups."""
+    route = display_route()
+    mapped_active = route == "81³ 映射"
+    live = False
+    cube_ms = None
+    sink_ms = None
+    cec_reported_ms = None
+
+    try:
+        raw = json.loads(LIPSYNC_STATUS.read_text())
+    except (OSError, ValueError):
+        raw = None
+
+    if isinstance(raw, dict) and isinstance(raw.get("cube_latency_ms"), (int, float)):
+        live_route = raw.get("route") or ""
+        route_consistent = (
+            not raw.get("live")
+            or (mapped_active and live_route.startswith("mapped-"))
+            or (route == "原生直通" and live_route.startswith("native-"))
+            or route not in ("81³ 映射", "原生直通")
+        )
+        if raw.get("live") and route_consistent:
+            live = True
+            cube_ms = round(raw["cube_latency_ms"])
+            if raw.get("sink_latency_ms") is not None:
+                sink_ms = round(raw["sink_latency_ms"])
+            cec_reported_ms = raw.get("cec_reported_ms")
+        elif raw.get("sink_latency_ms") is not None:
+            sink_ms = round(raw["sink_latency_ms"])
+
+    if cube_ms is None:
+        cube_ms = 175 if (mapped_active or mapping_requested() or _edid_override_active()) else 60
+
+    if sink_ms is None:
+        try:
+            sink_ms = parse_sink_edid(downstream_edid())["video_latency_ms"]
+        except (OSError, ValueError, ImportError):
+            sink_ms = None
+
+    sink_declared = sink_ms is not None
+    total_ms = cube_ms + (sink_ms or 0)
+    sink_label = str(sink_ms) if sink_declared else "未声明"
+    return {
+        "cube_latency_ms": cube_ms,
+        "sink_latency_ms": sink_ms,
+        "sink_declared": sink_declared,
+        "recommended_player_delay_ms": total_ms,
+        "cec_reported_ms": cec_reported_ms,
+        "live": live,
+        "text": f"{total_ms} ms (NAC {cube_ms} + 显示 {sink_label})",
+    }
+
+
+def suggested_audio_delay_text():
+    return lipsync_delay_summary()["text"]
 
 def display_model(edid):
     for pos in range(54,126,18):

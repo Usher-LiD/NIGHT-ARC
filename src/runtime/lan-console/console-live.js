@@ -135,6 +135,14 @@ function drawEdidTest(test){
   label('dvEdidState',phase==='on'?(active==='ll422'?'已开启 · 峰值约 9,434 nit · 两档 EDID 已回读':'旧测试档已开启，请先恢复原 EDID'):phase==='recover'?'有未完成的切换，请恢复原设置':phase==='off'?reason[test.manual422]||reason.unknown:'等待设备');
   el('dvRx').hidden=!test?.rx;
   if(test?.rx)el('dvRx').textContent=tr('HDMI IN 实收')+' · '+tr(test.rx);
+  if(typeof test?.bluray1080pHdrCompat==='boolean'){
+    const compat=test.bluray1080pHdrCompat;
+    el('bdHdrCompat').disabled=false;
+    el('bdHdrCompat').setAttribute('aria-checked',String(compat));
+    label('bdHdrCompat',compat?'开启':'关闭');
+  }else if(!test){
+    el('bdHdrCompat').disabled=true;
+  }
 }
 function temperature(value){
   return Number.isFinite(value)?value+'°C':'—';
@@ -156,6 +164,12 @@ function draw(){
   const s=state, sig=s.signal;label('inTiming',sig['HDMI 输入']);label('outTiming',sig['HDMI 输出']);
   el('cecLipSync').checked=s.cecLipSync===true;el('cecLipSync').disabled=typeof s.cecLipSync!=='boolean';
   label('cecLipSyncStatus',s.cecLipSyncStatus);
+  const delayText=s.lipsyncDelay?.text||'—';
+  label('statusDelay',delayText);label('pictureDelay',delayText);
+  const compat=s.bluray1080pHdrCompat;
+  el('bdHdrCompat').disabled=typeof compat!=='boolean';
+  el('bdHdrCompat').setAttribute('aria-checked',String(compat===true));
+  label('bdHdrCompat',compat===true?'开启':'关闭');
   el('tvOsd').checked=s.panelVisible===true;el('tvOsd').disabled=typeof s.panelVisible!=='boolean';
   drawEdidTest(s.dvEdid);
   label('inFormat',[sig['输入格式'],sig['输入色域']].filter(Boolean).join(' · '));label('outFormat',[sig['输出格式'],sig['输出色域']].filter(Boolean).join(' · '));
@@ -195,6 +209,7 @@ el('map').onclick=()=>action('mapping',true);el('bypass').onclick=()=>action('ma
 el('cecLipSync').onchange=()=>action('cec-lipsync',el('cecLipSync').checked);
 el('hdmiReset').onclick=()=>ask('重新握手？','画面会短暂中断。保留现有注入和网络设置。',()=>action('hdmi-rehandshake',true));
 for(const key of ['hdr10','hdr10plus'])el(key).onclick=()=>action(key,el(key).getAttribute('aria-checked')!=='true');
+el('bdHdrCompat').onclick=()=>action('bluray-1080p-hdr-compat',el('bdHdrCompat').getAttribute('aria-checked')!=='true');
 for(const b of edidControls)b.onclick=()=>{
   const mode=b.dataset.edid, restore=mode==='off'||(mode==='ll422'&&b.getAttribute('aria-pressed')==='true');
   if(mode==='off'){

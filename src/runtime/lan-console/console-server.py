@@ -122,6 +122,8 @@ def edid_test_status():
         test[kind]={"enabled":bool(journal.get(kind)),
                     "capability":"unknown" if caps is None or test["phase"]=="recover"
                     else "native" if cap in caps else "available"}
+    if hasattr(backend,"bluray_1080p_hdr_compat_enabled"):
+        test["bluray1080pHdrCompat"]=backend.bluray_1080p_hdr_compat_enabled()
     if test["phase"]=="off":
         try:
             sink=backend.downstream_edid()
@@ -181,6 +183,8 @@ def snapshot():
     return dict(language=ui_language.language(), diagnosticsRecording=field_log.recording(), usage=resources.sample(), lan=ui_status.network_status(), signal=signal, edid=edid, route=route, ready=attached and backend.mapping_available(),
                 panelVisible=ui_status.panel_visible(), cecLipSync=backend.cec_lipsync_enabled(),
                 cecLipSyncStatus=backend.cec_lipsync_status(),
+                lipsyncDelay=backend.lipsync_delay_summary(),
+                bluray1080pHdrCompat=backend.bluray_1080p_hdr_compat_enabled(),
                 dvEdidTest=test["phase"], dvEdid=test,
                 requested=backend.mapping_requested(), screen=screen.name if screen else None,
                 values=values, options=OPTIONS, curveKey=curve_key, release=RELEASE.name)
@@ -233,6 +237,20 @@ def rehandshake():
     return {"ok":True, "message":message}
 
 
+def _refresh_upstream_edid():
+    global _manual_edid_cache
+    try:
+        sink = backend.downstream_edid()
+    except (OSError, ValueError):
+        return
+    if isinstance(sink, (bytes, bytearray)):
+        try:
+            dv_edid.update_override("follow", None, backend.downstream_edid)
+        finally:
+            backend._upstream_cache = (None, 0, None)
+            _manual_edid_cache = (None, 0, "unknown")
+
+
 def apply(data):
     global _manual_edid_cache
     name=data.get("action")
@@ -240,7 +258,21 @@ def apply(data):
     if name=="language":
         ui_language.set_language(value)
     elif name=="cec-lipsync":
+        previous=backend.cec_lipsync_enabled()
         backend.set_cec_lipsync(value)
+        try:
+            _refresh_upstream_edid()
+        except Exception:
+            backend.set_cec_lipsync(previous)
+            raise
+    elif name=="bluray-1080p-hdr-compat":
+        previous=backend.bluray_1080p_hdr_compat_enabled()
+        backend.set_bluray_1080p_hdr_compat(value)
+        try:
+            _refresh_upstream_edid()
+        except Exception:
+            backend.set_bluray_1080p_hdr_compat(previous)
+            raise
     elif name=="panel-visible":
         if not isinstance(value,bool): raise ValueError("无效开关")
         ui_status.set_panel_visible(value)
@@ -372,7 +404,7 @@ class Handler(BaseHTTPRequestHandler):
                     result=resources.sample()
                 elif method=="GET" and self.path=="/api/dv-edid":
                     result=edid_test_status()
-                elif method=="POST" and data.get("action") in ("dv-edid-test","hdr10","hdr10plus","restore-edid"):
+                elif method=="POST" and data.get("action") in ("dv-edid-test","hdr10","hdr10plus","restore-edid","bluray-1080p-hdr-compat"):
                     result=apply(data)
                 else:
                     active_release()

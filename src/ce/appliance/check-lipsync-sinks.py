@@ -3,15 +3,40 @@ from pathlib import Path
 import os
 import runpy
 import socket
+import sys
 import time
 import unittest
 
 
 HERE = Path(__file__).resolve().parent
-controller = runpy.run_path(str(HERE / "nac-lipsync.py"))
+SCRIPT = HERE / "nac-lipsync.py"
+if not SCRIPT.exists():
+    SCRIPT = HERE.parent.parent / "runtime/nac-lipsync.py"
+if str(SCRIPT.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT.parent))
+controller = runpy.run_path(str(SCRIPT))
 sink_latency = controller["sink_latency"]
 target_ms = controller["target_ms"]
-PHILIPS = (HERE.parent / "edid-candidate/sink-27M2N6800ML.bin").read_bytes()
+requested_for = controller["requested_for"]
+latency_breakdown = controller["latency_breakdown"]
+
+
+def _fallback_edid():
+    base = bytearray(128)
+    base[:8] = bytes.fromhex("00ffffffffffff00")
+    base[18:21] = bytes((1, 3, 0x80))
+    base[126] = 1
+    base[127] = -sum(base[:127]) % 256
+    cta = bytearray(128)
+    vsdb = bytes.fromhex("67 03 0c 00 10 00 b8 3c")
+    cta[:4] = bytes((2, 3, 4 + len(vsdb), 0x30))
+    cta[4:4 + len(vsdb)] = vsdb
+    cta[127] = -sum(cta[:127]) % 256
+    return bytes(base + cta)
+
+
+PHILIPS_PATH = HERE.parent / "edid-candidate/sink-27M2N6800ML.bin"
+PHILIPS = PHILIPS_PATH.read_bytes() if PHILIPS_PATH.exists() else _fallback_edid()
 
 
 def example_sink(progressive, interlaced=None):
@@ -96,6 +121,52 @@ class SinkChange(unittest.TestCase):
             self.assertEqual(peer.recv(16), bytes.fromhex("ff a8 21 00 47 00"))
             bus.poll(output._replace(sink="other-display"))
             self.assertIsNone(bus.display_ms)
+
+    def test_a7_root_and_parameterless_queries(self):
+        self.assertTrue(requested_for(bytes.fromhex("5f a7 21 00"), 0x2100))
+        self.assertTrue(requested_for(bytes.fromhex("5f a7 00 00"), 0x2100))
+        self.assertTrue(requested_for(bytes.fromhex("5f a7"), 0x2100))
+        self.assertFalse(requested_for(bytes.fromhex("5f a7 11 00"), 0x2100))
+        self.assertFalse(requested_for(bytes.fromhex("50 a7 00 00"), 0x2100))
+
+        output = controller["Output"]("display", 0x2100, "3840x2160p24hz", "SDR", "BT.2020", "12-bit", 50)
+        bus = controller["CecBus"]()
+        wire, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with wire, peer:
+            bus.fd = os.dup(wire.fileno())
+            self.addCleanup(bus.close)
+            bus.last_check = time.monotonic()
+            self.assertTrue(bus.poll(output))
+            self.assertEqual(peer.recv(16), bytes.fromhex("ff a7 00 00"))
+            reporter = controller["Reporter"](bus.send)
+            info = latency_breakdown({}, output, "mapped-ll422", 175, False, bus.display_ms)
+            self.assertEqual(info["cube_latency_ms"], 175)
+            self.assertEqual(info["sink_latency_ms"], 50)
+            self.assertEqual(info["recommended_player_delay_ms"], 225)
+            reporter.update(output, info["target_ms"])
+            expected_reply = peer.recv(16)
+            self.assertEqual(expected_reply[:4], bytes.fromhex("ff a8 21 00"))
+
+            # Yamaha/Sony/Pioneer/Onkyo root query (0.0.0.0)
+            peer.send(bytes.fromhex("5f a7 00 00"))
+            bus.poll(output)
+            self.assertTrue(bus.requested)
+            self.assertIsNotNone(reporter.update(output, info["target_ms"], bus.requested))
+            self.assertEqual(peer.recv(16), expected_reply)
+            bus.requested = False
+
+            # Parameterless 0xA7 query
+            peer.send(bytes.fromhex("5f a7"))
+            bus.poll(output)
+            self.assertTrue(bus.requested)
+            self.assertIsNotNone(reporter.update(output, info["target_ms"], bus.requested))
+            self.assertEqual(peer.recv(16), expected_reply)
+            bus.requested = False
+
+            # Query addressed to another physical address must be ignored
+            peer.send(bytes.fromhex("5f a7 11 00"))
+            bus.poll(output)
+            self.assertFalse(bus.requested)
 
 
 if __name__ == "__main__":

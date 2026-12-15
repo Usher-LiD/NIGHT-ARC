@@ -258,5 +258,11 @@
   "画面会短暂中断。保留现有注入和网络设置。": "Video will be interrupted briefly. EDID overrides and network settings are retained.",
   "等待显示设备 EDID，前台将自动重试": "Waiting for the display EDID. The video service will retry automatically.",
   "已重读 EDID 并通知播放器重新握手": "Display EDID read. The player has been asked to reconnect.",
-  "HDMI 正在重新握手": "HDMI reconnection in progress"
+  "HDMI 正在重新握手": "HDMI reconnection in progress",
+  "碟机 1080p HDR 兼容": "BD 1080p HDR Compat",
+  "仅非 4K 显示设备在开启 HDR/DV 注入时追加 2160p24 VIC": "Add 2160p24 VIC on non-4K displays when HDR/DV override is enabled",
+  "非 4K 设备开启 HDR/DV 时追加 2160p24": "Add 2160p24 on non-4K displays with HDR/DV",
+  "建议前端音频延迟": "Suggested Audio Delay",
+  "无功放场景可直接参考此值设置播放器音频延迟": "Use this audio delay in your player when no AVR is connected",
+  "显示 ": "Display "
 }

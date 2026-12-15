@@ -223,9 +223,24 @@ for width,height in ((1920,1080),(3840,2160)):
                 screen=Path(scratch)/'screen'
                 with patch.object(settings,'mapping_available',return_value=True), patch.object(backend,'mapping_available',return_value=True), patch.object(settings,'calibration_path',return_value=screen), patch.object(backend,'calibration_path',return_value=screen), patch.object(backend,'MAPPING_REQUEST',Path(scratch)/'map'), patch.object(settings,'display_route',return_value='原生直通'), patch.object(backend,'input_hdr_text',return_value='HDR10+（PQ）') as hdr:
                     ui.reload()
-                    assert [row[0] for row in ui.rows]==['映射开关','映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.SYNC_SWITCH]
+                    assert [row[0] for row in ui.rows]==['映射开关','映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.BD_COMPAT_SWITCH,settings.SYNC_SWITCH]
                     with patch.object(backend,"CONFIG_DIR",Path(scratch)/"cec-settings"):
                         ui.key(108)
+                        while ui.rows[ui.index][0]!=settings.BD_COMPAT_SWITCH: ui.key(108)
+                        assert ui.rows[ui.index][1]=="关闭"
+                        with patch.object(settings,"edid_request",side_effect=OSError("offline")):
+                            ui.key(105)
+                            ui.key(352)
+                            ui.work.result()
+                            ui.work=None
+                            ui.reload()
+                            assert backend.bluray_1080p_hdr_compat_enabled() is True and ui.rows[ui.index][1]=="开启"
+                            ui.key(106)
+                            ui.key(352)
+                            ui.work.result()
+                            ui.work=None
+                            ui.reload()
+                            assert backend.bluray_1080p_hdr_compat_enabled() is False and ui.rows[ui.index][1]=="关闭"
                         while ui.rows[ui.index][0]!=settings.SYNC_SWITCH: ui.key(108)
                         assert ui.rows[ui.index][1]=="开启"
                         for key,want in ((106,False),(105,True)):

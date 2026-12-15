@@ -22,6 +22,7 @@ from backend import calibration_path, calibration_value, save_calibration, mappi
 from backend import mapped_display_status
 from backend import LLDV_DEPTH_OPTIONS, SDR_GAMUT_OPTIONS, CURVE_CHOICES, input_curve_key
 from backend import cec_lipsync_enabled, set_cec_lipsync
+from backend import bluray_1080p_hdr_compat_enabled, set_bluray_1080p_hdr_compat, suggested_audio_delay_text
 from decimal import Decimal
 import ui_language
 
@@ -43,8 +44,10 @@ EDID_SWITCH="EDID 注入 DV（LLDV）"
 HDR_SWITCHES={"EDID 注入 HDR10":"hdr10","EDID 注入 HDR10+":"hdr10plus"}
 DEPTH_SWITCH="LLDV 映射输出位深"
 GAMUT_SWITCH="映射输出色域"
+BD_COMPAT_SWITCH="碟机 1080p HDR 兼容"
 SYNC_SWITCH="音画同步（CEC）"
 VIDEO_SWITCHES={"映射开关":("逐帧映射","原生直通"),EDID_SWITCH:("开启","关闭"),
+                BD_COMPAT_SWITCH:("开启","关闭"),
                 SYNC_SWITCH:("开启","关闭"),
                 **{name:("开启","关闭") for name in HDR_SWITCHES},
                 DEPTH_SWITCH:tuple(LLDV_DEPTH_OPTIONS.values()),GAMUT_SWITCH:tuple(SDR_GAMUT_OPTIONS.values())}
@@ -132,6 +135,13 @@ def hdr_rows(state):
 def reboot_device():
     run("systemctl","--no-block","reboot")
 
+def set_bluray_compat_request(enabled):
+    try:
+        return edid_request(("bluray-1080p-hdr-compat", enabled))
+    except OSError:
+        set_bluray_1080p_hdr_compat(enabled)
+        return {"ok": True}
+
 def toggle_power():
     powered="Powered: yes" in run("bluetoothctl","show")
     return ("蓝牙电源","开启" if powered else "关闭",command("bluetoothctl","power","off" if powered else "on"))
@@ -183,6 +193,7 @@ class Settings:
         shown={k for k,_,_ in first}|{"当前画面","处理方式"}
         rows=first+[row for row in rows if row[0] not in shown]
         rows.extend((k,summary[k],None) for k in ("显示设备声明","输入口声明","手动注入","DV 配置") if k in summary)
+        rows.append(("建议前端音频延迟",suggested_audio_delay_text(),None))
         if mapped:
             rows.extend((k,v,None) for k,v in zip(("幕面亮度峰值","幕面黑位亮度"),mapped_display_status()))
         return rows
@@ -260,6 +271,7 @@ class Settings:
                 rows=[("重启 NIGHT ARC","整机重启",reboot_device)]
             elif TABS[self.tab]=="画面处理":
                 rows=video_rows()+[self.edid_control(),*hdr_rows(self.edid_state),
+                                   (BD_COMPAT_SWITCH,"开启" if bluray_1080p_hdr_compat_enabled() else "关闭","bluray-1080p-hdr-compat"),
                                    (SYNC_SWITCH,"开启" if cec_lipsync_enabled() else "关闭","cec-lipsync")]
             elif section=="服务":
                 on=subprocess.run(["systemctl","is-active","--quiet","sshd"]).returncode==0
@@ -465,6 +477,13 @@ class Settings:
                     if act=="hdr_switch" and choice and choice!=val:
                         self.next_edid_poll=0
                         self.start(functools.partial(edid_request,(HDR_SWITCHES[name],choice=="开启")))
+                    self.switch_choice=None
+                elif act=="bluray-1080p-hdr-compat":
+                    if self.switch_choice and self.switch_choice!=val:
+                        self.edid_state={}
+                        self.edid_poll=None
+                        self.next_edid_poll=0
+                        self.start(functools.partial(set_bluray_compat_request,self.switch_choice=="开启"))
                     self.switch_choice=None
                 elif act=="cec-lipsync":
                     if self.switch_choice and self.switch_choice!=val:

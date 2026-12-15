@@ -26,6 +26,7 @@ TX = Path("/sys/class/amhdmitx/amhdmitx0")
 CEC = Path("/sys/class/aocec")
 POLICY = Path("/sys/module/aml_media/parameters/hdr_policy")
 RUNDIR = Path("/run/nac-lipsync")
+LIPSYNC_STATUS = Path("/run/nac-lipsync.json")
 SAMPLE = struct.Struct("=5Q")
 
 
@@ -183,6 +184,78 @@ def target_ms(calibrations, output, route, observed, relative_test, display_repo
     return observed + correction + downstream
 
 
+def latency_breakdown(calibrations, output, route, observed, relative_test, display_report=None):
+    key = "|".join((*output[2:6], route))
+    sink_ms = output.edid_latency_ms if display_report is None else display_report
+    if relative_test:
+        cube_ms = observed
+        target = observed
+    else:
+        residual = calibrations.get(output.sink, {}).get(key)
+        if type(residual) in (int, float) and math.isfinite(residual):
+            target = observed + residual
+            cube_ms = target - sink_ms if sink_ms is not None else target
+        else:
+            correction = calibrations.get("cube", {}).get(key, 0)
+            if type(correction) not in (int, float) or not math.isfinite(correction):
+                cube_ms = None
+                target = None
+            else:
+                cube_ms = observed + correction
+                target = cube_ms + sink_ms if sink_ms is not None else None
+    cube_rounded = round(cube_ms) if cube_ms is not None else None
+    sink_rounded = round(sink_ms) if sink_ms is not None else None
+    if target is not None:
+        recommended = round(target)
+    elif cube_rounded is not None:
+        recommended = cube_rounded + (sink_rounded or 0)
+    else:
+        recommended = None
+    return {
+        "cube_latency_ms": cube_rounded,
+        "sink_latency_ms": sink_rounded,
+        "recommended_player_delay_ms": recommended,
+        "target_ms": target,
+    }
+
+
+def requested_for(frame, address):
+    """Match CEC 0xA7 Request Current Latency for target PA, 0.0.0.0 root, or parameterless queries."""
+    if len(frame) < 2 or frame[0] & 15 != 15 or frame[1] != 0xA7:
+        return False
+    if len(frame) == 2:
+        return True
+    if len(frame) != 4:
+        return False
+    pa = int.from_bytes(frame[2:4], "big")
+    target = int.from_bytes(address, "big") if isinstance(address, (bytes, bytearray, tuple)) else address
+    return pa in (target, 0)
+
+
+def write_lipsync_status(payload, path=LIPSYNC_STATUS):
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False))
+    tmp.replace(path)
+
+
+def _baseline_cube_ms():
+    try:
+        if read(POLICY) == "2":
+            return 175
+    except OSError:
+        pass
+    try:
+        import dv_edid
+        state = dv_edid.read_state() or {}
+        if state.get("phase") == "on" and (
+            state.get("profile", "off") != "off" or state.get("hdr10") or state.get("hdr10plus")
+        ):
+            return 175
+    except (OSError, ValueError, ImportError):
+        pass
+    return 60
+
+
 class CecBus:
     def __init__(self):
         self.fd = None
@@ -220,14 +293,15 @@ class CecBus:
             msg = os.read(self.fd, 16)
             if not msg:
                 break
-            if len(msg) < 4 or msg[0] & 15 != 15:
+            if len(msg) < 2 or msg[0] & 15 != 15:
                 continue
-            pa = int.from_bytes(msg[2:4], "big")
-            if len(msg) == 4 and msg[1] == 0xa7 and pa == output.address:
+            if requested_for(msg, output.address):
                 self.requested = True
-            elif (msg[0] in (0x0f, 0xff) and msg[1] == 0xa8 and pa == 0 and len(msg) >= 6
-                  and len(msg) == (7 if msg[5] & 3 == 3 else 6) and 1 <= msg[4] <= 251):
-                self.display_ms = (msg[4] - 1) * 2
+            elif len(msg) >= 6:
+                pa = int.from_bytes(msg[2:4], "big")
+                if (msg[0] in (0x0f, 0xff) and msg[1] == 0xa8 and pa == 0
+                        and len(msg) == (7 if msg[5] & 3 == 3 else 6) and 1 <= msg[4] <= 251):
+                    self.display_ms = (msg[4] - 1) * 2
         if self.display_ms is None and now >= self.next_request:
             self.next_request = now + 61
             self.send(bytes.fromhex("ff a7 00 00"))
@@ -278,6 +352,7 @@ def run_listener(calibrations, relative_test, reporter, window, latest, bus):
         sock.bind(str(path))
         sock.setblocking(False)
         last_status = None
+        last_json = None
         def status(value):
             nonlocal last_status
             if last_status != value:
@@ -285,6 +360,11 @@ def run_listener(calibrations, relative_test, reporter, window, latest, bus):
                 tmp.write_text(value)
                 tmp.replace(RUNDIR / "status")
                 last_status = value
+        def publish_json(payload):
+            nonlocal last_json
+            if payload != last_json:
+                write_lipsync_status(payload)
+                last_json = payload
         try:
             last_evidence = None
             while True:
@@ -295,6 +375,16 @@ def run_listener(calibrations, relative_test, reporter, window, latest, bus):
                         reporter.output = last_evidence = latest.sample = None
                         window = StableWindow()
                         status("关闭")
+                        base_cube = _baseline_cube_ms()
+                        publish_json({
+                            "enabled": False,
+                            "live": False,
+                            "route": None,
+                            "cube_latency_ms": base_cube,
+                            "sink_latency_ms": None,
+                            "recommended_player_delay_ms": base_cube,
+                            "cec_reported_ms": None,
+                        })
                         continue
                     output = confirmed_output()
                     if not output:
@@ -305,6 +395,18 @@ def run_listener(calibrations, relative_test, reporter, window, latest, bus):
                         window = StableWindow()
                         reporter.output = None
                         status("等待稳定信号" if not output or ready else "CEC 接口占用")
+                        sink_ms = (bus.display_ms if ready and bus.display_ms is not None
+                                   else output.edid_latency_ms if output else None)
+                        base_cube = _baseline_cube_ms()
+                        publish_json({
+                            "enabled": True,
+                            "live": False,
+                            "route": None,
+                            "cube_latency_ms": base_cube,
+                            "sink_latency_ms": sink_ms,
+                            "recommended_player_delay_ms": base_cube + (sink_ms or 0),
+                            "cec_reported_ms": None,
+                        })
                         continue
                     route, frame, value = obs
                     key = output, route
@@ -313,7 +415,8 @@ def run_listener(calibrations, relative_test, reporter, window, latest, bus):
                     median = window.accept(key, frame, value)
                     if median is None:
                         continue
-                    target = target_ms(calibrations, output, route[0], median, relative_test, bus.display_ms)
+                    info = latency_breakdown(calibrations, output, route[0], median, relative_test, bus.display_ms)
+                    target = info["target_ms"]
                     packet = reporter.update(output, target, bus.requested)
                     if packet:
                         bus.requested = False
@@ -323,6 +426,15 @@ def run_listener(calibrations, relative_test, reporter, window, latest, bus):
                         status("已报告延迟" + f" · {(reporter.last-1)*2} ms")
                     else:
                         status("等待有效延迟")
+                    publish_json({
+                        "enabled": True,
+                        "live": True,
+                        "route": route[0],
+                        "cube_latency_ms": info["cube_latency_ms"],
+                        "sink_latency_ms": info["sink_latency_ms"],
+                        "recommended_player_delay_ms": info["recommended_player_delay_ms"],
+                        "cec_reported_ms": (reporter.last - 1) * 2 if reporter.last is not None else None,
+                    })
                     if (packet or last_evidence is None or last_evidence[0] != window.key
                             or abs(median - last_evidence[1]) > 4):
                         print(json.dumps(dict(route=route[0], epoch=route[1], observed_ms=round(median, 3),
@@ -338,6 +450,7 @@ def run_listener(calibrations, relative_test, reporter, window, latest, bus):
         finally:
             path.unlink(missing_ok=True)
             (RUNDIR / "status").unlink(missing_ok=True)
+            LIPSYNC_STATUS.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
