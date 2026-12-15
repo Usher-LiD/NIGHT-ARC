@@ -18,14 +18,19 @@ cc=aarch64-linux-gnu-gcc
 drm="$ce/../controller-base/drm_uapi"
 "$cc" -O2 -shared -fPIC -I "$uapi" -I "$drm" "$work/nac-ll422-trial-display.c" -o "$work/display.so"
 "$cc" -O2 -shared -fPIC -I "$uapi" "$ce/nac-ll422-queue-tvin.c" -o "$work/nac-ll422-queue-tvin.so"
-"$tc/bin/aarch64-libreelec-linux-gnu-gcc" -O2 -shared -fPIC \
+export LD_LIBRARY_PATH="$tc/x86_64-linux-gnu/aarch64-libreelec-linux-gnu/lib:$tc/lib:${LD_LIBRARY_PATH:-}"
+ce_cc=("$tc/bin/aarch64-libreelec-linux-gnu-gcc")
+if [[ ! -x /home/cube3/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain/bin/ccache && -x "$tc/bin/aarch64-libreelec-linux-gnu-gcc-16.2.0" ]]; then
+    ce_cc=("$tc/bin/aarch64-libreelec-linux-gnu-gcc-16.2.0" "--sysroot=$tc/aarch64-libreelec-linux-gnu/sysroot")
+fi
+"${ce_cc[@]}" -O2 -shared -fPIC \
     -I "$pl/source/src/include" -I "$pl/build/src/include" \
     "$gpu/ll422-chain-probe.c" "$gpu/scene-stats.c" \
     -L "$pl/build/src" -lplacebo -Wl,-rpath,'$ORIGIN' -o "$work/chain.so"
 cd "$work"
 sha256sum -c <<'SUMS'
-3c6d2336cd0fb123bb7360f33796650f316a887c95fdf04d449c363338b5d64e  display.so
-2a030e00a2a3cedf091b7c6dd27163372ab1125e550fd689fc763b7f78dcc310  nac-ll422-queue-tvin.so
-b377afd3f1f6e6576dd8656ebefa5a364c8c4ef9306613d7d64f1593913c0e0f  chain.so
+f1fa24228707e77c54433680ba312eb9ef929d8c3a27ecbc4505f0b332618c97  display.so
+ce426eed00d94faafdec7b9b973efd2fd8b26fca13b7f2d83a60edd9bcc6b419  nac-ll422-queue-tvin.so
+623ade11b641302b3f27eae8e8cd5aa3eef09b194685ad9d7d645fc08ed290af  chain.so
 SUMS
 install -m 755 display.so nac-ll422-queue-tvin.so chain.so "$dest/"

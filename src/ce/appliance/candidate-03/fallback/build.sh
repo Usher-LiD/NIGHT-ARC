@@ -32,7 +32,7 @@ for suffix in runpy.run_path(sys.argv[1])["LABELS"]:
 p.write_bytes(data)
 PY
 sha256sum -c <<'SUMS'
-db0e49a3d05284b7f8496d42a419741804453750e33a903c6213a31e38d9b0d4  native
-e30bafff9f8d89a18bd6f23c75ba63bbc362fdbd254d1f22300945963d9c26d3  settings-display
+e7e4d9067a7a636c79fc11a822b4dd55f4054f5e3beea72f485e68131f2be888  native
+67352203debae5e0c6f4a8b57b5c08e7209ce3f8828f82b538f9785db1e83471  settings-display
 SUMS
 install -m 755 native settings-display "$dest/"

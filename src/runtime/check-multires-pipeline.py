@@ -899,7 +899,8 @@ int main(void) {
             )
             subprocess.run([str(bin_path)], check=True)
 
-        arm64_chain = Path("/root/.gemini/antigravity/brain/78e3a1ff-0fdd-4b09-973a-fd85cf33929d/scratch/arm64-out/chain.so")
+        artifacts_dir = Path(os.environ.get("NAC_ARTIFACTS_DIR", "/root/.gemini/antigravity/scratch/nac-recovered/candidate-06-artifacts"))
+        arm64_chain = artifacts_dir / "player/chain.so"
         tc = Path("/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain")
         nm = tc / "bin/aarch64-libreelec-linux-gnu-nm"
         if arm64_chain.is_file() and nm.exists():

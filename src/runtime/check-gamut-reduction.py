@@ -477,14 +477,15 @@ void check_p3_colorspace_math(double out[12]) {
     def test_arm64_compiled_libraries(self):
         tc = Path("/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain")
         nm = tc / "bin/aarch64-libreelec-linux-gnu-nm"
-        out_dir = Path("/root/.gemini/antigravity/brain/1b209b62-5f36-4576-af25-11dcf360bc16/scratch/arm64-out")
-        if not (nm.exists() and (out_dir / "mapper.so").exists() and (out_dir / "chain.so").exists()):
+        out_dir = Path(os.environ.get("NAC_ARTIFACTS_DIR", "/root/.gemini/antigravity/scratch/nac-recovered/candidate-06-artifacts"))
+        libs = [out_dir / "mapper.so", out_dir / "player/chain.so"]
+        if not (nm.exists() and all(p.exists() for p in libs)):
             self.skipTest("ARM64 outputs or toolchain nm unavailable")
         nm_env = {**os.environ, "LD_LIBRARY_PATH": f"{tc}/x86_64-linux-gnu/aarch64-libreelec-linux-gnu/lib:{tc}/lib"}
-        for libname in ("mapper.so", "chain.so"):
-            info = subprocess.check_output(["file", str(out_dir / libname)], text=True)
+        for libpath in libs:
+            info = subprocess.check_output(["file", str(libpath)], text=True)
             self.assertIn("ARM aarch64", info)
-            syms = subprocess.check_output([str(nm), "-D", "--defined-only", str(out_dir / libname)], text=True, env=nm_env)
+            syms = subprocess.check_output([str(nm), "-D", "--defined-only", str(libpath)], text=True, env=nm_env)
             for req in ("night_arc_is_sdr2020", "nac_is_sdr709", "nac_is_sdr_p3", "nac_set_sdr_gamut", "nac_set_output_bit_depth"):
                 self.assertRegex(syms, rf"\bT {req}\b")
 

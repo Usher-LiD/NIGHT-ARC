@@ -8,7 +8,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 cd "$scratch"
 cp -r "$src/src" .
 echo "4640ddbaddf8499e7a8973ae08698bd56de933c17aeb755c7aff1b166b75548c  src/v13d1_auto.c" | sha256sum -c -
-echo "92cb88b1c1b60d0866dac6aab1a80d84d283757ad74d5bbe59a49919cd42fb8e  src/v13d1_follow.inc" | sha256sum -c -
+echo "ec907288a1ec92525e3bbba618f08056e51ef49af3de917b5a8279735d762098  src/v13d1_follow.inc" | sha256sum -c -
 target=native
 controller_generator="$here/candidate-03/prepare-native.py"
 capture_generator="$here/candidate-03/prepare-hdr10plus.py"
@@ -39,9 +39,9 @@ if [[ ${1:-} == --ll422-controller ]]; then output=native-ll422-candidate; fi
 if [[ ${1:-} == --hdr10plus-controller ]]; then output=nac-hdr10plus-controller; fi
 aarch64-linux-gnu-gcc -static "${args[@]}" -o "$here/$output"
 case "$output" in
-    native) expected=bf51eb4934a0b887211d538c31d3b4558c73e2e6a304c86c9d55aa24278d9db1 ;;
-    native-ll422-candidate) expected=f30a8179c91fb472364205268263953174712a6be8d0c9277ca20a94233a02a8 ;;
-    *) expected=f48654cc7d1956a343049f4b915c47985f002fb98d4253461108a2f7b87a45fc ;;
+    native) expected=efd6d8c82477719cd6ef11536a30f3ba26042d3b77a7ca6417c4be22aaaf4b36 ;;
+    native-ll422-candidate) expected=d3940ef605a565ad4a6e292fbef2bf74efe5f709feb17bc00c09ed3fbb36b2e2 ;;
+    *) expected=610f41deeebf6eaf0eb45e32f49758130481c5ffca914553a929c5ef6602e93f ;;
 esac
 echo "$expected  $here/$output" | sha256sum -c -
 if [[ $target == native-capture-trial ]]; then exit 0; fi

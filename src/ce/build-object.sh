@@ -4,7 +4,7 @@ set -euo pipefail
 [[ $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]]
 here=$(cd "$(dirname "$0")" && pwd)
 if [[ $# -eq 2 ]]; then set -- "$1" "$(realpath "$2")"; fi
-ws=/home/cube3/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22
+ws=${NAC_CE_WS:-/home/cube3/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22}
 base=$ws/build/linux-968a93c28223f72ff94e706eabb0277292bac878
 retire=false
 write_stop=false
@@ -25,6 +25,8 @@ sdr12_static=false
 sdr12_wire=false
 hdr_exit=false
 hdr10plus=false
+candidate06=false
+if [[ ${1:-} == --candidate06-boot ]]; then candidate06=true; shift; set -- --hdr10plus-boot "$@"; fi
 if [[ ${1:-} == --hdr10plus-boot ]]; then hdr10plus=true; shift; set -- --hdr-exit-boot "$@"; fi
 if [[ ${1:-} == --hdr-exit-boot ]]; then hdr_exit=true; shift; set -- --route-recovery-boot "$@"; fi
 if [[ ${1:-} == --route-recovery-boot ]]; then route_recovery=true; shift; set -- --early-exit-boot "$@"; fi
@@ -135,6 +137,13 @@ if $ll422_queue; then
     if $hdr_exit; then python3 "$here/prepare-route-recovery.py" --hdr-exit
     elif $route_recovery; then python3 "$here/prepare-route-recovery.py"; fi
     if $hdr10plus; then python3 "$here/prepare-source-metadata.py" --dual-queue; fi
+    if $candidate06; then
+        patch --fuzz=0 -p1 < "$here/nac-meson-hdmi-format.patch"
+        patch --fuzz=0 -p1 < "$here/nac-2k-timing.patch"
+        patch --fuzz=0 -p1 < "$here/nac-vdin-multires.patch"
+        python3 "$here/test-receiver-stop.py" "$unit.c" "$owner.c" --ll422
+        python3 "$here/test-file-owner.py" "$unit.c" "$owner.c"
+    fi
 fi
 sm=${unit%/*}/vdin_sm
 export PATH="$ws/toolchain/lib/clang/bin:$ws/toolchain/bin:$PATH"
@@ -152,6 +161,10 @@ if $ll444_afbce; then python3 "$here/prepare-tmds-chart.py" --ll444-afbce; fi
 if $sdr12_static; then python3 "$here/prepare-nac-sdr12-static.py"; fi
 if $sdr12_wire; then python3 "$here/prepare-tmds-chart.py" --sdr12-loop; fi
 make -s -j4 ARCH=arm64 LLVM=1 LLVM_IAS=1 "$media/"
+if $candidate06; then
+    make -s -j4 ARCH=arm64 LLVM=1 LLVM_IAS=1 common_drivers/drivers/drm/
+    test -s "$scratch/upper/common_drivers/drivers/drm/meson_hdmi.o"
+fi
 test -s "$scratch/upper/$unit.o"
 test -s "$scratch/upper/$sm.o"
 test -s "$scratch/upper/$owner.o"
@@ -265,6 +278,9 @@ if [[ ${1:-} == --boot || ${1:-} == --vsync-boot || ${1:-} == --slot-boot || $st
                 test -s "$scratch/upper/$rx_object"
                 nm -u "$rx_object" | grep -E ' U is_hdr10plus_enable$'
                 target="$here/nac-hdr10plus-boot.img"
+                if $candidate06; then
+                    target="$here/nac-candidate06-boot.img"
+                fi
             fi
         fi
         if $gpu950; then target="$here/nac-gpu950-boot.img"; fi
