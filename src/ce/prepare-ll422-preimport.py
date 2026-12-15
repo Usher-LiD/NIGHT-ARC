@@ -31,7 +31,7 @@ before(vdin / "vdin_drv.c", "int vdin_nac_burst_op(", check + """
             !b->stop_entered && !b->ever_start_attempted &&
             !(d->flags & VDIN_FLAG_DEC_STARTED) && !d->secure_en &&
             !d->mem_protected && !d->prop.hdcp_sts &&
-            b->view.stride_bytes == NAC_LL422_STRIDE &&
+            nac_pool_is_ll422(&b->view) &&
             b->view.num_slots == 10 && b->view.epoch == id[0] &&
             b->view.slots[id[1]].allocation_id == alloc &&
             b->view.slots[id[1]].generation == gen)
@@ -48,7 +48,9 @@ before(owner, "#include <linux/file.h>", "#include <linux/highmem.h>\n")
 before(owner, '    exp_info.exp_name = "nac-vdin-frame";', """
     /* Pre-start imports precede the first VDIN write. Initialize all bytes
      * before any device attaches to this fresh non-protected CMA allocation. */
-    if (bytes == NAC_FRAME_BYTES(NAC_LL422_STRIDE)) {
+    if (bytes == NAC_FRAME_BYTES_FOR(NAC_LL422_STRIDE_FOR(3840U), 2160U) ||
+        bytes == NAC_FRAME_BYTES_FOR(NAC_LL422_STRIDE_FOR(2560U), 1440U) ||
+        bytes == NAC_FRAME_BYTES_FOR(NAC_LL422_STRIDE_FOR(1920U), 1080U)) {
         unsigned int p;
         for (p = 0; p < bytes >> PAGE_SHIFT; p++) {
             struct page *page = nth_page(slot->first_page, p);
@@ -71,7 +73,8 @@ before(owner, "int nac_core_burst_fd(", export + """
     mutex_lock(&nac_core_owner_lock);
     owner = nac_core_owner_active;
     if (owner && owner->file_managed && owner->bound && owner->epoch == id[0] &&
-        owner->frame_bytes == NAC_FRAME_BYTES(NAC_LL422_STRIDE)) {
+        owner->ll422 &&
+        owner->frame_bytes == NAC_FRAME_BYTES_FOR(owner->stride_bytes, owner->height)) {
         buf = owner->uvm_dmabufs[id[1]];
         if (buf) {
             get_dma_buf(buf);

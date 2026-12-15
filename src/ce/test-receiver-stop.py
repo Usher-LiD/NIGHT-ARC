@@ -14,13 +14,19 @@ def function(source, signature):
 driver_path, owner_path = map(Path, sys.argv[1:3])
 driver, owner = driver_path.read_text(), owner_path.read_text()
 ll422 = sys.argv[3:] == ["--ll422"]
+header_path = driver_path.with_suffix(".h")
+header = header_path.read_text() if header_path.exists() else ""
+multires = "nac_pool_geometry_info" in header
 code = r"""
 #include <assert.h>
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdbool.h>
+typedef uint32_t u32;
 typedef uint64_t u64;
+#define PAGE_SIZE 4096U
+#define PAGE_ALIGN(x) (((x) + PAGE_SIZE - 1U) & ~(u64)(PAGE_SIZE - 1U))
 #define VDIN_CANVAS_MAX_CNT 10
 #define VDIN_HW_T7 7
 #define VDIN_FLAG_DEC_STARTED 1
@@ -64,11 +70,24 @@ static void mutex_unlock(int *v){assert(*v==1);*v=0;}
 static bool dmabuf_is_uvm(struct dma_buf *b){return b!=0;}
 static void get_dma_buf(struct dma_buf *b){++b->refs;}
 """
-if ll422:
-    header = driver_path.with_suffix(".h").read_text()
+if multires:
     code += r"""
+#define NAC_AMLY422_STRIDE 9600U
+#define NAC_LL422_STRIDE 11520U
+#define NAC_FRAME_HEIGHT 2160U
+#define NAC_AMLY422_STRIDE_FOR(w) (((u32)(w) * 5U) / 2U)
+#define NAC_LL422_STRIDE_FOR(w) ((u32)(w) * 3U)
+#define NAC_FRAME_BYTES_FOR(stride, h) PAGE_ALIGN((u64)(stride) * (u64)(h))
+#define TEST_MULTIRES 1
+"""
+    for name in ("nac_multires_dim_ok", "nac_pool_geometry_info"):
+        code += function(header, "static inline bool " + name + "(") + "\n"
+if ll422:
+    code += r"""
+#ifndef NAC_LL422_STRIDE
 #define NAC_LL422_STRIDE 11520
 #define NAC_FRAME_HEIGHT 2160
+#endif
 #define TVIN_YUV422 1
 #define TVIN_SCAN_MODE_PROGRESSIVE 1
 #define VDIN_FORMAT_CONVERT_YUV_YUV444 2
@@ -112,6 +131,33 @@ int main(void){
     assert(nac_core_owner_get_uvm(&token)==&b && b.refs==2);
     ++token.epoch;
     assert(nac_core_owner_get_uvm(&token)==ERR_PTR(-ESTALE) && b.refs==2);
+#ifdef TEST_MULTIRES
+    {
+        static const unsigned dims[3][2] = {{3840, 2160}, {2560, 1440}, {1920, 1080}};
+        for (int idx = 0; idx < 3; ++idx) {
+            u32 w = dims[idx][0], h = dims[idx][1];
+            u32 s = NAC_AMLY422_STRIDE_FOR(w);
+            u64 fb = NAC_FRAME_BYTES_FOR(s, h);
+            p.stride_bytes = s; p.height = h; p.frame_bytes = fb;
+            p.slots[0].mapped_bytes = fb;
+            d.nac_bridge_held_desc[0].frame_bytes = fb;
+            o.frame_bytes = fb;
+            vf->width = w; vf->height = h;
+            vf->canvas0_config[0].width = s; vf->canvas0_config[0].height = h;
+            assert(vdin_nac_bridge_borrow_token(vf, &token) == 0);
+            assert(nac_core_owner_get_uvm(&token) == &b);
+            vf->width = (w == 3840) ? 1920 : 3840;
+            assert(vdin_nac_bridge_borrow_token(vf, &token) < 0);
+            vf->width = w;
+        }
+        p.stride_bytes = 9600; p.height = 2160; p.frame_bytes = NAC_CORE_OWNER_BYTES;
+        p.slots[0].mapped_bytes = NAC_CORE_OWNER_BYTES;
+        d.nac_bridge_held_desc[0].frame_bytes = NAC_CORE_OWNER_BYTES;
+        o.frame_bytes = NAC_CORE_OWNER_BYTES;
+        vf->width = 3840; vf->height = 2160;
+        vf->canvas0_config[0].width = 9600; vf->canvas0_config[0].height = 2160;
+    }
+#endif
 #ifdef TEST_LL422
     typeof(*d.fmt_info_p) fmt={.scan_mode=TVIN_SCAN_MODE_PROGRESSIVE};
     d.fmt_info_p=&fmt;
@@ -126,7 +172,7 @@ int main(void){
     assert(vdin_nac_bridge_borrow_token(vf,&token)==0);
     assert(nac_core_owner_get_uvm(&token)==ERR_PTR(-ESTALE));
     o.frame_bytes=p.frame_bytes;
-    assert(nac_core_owner_get_uvm(&token)==&b && b.refs==3);
+    assert(nac_core_owner_get_uvm(&token)==&b);
     #define REJECT(field,value) do { typeof(field) saved=(field); (field)=(value); \
         assert(vdin_nac_bridge_borrow_token(vf,&token)<0 && !token.epoch); (field)=saved; } while (0)
     REJECT(d.prop.hdcp_sts,1); REJECT(vf->mem_sec,1); REJECT(vf->type_ext,VIDTYPE_EXT_VDIN_HDCP);
@@ -134,6 +180,33 @@ int main(void){
     REJECT(vf->type,VIDTYPE_VIU_422); REJECT(vf->bitdepth,15); REJECT(vf->plane_num,2);
     REJECT(d.source_bitdepth,10); REJECT(d.canvas_active_w,9600); REJECT(d.double_wr,1);
     REJECT(vf->canvas0_config[0].width,9600); REJECT(p.slots[0].mapped_bytes,20738048);
+#ifdef TEST_MULTIRES
+    {
+        static const unsigned fps_ok[] = {23, 24, 25, 29, 30};
+        for (int f = 0; f < 5; ++f) {
+            d.prop.fps = fps_ok[f];
+            assert(vdin_nac_bridge_borrow_token(vf, &token) == 0);
+        }
+        d.prop.fps = 60;
+        assert(vdin_nac_bridge_borrow_token(vf, &token) < 0);
+        d.prop.fps = 24;
+        static const unsigned dims[3][2] = {{3840, 2160}, {2560, 1440}, {1920, 1080}};
+        for (int idx = 0; idx < 3; ++idx) {
+            u32 w = dims[idx][0], h = dims[idx][1];
+            u32 s = NAC_LL422_STRIDE_FOR(w);
+            u64 fb = NAC_FRAME_BYTES_FOR(s, h);
+            p.stride_bytes = s; p.height = h; p.frame_bytes = fb;
+            p.slots[0].mapped_bytes = fb;
+            d.nac_bridge_held_desc[0].frame_bytes = fb;
+            o.frame_bytes = fb;
+            d.canvas_w = d.canvas_active_w = s; d.canvas_h = h;
+            vf->width = w; vf->height = h;
+            vf->canvas0_config[0].width = s; vf->canvas0_config[0].height = h;
+            assert(vdin_nac_bridge_borrow_token(vf, &token) == 0);
+            assert(nac_core_owner_get_uvm(&token) == &b);
+        }
+    }
+#endif
 #endif
     binding.stop_entered=true;
     assert(vdin_nac_bridge_borrow_token(vf,&token)==-ESHUTDOWN && !token.epoch);

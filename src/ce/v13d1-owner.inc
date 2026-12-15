@@ -23,9 +23,20 @@ static int capture_state_read(struct capture_state *s)
     return n == 7 ? 0 : -1;
 }
 
+static int nac_mapping_dim_ok(int h, int v)
+{
+    return (h == 3840 && v == 2160) ||
+           (h == 2560 && v == 1440) ||
+           (h == 1920 && v == 1080);
+}
+
 static int capture_signal_ok(const rx_info *r, const struct tvin_info_s *info)
 {
-    if (v13c1_profile(r) != 2 || info->status != TVIN_SIG_STATUS_STABLE || !r->rx_yuv422)
+    int prof = v13c1_profile(r);
+    if ((prof != 2 && prof != 4) ||
+        !nac_mapping_dim_ok(r->h, r->v) ||
+        r->rate100 < 2390 || r->rate100 > 3005 ||
+        info->status != TVIN_SIG_STATUS_STABLE || !r->rx_yuv422)
         return 0;
     /* Current-film run measures the writer geometry. The HDMI RX depth
      * register does not establish the number of meaningful sample bits. */
@@ -37,6 +48,7 @@ static int capture_prepare(v13c1_session *s)
     rx_info r = {0};
     struct tvin_info_s info = {0};
     struct capture_state state = {0};
+    unsigned width = 3840U, height = 2160U;
 
     /* G_SIG_INFO requires DEC_OPENED. Probe in a separate frontend session,
      * without starting a writer, then close it before binding or arming. */
@@ -47,16 +59,29 @@ static int capture_prepare(v13c1_session *s)
                     r.depth, (unsigned)info.cfmt, (unsigned)info.status);
             return -1;
         }
+        width = (unsigned)r.h;
+        height = (unsigned)r.v;
         printf("NAC_RX_OBSERVED rx422=%d rx_depth=%d sig_cfmt=%u frame_fmt=%u\n",
                r.rx_yuv422, r.depth, (unsigned)info.cfmt, (unsigned)info.fmt);
         if (v13c1_teardown(s) || stop_requested) return -1;
+    } else {
+        int env_w = 0, env_h = 0;
+        if (nac_parse_env_int("NAC_FRAME_WIDTH", 640, 4096, &env_w) == 0 &&
+            nac_parse_env_int("NAC_FRAME_HEIGHT", 480, 2160, &env_h) == 0 &&
+            nac_mapping_dim_ok(env_w, env_h)) {
+            width = (unsigned)env_w;
+            height = (unsigned)env_h;
+        } else if (read_rx_info(&r, false) == 0 && nac_mapping_dim_ok(r.h, r.v)) {
+            width = (unsigned)r.h;
+            height = (unsigned)r.v;
+        }
     }
     /* Keep the character file open across frontend OPEN, START and CLOSE.
      * Kernel .release owns cancellation even if the process is killed. */
     s->vfd = open(VDIN, O_RDWR | O_CLOEXEC);
     if (s->vfd < 0) return -1;
-    char cmd[80];
-    snprintf(cmd, sizeof(cmd), "%d %llu\n", s->vfd, capture_epoch);
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "%d %llu %u %u\n", s->vfd, capture_epoch, width, height);
     if (v13c1_write_one(NAC_CAPTURE_BIND, cmd)) {
         perror("NAC_CAPTURE_BIND");
         return -1;

@@ -1,0 +1,473 @@
+--- a/common_drivers/drivers/media/nac_core/nac_core_owner.h
++++ b/common_drivers/drivers/media/nac_core/nac_core_owner.h
+@@ -9,7 +9,7 @@
+ struct file;
+ int nac_core_burst_fd(const u64 id[4], bool ll422);
+ int nac_core_stopped_fd(const u64 id[4], bool live);
+-int nac_core_owner_bind_file(u64 epoch, struct file *file, bool ll422);
++int nac_core_owner_bind_file(u64 epoch, struct file *file, bool ll422, u32 width, u32 height);
+ int nac_core_owner_open_unstarted(u64 epoch);
+ int nac_core_owner_close_unstarted(void);
+ /* A140Q: single-call prestart attach/abort only, never MIF or GPU. */
+--- a/common_drivers/drivers/media/nac_core/nac_core_owner.c
++++ b/common_drivers/drivers/media/nac_core/nac_core_owner.c
+@@ -71,6 +71,9 @@
+     u64 epoch;
+     bool bound;
+     bool file_managed;
++    bool ll422;
++    u32 stride_bytes;
++    u32 height;
+     u32 frame_bytes;
+ };
+ 
+@@ -440,7 +443,8 @@
+ }
+ 
+ static int nac_core_owner_open_unstarted_mode(u64 epoch, bool trial_only,
+-                                               struct file *file, bool ll422)
++                                               struct file *file, bool ll422,
++                                               u32 width, u32 height)
+ {
+     struct nac_core_owner_pool *owner = NULL;
+     struct vdin_nac_pool_request *req = NULL;
+@@ -448,7 +452,7 @@
+     unsigned int i;
+     int ret = 0;
+ 
+-    if (!epoch)
++    if (!epoch || !nac_multires_dim_ok(width, height))
+         return -EINVAL;
+     mutex_lock(&nac_core_owner_lock);
+     if (nac_core_owner_active) {
+@@ -475,9 +479,12 @@
+     req->epoch = epoch;
+     req->prestart_trial_only = trial_only;
+     req->num_slots = NAC_CORE_OWNER_SLOTS;
+-    req->stride_bytes = ll422 ? NAC_LL422_STRIDE : NAC_AMLY422_STRIDE;
+-    req->height = NAC_FRAME_HEIGHT;
+-    req->frame_bytes = NAC_FRAME_BYTES(req->stride_bytes);
++    req->stride_bytes = ll422 ? NAC_LL422_STRIDE_FOR(width) : NAC_AMLY422_STRIDE_FOR(width);
++    req->height = height;
++    req->frame_bytes = NAC_FRAME_BYTES_FOR(req->stride_bytes, req->height);
++    owner->ll422 = ll422;
++    owner->stride_bytes = req->stride_bytes;
++    owner->height = req->height;
+     owner->frame_bytes = req->frame_bytes;
+     for (i = 0; i < NAC_CORE_OWNER_SLOTS; i++) {
+         owner->dmabufs[i] = nac_core_export_alloc(owner->dev, owner->frame_bytes);
+@@ -598,7 +605,8 @@
+     mutex_lock(&nac_core_owner_lock);
+     owner = nac_core_owner_active;
+     if (owner && owner->file_managed && owner->bound && owner->epoch == id[0] &&
+-        owner->frame_bytes == NAC_FRAME_BYTES(ll422 ? NAC_LL422_STRIDE : NAC_AMLY422_STRIDE))
++        owner->ll422 == ll422 &&
++        owner->frame_bytes == NAC_FRAME_BYTES_FOR(owner->stride_bytes, owner->height))
+         buf = owner->uvm_dmabufs[id[1]];
+     if (buf)
+         get_dma_buf(buf);
+@@ -631,7 +639,8 @@
+ 	mutex_lock(&nac_core_owner_lock);
+ 	owner = nac_core_owner_active;
+ 	if (owner && owner->file_managed && owner->bound == live &&
+-	    owner->frame_bytes == NAC_FRAME_BYTES(NAC_AMLY422_STRIDE) &&
++	    !owner->ll422 &&
++	    owner->frame_bytes == NAC_FRAME_BYTES_FOR(owner->stride_bytes, owner->height) &&
+ 	    owner->epoch == id[0] && owner->allocation_ids[3] == id[1] &&
+ 	    owner->generations[3] == id[2] && owner->uvm_dmabufs[3] &&
+ 	    dmabuf_is_uvm(owner->uvm_dmabufs[3])) {
+@@ -647,19 +656,19 @@
+ 	return fd;
+ }
+ 
+-int nac_core_owner_bind_file(u64 epoch, struct file *file, bool ll422)
++int nac_core_owner_bind_file(u64 epoch, struct file *file, bool ll422, u32 width, u32 height)
+ {
+     struct device *platform;
+     int ret = -EBUSY;
+ 
+-    if (!file)
++    if (!file || !nac_multires_dim_ok(width, height))
+         return -EINVAL;
+     platform = vdin_nac_get_vdin0_platform_device();
+     if (!platform)
+         return -ENODEV;
+     if (device_trylock(platform)) {
+         ret = platform->driver ?
+-            nac_core_owner_open_unstarted_mode(epoch, false, file, ll422) : -ENODEV;
++            nac_core_owner_open_unstarted_mode(epoch, false, file, ll422, width, height) : -ENODEV;
+         device_unlock(platform);
+     }
+     put_device(platform);
+@@ -668,7 +677,7 @@
+ 
+ int nac_core_owner_open_unstarted(u64 epoch)
+ {
+-    return nac_core_owner_open_unstarted_mode(epoch, false, NULL, false);
++    return nac_core_owner_open_unstarted_mode(epoch, false, NULL, false, 3840U, NAC_FRAME_HEIGHT);
+ }
+ 
+ int nac_core_owner_prestart_trial(u64 epoch)
+@@ -691,7 +700,7 @@
+         ret = -ENODEV;
+         goto unlock;
+     }
+-    ret = nac_core_owner_open_unstarted_mode(epoch, true, NULL, false);
++    ret = nac_core_owner_open_unstarted_mode(epoch, true, NULL, false, 3840U, NAC_FRAME_HEIGHT);
+     if (ret)
+         goto unlock;
+     close_ret = nac_core_owner_close_unstarted();
+--- a/common_drivers/drivers/media/nac_core/nac_core_receiver.c
++++ b/common_drivers/drivers/media/nac_core/nac_core_receiver.c
+@@ -106,8 +106,9 @@
+ static ssize_t capture_bind_write(struct file *ctl, const char __user *buf,
+                                   size_t count, loff_t *ppos)
+ {
+-    char cmd[64], *args, *fd_arg;
++    char cmd[128], *args, *fd_arg, *ep_arg, *w_arg, *h_arg;
+     unsigned int fd;
++    u32 width = 3840U, height = 2160U;
+     u64 epoch;
+     struct file *vdin;
+     int ret;
+@@ -123,12 +124,22 @@
+     cmd[count] = 0;
+     args = strim(cmd);
+     fd_arg = strsep(&args, " ");
+-    if (!args || kstrtouint(fd_arg, 10, &fd) || kstrtou64(args, 10, &epoch) || !epoch)
++    ep_arg = args ? strsep(&args, " ") : NULL;
++    if (!ep_arg || kstrtouint(fd_arg, 10, &fd) || kstrtou64(ep_arg, 10, &epoch) || !epoch)
+         return -EINVAL;
++    if (args) {
++        args = skip_spaces(args);
++        w_arg = strsep(&args, " ");
++        h_arg = args ? skip_spaces(args) : NULL;
++        if (!w_arg || !h_arg || !*h_arg ||
++            kstrtou32(w_arg, 10, &width) || kstrtou32(h_arg, 10, &height))
++            return -EINVAL;
++    }
+     vdin = fget(fd);
+     if (!vdin)
+         return -EBADF;
+-    ret = nac_core_owner_bind_file(epoch, vdin, file_inode(ctl)->i_private != NULL);
++    ret = nac_core_owner_bind_file(epoch, vdin, file_inode(ctl)->i_private != NULL,
++                                   width, height);
+     fput(vdin);
+     if (ret)
+         return ret;
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.h
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.h
+@@ -852,7 +852,10 @@
+ #define NAC_AMLY422_STRIDE 9600U
+ #define NAC_LL422_STRIDE 11520U
+ #define NAC_FRAME_HEIGHT 2160U
+-#define NAC_FRAME_BYTES(stride) PAGE_ALIGN((stride) * NAC_FRAME_HEIGHT)
++#define NAC_FRAME_BYTES(stride) PAGE_ALIGN((u64)(stride) * NAC_FRAME_HEIGHT)
++#define NAC_AMLY422_STRIDE_FOR(w) (((u32)(w) * 5U) / 2U)
++#define NAC_LL422_STRIDE_FOR(w) ((u32)(w) * 3U)
++#define NAC_FRAME_BYTES_FOR(stride, h) PAGE_ALIGN((u64)(stride) * (u64)(h))
+ 
+ struct vdin_nac_ext_pool {
+ 	u64 epoch;
+@@ -1398,12 +1401,58 @@
+ void vdin_pause_hw_write(struct vdin_dev_s *devp, bool rdma_en);
+ void vdin_reg_dmc_notifier(unsigned int index);
+ void vdin_unreg_dmc_notifier(unsigned int index);
++static inline bool nac_multires_dim_ok(u32 w, u32 h)
++{
++    return (w == 3840U && h == 2160U) ||
++           (w == 2560U && h == 1440U) ||
++           (w == 1920U && h == 1080U);
++}
++
++static inline bool nac_pool_geometry_info(u32 stride_bytes, u32 height,
++                                          u32 *width_out, bool *ll422_out)
++{
++    u32 w = 0;
++
++    if (height == 2160U)
++        w = 3840U;
++    else if (height == 1440U)
++        w = 2560U;
++    else if (height == 1080U)
++        w = 1920U;
++    else
++        return false;
++
++    if (stride_bytes == NAC_AMLY422_STRIDE_FOR(w)) {
++        if (width_out)
++            *width_out = w;
++        if (ll422_out)
++            *ll422_out = false;
++        return true;
++    }
++    if (stride_bytes == NAC_LL422_STRIDE_FOR(w)) {
++        if (width_out)
++            *width_out = w;
++        if (ll422_out)
++            *ll422_out = true;
++        return true;
++    }
++    return false;
++}
++
++static inline bool nac_pool_is_ll422(const struct vdin_nac_ext_pool *pool)
++{
++    bool ll422 = false;
++
++    return pool && nac_pool_geometry_info(pool->stride_bytes, pool->height,
++                                          NULL, &ll422) && ll422;
++}
++
+ /* T7 source-led HDMI chart: YUV422 on the wire, YUV444/8 carrier in memory. */
+ static inline bool nac_ll422_signal(const struct vdin_dev_s *d)
+ {
+     return d->dv.dv_flag && d->dv.low_latency && d->prop.dolby_vision &&
+            d->prop.low_latency && d->prop.color_format == TVIN_YUV422 &&
+-           d->prop.fps == 24 && d->fmt_info_p &&
++           d->prop.fps >= 23 && d->prop.fps <= 30 && d->fmt_info_p &&
+            d->fmt_info_p->scan_mode == TVIN_SCAN_MODE_PROGRESSIVE &&
+            !READ_ONCE(d->secure_en) && !READ_ONCE(d->mem_protected) &&
+            !READ_ONCE(d->prop.hdcp_sts);
+@@ -1418,17 +1467,24 @@
+ 
+ static inline bool nac_ll422_frame(const struct vdin_dev_s *d, const struct vframe_s *vf)
+ {
+-    return nac_ll422_carrier(d) && d->canvas_w == NAC_LL422_STRIDE &&
+-           d->canvas_active_w == NAC_LL422_STRIDE && d->canvas_h == NAC_FRAME_HEIGHT &&
++    const struct vdin_nac_ext_pool *pool = READ_ONCE(d->nac_ext_pool);
++    u32 expected_w = 0;
++    bool ll422 = false;
++
++    if (!pool || !nac_pool_geometry_info(pool->stride_bytes, pool->height,
++                                         &expected_w, &ll422) || !ll422)
++        return false;
++    return nac_ll422_carrier(d) && d->canvas_w == pool->stride_bytes &&
++           d->canvas_active_w == pool->stride_bytes && d->canvas_h == pool->height &&
+            !d->double_wr && !d->afbce_mode && !vf->mem_sec &&
+            !(vf->flag & VFRAME_FLAG_VIDEO_SECURE) && !(vf->type_ext & VIDTYPE_EXT_VDIN_HDCP) &&
+            vf->source_type == VFRAME_SOURCE_TYPE_HDMI &&
+            vf->type == (VIDTYPE_VIU_444 | VIDTYPE_VIU_FIELD | VIDTYPE_VIU_SINGLE_PLANE) &&
+            vf->bitdepth == (BITDEPTH_Y8 | BITDEPTH_U8 | BITDEPTH_V8) &&
+-           vf->width == 3840 && vf->height == NAC_FRAME_HEIGHT && vf->plane_num == 1 &&
++           vf->width == expected_w && vf->height == pool->height && vf->plane_num == 1 &&
+            !vf->canvas0_config[0].block_mode &&
+-           vf->canvas0_config[0].width == NAC_LL422_STRIDE &&
+-           vf->canvas0_config[0].height == NAC_FRAME_HEIGHT;
++           vf->canvas0_config[0].width == pool->stride_bytes &&
++           vf->canvas0_config[0].height == pool->height;
+ }
+ 
+ #endif /* __TVIN_VDIN_DRV_H */
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_canvas.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_canvas.c
+@@ -434,11 +434,16 @@
+ 	const struct vdin_nac_ext_pool *pool = devp->nac_ext_pool;
+ 	u64 expected_bytes, dma_limit = DMA_BIT_MASK(36);
+ 	unsigned int stride, i, j;
+-	bool ll422;
++	u32 expected_width = 0;
++	bool ll422 = false;
+ 
+ 	if (!pool)
+ 		return 1;
+-	ll422 = pool->stride_bytes == NAC_LL422_STRIDE;
++	if (!nac_pool_geometry_info(pool->stride_bytes, pool->height,
++				    &expected_width, &ll422)) {
++		pr_err("vdin0: NAC external pool rejected: stride/height\n");
++		return 1;
++	}
+ 
+ 	if (devp->index != 0 || devp->dtdata->hw_ver != VDIN_HW_T7 ||
+ 	    devp->work_mode != VDIN_WORK_MD_NORMAL ||
+@@ -446,7 +451,7 @@
+ 	    devp->afbce_valid || devp->double_wr ||
+ 	    devp->mem_type == VDIN_MEM_TYPE_SCT ||
+ 	    devp->secure_en || devp->mem_protected ||
+-	    devp->h_active != 3840 || devp->v_active != 2160 ||
++	    devp->h_active != expected_width || devp->v_active != pool->height ||
+ 	    (ll422 ? !nac_ll422_carrier(devp) :
+ 	     (devp->source_bitdepth != VDIN_COLOR_DEEPS_10BIT ||
+ 	      devp->full_pack != VDIN_422_FULL_PK_EN ||
+@@ -458,7 +463,8 @@
+ 		return 1;
+ 	}
+ 
+-	stride = ll422 ? NAC_LL422_STRIDE : roundup((devp->h_active * 5) / 2, devp->canvas_align);
++	stride = ll422 ? NAC_LL422_STRIDE_FOR(expected_width) :
++		roundup(NAC_AMLY422_STRIDE_FOR(expected_width), devp->canvas_align);
+ 	expected_bytes = PAGE_ALIGN((u64)stride * devp->v_active);
+ 	if (pool->stride_bytes != stride ||
+ 	    pool->frame_bytes < expected_bytes ||
+--- a/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/vdin/vdin_drv.c
+@@ -248,15 +248,18 @@
+     struct vdin_nac_binding *binding;
+     u64 max_addr = DMA_BIT_MASK(36);
+     unsigned int i, j;
++    u32 expected_width = 0;
++    bool ll422 = false;
+     int ret = -EINVAL;
+ 
+     if (!devp || !req || !devp->dev || !devp->dtdata ||
+         devp->index != 0 || devp->dtdata->hw_ver != VDIN_HW_T7 ||
+         req->epoch == 0 || req->num_slots != 10 ||
+         req->num_slots > VDIN_CANVAS_MAX_CNT ||
+-        (req->stride_bytes != NAC_AMLY422_STRIDE &&
+-         (req->stride_bytes != NAC_LL422_STRIDE || !file)) ||
+-        req->height != NAC_FRAME_HEIGHT || req->frame_bytes != NAC_FRAME_BYTES(req->stride_bytes))
++        !nac_pool_geometry_info(req->stride_bytes, req->height,
++                                &expected_width, &ll422) ||
++        (ll422 && !file) ||
++        req->frame_bytes != NAC_FRAME_BYTES_FOR(req->stride_bytes, req->height))
+         return -EINVAL;
+ 
+ #ifndef CONFIG_CMA
+@@ -484,17 +487,20 @@
+                         struct vf_entry *v = &fp->master[i];
+                         unsigned int state = READ_ONCE(v->status);
+                         struct vdin_dev_s *d = fp->priv;
+-                        bool ll422;
+-                        if (!d || !d->nac_ext_pool || d->nac_ext_pool->epoch != fp->nac_hold.epoch)
++                        u32 expected_width = 0;
++                        bool ll422 = false;
++                        if (!d || !d->nac_ext_pool || d->nac_ext_pool->epoch != fp->nac_hold.epoch ||
++                            !nac_pool_geometry_info(d->nac_ext_pool->stride_bytes,
++                                                    d->nac_ext_pool->height,
++                                                    &expected_width, &ll422))
+                             return;
+-                        ll422 = d->nac_ext_pool->stride_bytes == NAC_LL422_STRIDE;
+                         if (ll422 && (!d->nac_binding || READ_ONCE(d->nac_binding->stop_entered)))
+                             return;
+                         if (!(v->flag & VF_FLAG_NORMAL_FRAME) ||
+                             (state != VF_STATUS_WM && state != VF_STATUS_RL && state != VF_STATUS_RM) ||
+                             (fp->pool_flag & VDIN_VF_POOL_FREEZE) || v->vf.index != i ||
+                             v->vf.canvas0_config[0].phy_addr != s->address ||
+-                            v->vf.width != 3840 || v->vf.height != 2160 ||
++                            v->vf.width != expected_width || v->vf.height != d->nac_ext_pool->height ||
+                             (ll422 ? !nac_ll422_frame(d, &v->vf) :
+                              (!(v->vf.type & VIDTYPE_VIU_422) || (v->vf.type & VIDTYPE_COMPRESS))))
+                             return;
+@@ -530,7 +536,7 @@
+         if (b && p && !d->nac_removing && d->nac_session_file &&
+             (d->flags & VDIN_FLAG_DEC_STARTED) && !b->stop_entered &&
+             b->view.num_slots == 10 && b->view.epoch == id[0] &&
+-            (b->view.stride_bytes == NAC_LL422_STRIDE) == ll422) {
++            nac_pool_is_ll422(&b->view) == ll422) {
+             typeof(p->nac_hold.burst[0]) *s = &p->nac_hold.burst[id[1]];
+             spin_lock_irqsave(&p->wr_lock, flags);
+             if (p->nac_hold.epoch == id[0] && s->leased && !s->gpu_done &&
+@@ -574,7 +580,7 @@
+ 		if (b && p && !d->nac_removing && d->nac_session_file &&
+ 		    (d->flags & VDIN_FLAG_DEC_STARTED) && !b->stop_entered &&
+ 		    b->ever_start_attempted && b->view.num_slots == 10 &&
+-		    b->view.stride_bytes == NAC_AMLY422_STRIDE &&
++		    !nac_pool_is_ll422(&b->view) &&
+ 		    b->view.epoch == epoch && b->view.slots[3].allocation_id == allocation &&
+ 		    b->view.slots[3].generation == gen && seq) {
+ 			spin_lock_irqsave(&p->wr_lock, flags);
+@@ -1175,28 +1181,37 @@
+         held->mif_paddr != pool->slots[index].mif_paddr ||
+         (u64)vf->canvas0_config[0].phy_addr != (u64)held->mif_paddr)
+         goto out_unlock;
+-    /* Check the live canvas against the Owner layout again at handoff.
+-     * Source changes may preserve the slot address but change its geometry.
+-     * Only linear, one-plane full-pack 422 is accepted by this consumer.
+-     */
+-    if (pool->stride_bytes == NAC_LL422_STRIDE ? !nac_ll422_frame(devp, vf) :
+-        (!(vf->type & VIDTYPE_VIU_422) || (vf->type & VIDTYPE_COMPRESS) ||
+-         vf->bitdepth != (FULL_PACK_422_MODE | BITDEPTH_Y10 |
+-                          BITDEPTH_U10 | BITDEPTH_V10))) {
+-        ret = -EOPNOTSUPP;
+-        goto out_unlock;
+-    }
+-    if (READ_ONCE(devp->double_wr) || READ_ONCE(devp->afbce_mode) ||
+-        vf->plane_num != 1 || vf->canvas0_config[0].block_mode ||
+-        vf->canvas0_config[0].width != pool->stride_bytes ||
+-        vf->canvas0_config[0].height != pool->height ||
+-        vf->width != 3840 || vf->height != pool->height ||
+-        (pool->stride_bytes != NAC_LL422_STRIDE && (u64)vf->width * 5 / 2 != pool->stride_bytes) ||
+-        vf->height != 2160 ||
+-        (u64)pool->stride_bytes * pool->height > held->frame_bytes ||
+-        held->frame_bytes > pool->slots[index].mapped_bytes) {
+-        ret = -ERANGE;
+-        goto out_unlock;
++    {
++        u32 expected_width = 0;
++        bool ll422 = false;
++
++        if (!nac_pool_geometry_info(pool->stride_bytes, pool->height,
++                                    &expected_width, &ll422)) {
++            ret = -ERANGE;
++            goto out_unlock;
++        }
++        /* Check the live canvas against the Owner layout again at handoff.
++         * Source changes may preserve the slot address but change its geometry.
++         * Only linear, one-plane full-pack 422 is accepted by this consumer.
++         */
++        if (ll422 ? !nac_ll422_frame(devp, vf) :
++            (!(vf->type & VIDTYPE_VIU_422) || (vf->type & VIDTYPE_COMPRESS) ||
++             vf->bitdepth != (FULL_PACK_422_MODE | BITDEPTH_Y10 |
++                              BITDEPTH_U10 | BITDEPTH_V10))) {
++            ret = -EOPNOTSUPP;
++            goto out_unlock;
++        }
++        if (READ_ONCE(devp->double_wr) || READ_ONCE(devp->afbce_mode) ||
++            vf->plane_num != 1 || vf->canvas0_config[0].block_mode ||
++            vf->canvas0_config[0].width != pool->stride_bytes ||
++            vf->canvas0_config[0].height != pool->height ||
++            vf->width != expected_width || vf->height != pool->height ||
++            (!ll422 && (u64)vf->width * 5 / 2 != pool->stride_bytes) ||
++            (u64)pool->stride_bytes * pool->height > held->frame_bytes ||
++            held->frame_bytes > pool->slots[index].mapped_bytes) {
++            ret = -ERANGE;
++            goto out_unlock;
++        }
+     }
+     out->epoch = held->epoch;
+     out->allocation_id = held->allocation_id;
+@@ -2402,15 +2417,22 @@
+ 	 * A failed check leaves the owner quarantined until reboot as before.
+ 	 */
+ 	if (nac_e4l_start) {
++		u32 expected_width = 0;
++		bool ll422 = false;
++		bool geom_ok = devp->nac_ext_pool &&
++			nac_pool_geometry_info(devp->nac_ext_pool->stride_bytes,
++					       devp->nac_ext_pool->height,
++					       &expected_width, &ll422);
++
+ 		if (devp->index != 0 || !devp->dtdata ||
+ 		    devp->dtdata->hw_ver != VDIN_HW_T7 ||
+-		    !devp->nac_binding || !devp->nac_ext_pool ||
++		    !devp->nac_binding || !geom_ok ||
+ 		    !READ_ONCE(devp->nac_binding->ever_start_attempted) ||
+ 		    devp->nac_ext_pool->num_slots != 10 ||
+-		    devp->nac_ext_pool->height != 2160 ||
+ 		    devp->work_mode != VDIN_WORK_MD_NORMAL ||
+-		    devp->h_active != 3840 || devp->v_active != 2160 ||
+-		    (devp->nac_ext_pool->stride_bytes == NAC_LL422_STRIDE ?
++		    devp->h_active != expected_width ||
++		    devp->v_active != devp->nac_ext_pool->height ||
++		    (ll422 ?
+ 		     !nac_ll422_signal(devp) :
+ 		     (devp->format_convert != VDIN_FORMAT_CONVERT_YUV_YUV422 ||
+ 		      devp->full_pack != VDIN_422_FULL_PK_EN || !devp->afbce_valid)) ||
+@@ -2989,7 +3011,7 @@
+     /* After hardware close, fe_lock excludes new fd claims. Only cancel
+      * notifications that never granted a GPU read; exported frames still
+      * require their successful input fence. Preserve the display reference. */
+-    if (b->view.stride_bytes == NAC_LL422_STRIDE && b->stop_entered &&
++    if (nac_pool_is_ll422(&b->view) && b->stop_entered &&
+         fp->nac_hold.epoch == b->view.epoch) {
+         struct nac_frame_notice item;
+         spin_lock(&nac_fifo_lock);
+@@ -3237,7 +3259,7 @@
+ 		if (devp->dv.dv_config && devp->index == devp->dv.dv_path_idx &&
+ 		    !devp->dv_is_not_std) {
+ 			devp->dv.dv_config = 0;
+-			if (devp->nac_ext_pool && devp->nac_ext_pool->stride_bytes == NAC_LL422_STRIDE)
++			if (nac_pool_is_ll422(devp->nac_ext_pool))
+ 				vdin_arc_stop_provider(devp, &devp->dv.dv_vf_provider);
+ 			else
+ 				vdin_nac_provider_unreg(devp, &devp->dv.dv_vf_provider);

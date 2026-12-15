@@ -8,18 +8,45 @@ s=p.read_text()
 anchor="    if(select_mode(&r,modes,count,&target))return -1;"
 assert s.count(anchor)==1
 s="static int appliance;\n"+s
-s=s.replace(anchor,'''    if(select_mode(&r,modes,count,&target)){
-        if(!appliance || strcmp(r.eotf,"SDR") || r.interlace || r.h>1920 || r.v>1080)return -1;
-        const int sizes[][2]={{1920,1080},{1280,720}};
-        int found=0;
-        for(unsigned i=0;i<sizeof(sizes)/sizeof(sizes[0]);i++){
-            rx_info output=r;
-            output.h=sizes[i][0];output.v=sizes[i][1];
-            if(!select_mode(&output,modes,count,&target)){found=1;break;}
+helper = '''static int select_controller_mode(const rx_info *r, const struct drm_mode_modeinfo *modes,
+                                  unsigned count, struct drm_mode_modeinfo *target, int for_appliance)
+{
+    if (!select_mode(r, modes, count, target))
+        return 0;
+    if (!for_appliance || r->interlace)
+        return -1;
+    int bluray_compat = (getenv("NAC_BLURAY_1080P_HDR_COMPAT") &&
+                         !strcmp(getenv("NAC_BLURAY_1080P_HDR_COMPAT"), "1")) ||
+                        access("/storage/.config/night-arc/bluray-1080p-hdr-compat", F_OK) == 0;
+    if (r->h == 3840 && r->v == 2160 && bluray_compat && !strcmp(r->eotf, "SMPTE_ST_2048")) {
+        rx_info output = *r;
+        output.h = 1920;
+        output.v = 1080;
+        if (!select_mode(&output, modes, count, target)) {
+            printf("NIGHT_ARC_BLURAY_1080P_COMPAT input=%dx%d output=%s eotf=%s\\n",
+                   r->h, r->v, target->name, r->eotf);
+            return 0;
         }
-        if(!found)return -1;
-        printf("NIGHT_ARC_SCALED_SDR input=%dx%d output=%s\\n",r.h,r.v,target.name);
-    }''')
+        return -1;
+    }
+    if (strcmp(r->eotf, "SDR") || r->h > 1920 || r->v > 1080)
+        return -1;
+    const int sizes[][2] = {{1920, 1080}, {1280, 720}};
+    for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        rx_info output = *r;
+        output.h = sizes[i][0];
+        output.v = sizes[i][1];
+        if (!select_mode(&output, modes, count, target)) {
+            printf("NIGHT_ARC_SCALED_SDR input=%dx%d output=%s\\n", r->h, r->v, target->name);
+            return 0;
+        }
+    }
+    return -1;
+}
+'''
+assert s.count("static int v13c1_start(") == 1
+s=s.replace("static int v13c1_start(", helper + "static int v13c1_start(")
+s=s.replace(anchor, "    if(select_controller_mode(&r,modes,count,&target,appliance))return -1;")
 for old,new in [
     ('snprintf(dim,sizeof(dim),"%dx%d",r->h,r->v);',
      '(void)r;snprintf(dim,sizeof(dim),"%ux%u",mode->hdisplay,mode->vdisplay);'),

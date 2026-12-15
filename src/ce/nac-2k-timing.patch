@@ -1,0 +1,202 @@
+--- a/common_drivers/include/linux/amlogic/media/vout/hdmitx_common/hdmitx_mode.h
++++ b/common_drivers/include/linux/amlogic/media/vout/hdmitx_common/hdmitx_mode.h
+@@ -209,9 +209,9 @@
+ 	HDMIV_24_3440x1440p60hz,
+ 	HDMIV_25_2400x1200p90hz,
+ 	HDMIV_26_3840x1080p60hz,
++	HDMIV_27_2560x1440p60hz,
+ 	/*not supported in timing*/
+ 	HDMIV_2560x1080p60hz,
+-	HDMIV_2560x1440p60hz,
+ 	HDMIV_1280x600p60hz,
+ 	HDMIV_2560x1600p60hz,
+ 	HDMIV_3440x1440p60hz,
+@@ -248,6 +248,7 @@
+ #define HDMIV_3440x1440p60hz	HDMIV_24_3440x1440p60hz
+ #define HDMIV_2400x1200p90hz	HDMIV_25_2400x1200p90hz
+ #define HDMIV_3840x1080p60hz	HDMIV_26_3840x1080p60hz
++#define HDMIV_2560x1440p60hz	HDMIV_27_2560x1440p60hz
+ 
+ /* CEA TIMING STRUCT DEFINITION */
+ struct hdmi_timing {
+--- a/common_drivers/drivers/media/vout/hdmitx_common/hdmitx_mode.c
++++ b/common_drivers/drivers/media/vout/hdmitx_common/hdmitx_mode.c
+@@ -399,9 +399,11 @@
+ 		2482, 82, 20, 30, 32, 2400, 1252, 52, 17, 5, 30, 1200, 1, 1, 1, 2, 1},
+ 	{HDMIV_26_3840x1080p60hz, "3840x1080p60hzV", NULL, 1, 67500, 60000, 297000,
+ 		4400, 560, 176, 88, 296, 3840, 1125, 45, 4, 5, 36, 1080, 1, 1, 1, 32, 6},
++	{HDMIV_27_2560x1440p60hz, "2560x1440p60hzV", NULL, 1, 88787, 59950, 241500,
++		2720, 160, 48, 32, 80, 2560, 1481, 41, 3, 5, 33, 1440, 1, 1, 1, 16, 9},
+ };
+ 
+-#define VESA_TIMING_END HDMIV_26_3840x1080p60hz
++#define VESA_TIMING_END HDMIV_27_2560x1440p60hz
+ 
+ /*return NULL for invalid hdmi_timing.*/
+ const struct hdmi_timing *hdmitx_mode_index_to_hdmi_timing(u32 idx)
+--- a/common_drivers/drivers/media/vout/hdmitx21/hw/hw_clk.c
++++ b/common_drivers/drivers/media/vout/hdmitx21/hw/hw_clk.c
+@@ -585,6 +585,7 @@
+ 	{{HDMI_34_1920x1080p30_16x9,
+ 	  HDMI_32_1920x1080p24_16x9,
+ 	  HDMI_33_1920x1080p25_16x9,
++	  HDMIV_21_2048x1080p24hz,
+ 	  HDMI_VIC_END},
+ 		5940000, 4, 2, 2, VID_PLL_DIV_5, 1, 1, 1, 1, 1},
+ 	{{HDMI_89_2560x1080p50_64x27,
+@@ -677,6 +678,9 @@
+ 	{{HDMIV_2400x1200p90hz,
+ 	  HDMI_VIC_END},
+ 		5600000, 2, 1, 1, VID_PLL_DIV_5, 2, 1, 1, 1, 1},
++	{{HDMIV_27_2560x1440p60hz,
++	  HDMI_VIC_END},
++		4830000, 2, 1, 1, VID_PLL_DIV_5, 2, 1, 1, 1, 1},
+ 	{{HDMI_1_640x480p60_4x3,
+ 	  HDMI_VIC_END},
+ 		4028000, 4, 4, 2, VID_PLL_DIV_5, 1, 1, 1, 1, 1},
+@@ -707,6 +711,7 @@
+ 	{{HDMI_34_1920x1080p30_16x9,
+ 	  HDMI_32_1920x1080p24_16x9,
+ 	  HDMI_33_1920x1080p25_16x9,
++	  HDMIV_21_2048x1080p24hz,
+ 	  HDMI_VIC_END},
+ 		3712500, 2, 2, 2, VID_PLL_DIV_6p25, 1, 1, 1, 1, 1},
+ 	{{HDMI_89_2560x1080p50_64x27,
+@@ -730,6 +735,9 @@
+ 	  HDMI_101_4096x2160p50_256x135,
+ 	  HDMI_VIC_END},
+ 		3712500, 1, 1, 2, VID_PLL_DIV_6p25, 1, 1, 1, 1, 1},
++	{{HDMIV_27_2560x1440p60hz,
++	  HDMI_VIC_END},
++		3018750, 1, 1, 2, VID_PLL_DIV_6p25, 1, 1, 1, 1, 1},
+ 	{{HDMI_1_640x480p60_4x3,
+ 	  HDMI_VIC_END},
+ 		5035000, 4, 4, 2, VID_PLL_DIV_6p25, 1, 1, 1, 1, 1},
+@@ -763,6 +771,7 @@
+ 	{{HDMI_34_1920x1080p30_16x9,
+ 	  HDMI_32_1920x1080p24_16x9,
+ 	  HDMI_33_1920x1080p25_16x9,
++	  HDMIV_21_2048x1080p24hz,
+ 	  HDMI_VIC_END},
+ 		4455000, 2, 2, 2, VID_PLL_DIV_7p5, 1, 1, 1, 1, 1},
+ 	{{HDMI_89_2560x1080p50_64x27,
+@@ -786,6 +795,9 @@
+ 	  HDMI_96_3840x2160p50_16x9,
+ 	  HDMI_VIC_END},
+ 		4455000, 1, 1, 2, VID_PLL_DIV_7p5, 1, 1, 1, 1, 1},
++	{{HDMIV_27_2560x1440p60hz,
++	  HDMI_VIC_END},
++		3622500, 1, 1, 2, VID_PLL_DIV_7p5, 1, 1, 1, 1, 1},
+ 	{{HDMI_1_640x480p60_4x3,
+ 	  HDMI_VIC_END},
+ 		3021000, 2, 4, 2, VID_PLL_DIV_7p5, 1, 1, 1, 1, 1},
+--- a/common_drivers/drivers/media/vout/hdmitx21/hw/hw_t7.c
++++ b/common_drivers/drivers/media/vout/hdmitx21/hw/hw_t7.c
+@@ -181,6 +181,21 @@
+ 		WAIT_FOR_PLL_LOCKED(ANACTRL_HDMIPLL_CTRL0);
+ 		HDMITX_INFO("HPLL: 0x%x\n", hd21_read_reg(ANACTRL_HDMIPLL_CTRL0));
+ 		break;
++	case 4830000:
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL0, 0x3b0004c9);
++		if (frac_rate)
++			hd21_write_reg(ANACTRL_HDMIPLL_CTRL1, 0x00001910);
++		else
++			hd21_write_reg(ANACTRL_HDMIPLL_CTRL1, 0x00008000);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL2, 0x00000000);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL3, 0x6a685c00);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL4, 0x43231290);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL5, 0x2927200a);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL6, 0x56540028);
++		hd21_set_reg_bits(ANACTRL_HDMIPLL_CTRL0, 0x0, 29, 1);
++		WAIT_FOR_PLL_LOCKED(ANACTRL_HDMIPLL_CTRL0);
++		HDMITX_INFO("HPLL: 0x%x\n", hd21_read_reg(ANACTRL_HDMIPLL_CTRL0));
++		break;
+ 	case 4455000:
+ 		hd21_write_reg(ANACTRL_HDMIPLL_CTRL0, 0x3b0004b9);
+ 		if (frac_rate)
+@@ -250,6 +265,21 @@
+ 		WAIT_FOR_PLL_LOCKED(ANACTRL_HDMIPLL_CTRL0);
+ 		HDMITX_INFO("HPLL: 0x%x\n", hd21_read_reg(ANACTRL_HDMIPLL_CTRL0));
+ 		break;
++	case 3622500:
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL0, 0x3b000496);
++		if (frac_rate)
++			hd21_write_reg(ANACTRL_HDMIPLL_CTRL1, 0x000192cc);
++		else
++			hd21_write_reg(ANACTRL_HDMIPLL_CTRL1, 0x0001e000);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL2, 0x00000000);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL3, 0x6a685c00);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL4, 0x43231290);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL5, 0x2927200a);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL6, 0x56540028);
++		hd21_set_reg_bits(ANACTRL_HDMIPLL_CTRL0, 0x0, 29, 1);
++		WAIT_FOR_PLL_LOCKED(ANACTRL_HDMIPLL_CTRL0);
++		HDMITX_INFO("HPLL: 0x%x\n", hd21_read_reg(ANACTRL_HDMIPLL_CTRL0));
++		break;
+ 	case 3450000:
+ 		hd21_write_reg(ANACTRL_HDMIPLL_CTRL0, 0x3b00048f);
+ 		hd21_write_reg(ANACTRL_HDMIPLL_CTRL1, 0x00018000);
+@@ -295,6 +325,21 @@
+ 		hd21_write_reg(ANACTRL_HDMIPLL_CTRL2, 0x00000000);
+ 		hd21_write_reg(ANACTRL_HDMIPLL_CTRL3, 0x4a691c00);
+ 		hd21_write_reg(ANACTRL_HDMIPLL_CTRL4, 0x33771290);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL5, 0x3927000a);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL6, 0x50540000);
++		hd21_set_reg_bits(ANACTRL_HDMIPLL_CTRL0, 0x0, 29, 1);
++		WAIT_FOR_PLL_LOCKED(ANACTRL_HDMIPLL_CTRL0);
++		HDMITX_INFO("HPLL: 0x%x\n", hd21_read_reg(ANACTRL_HDMIPLL_CTRL0));
++		break;
++	case 3018750:
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL0, 0x3b00047d);
++		if (frac_rate)
++			hd21_write_reg(ANACTRL_HDMIPLL_CTRL1, 0x00014faa);
++		else
++			hd21_write_reg(ANACTRL_HDMIPLL_CTRL1, 0x00019000);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL2, 0x00000000);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL3, 0x4a691c00);
++		hd21_write_reg(ANACTRL_HDMIPLL_CTRL4, 0x33771290);
+ 		hd21_write_reg(ANACTRL_HDMIPLL_CTRL5, 0x3927000a);
+ 		hd21_write_reg(ANACTRL_HDMIPLL_CTRL6, 0x50540000);
+ 		hd21_set_reg_bits(ANACTRL_HDMIPLL_CTRL0, 0x0, 29, 1);
+--- a/common_drivers/drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c
++++ b/common_drivers/drivers/media/vout/hdmitx21/hw/hdmi_tx_hw.c
+@@ -626,8 +626,7 @@
+ 	if (!tx_hw || !global_tx_hw->chip_data)
+ 		return -EINVAL;
+ 
+-	/*hdmitx21 VESA mode is not supported yet*/
+-	if (vic == HDMI_0_UNKNOWN || vic > HDMI_CEA_VIC_END)
++	if (vic == HDMI_0_UNKNOWN || (vic > HDMI_CEA_VIC_END && vic < HDMITX_VESA_OFFSET))
+ 		return -EINVAL;
+ 
+ 	timing = hdmitx_mode_vic_to_hdmi_timing(vic);
+--- a/common_drivers/drivers/media/vout/hdmitx20/hw/hdmi_tx_hw.c
++++ b/common_drivers/drivers/media/vout/hdmitx20/hw/hdmi_tx_hw.c
+@@ -688,6 +688,7 @@
+ 		HDMIV_24_3440x1440p60hz,
+ 		HDMIV_25_2400x1200p90hz,
+ 		HDMIV_26_3840x1080p60hz,
++		HDMIV_27_2560x1440p60hz,
+ 	};
+ 
+ 	for (i = 0; i < ARRAY_SIZE(ip_support_vics); i++) {
+--- a/common_drivers/drivers/media/vout/hdmitx21/hdmi_tx_video.c
++++ b/common_drivers/drivers/media/vout/hdmitx21/hdmi_tx_video.c
+@@ -59,6 +59,8 @@
+ 		if (!hdev->frl_rate)
+ 			/* TODO, clear under FRL */
+ 			info->video_code = 0;
++	if (para->timing.vic >= HDMITX_VESA_OFFSET)
++		info->video_code = 0;
+ 	/* refer to CTA-861-H Page 69 */
+ 	if (info->video_code >= 128)
+ 		info->version = 3;
+@@ -100,7 +102,7 @@
+ 	struct hdmi_format_para *param = &hdev->tx_comm.fmt_para;
+ 	int ret = -1;
+ 
+-	if (videocode >= HDMITX_VESA_OFFSET) {
++	if (videocode >= HDMITX_VESA_OFFSET && is_dvi_device(&hdev->tx_comm.rxcap)) {
+ 		param->cs = HDMI_COLORSPACE_RGB;
+ 		param->cd = COLORDEPTH_24B;
+ 		HDMITX_INFO("VESA only support RGB format\n");

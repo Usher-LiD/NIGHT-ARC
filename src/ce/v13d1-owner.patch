@@ -22,7 +22,7 @@
      s->route=1;
      if(vfm_has_route()!=1)return -1;
      struct tvin_parm_s parm={0};parm.index=0;parm.port=TVIN_PORT_HDMI0;parm.info=info;
-+    if (capture_epoch && expected_profile == 2) {
++    if (capture_epoch && (expected_profile == 2 || expected_profile == 4)) {
 +        rx_info live = {0};
 +        struct tvin_info_s sig = {0};
 +        if (stop_requested || !capture_armed || read_rx_info(&live,false) ||

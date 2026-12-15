@@ -10,8 +10,11 @@ static void presenter_tick(v13c1_session *s)
     const char *script=getenv("NIGHT_ARC_DISPLAY_OWNER");
     const char *path=getenv("NIGHT_ARC_PRESENT_SOCKET");
     if(getenv("NIGHT_ARC_SELECT_FILM") && !getenv("NIGHT_ARC_FILM_ENTRY")) return;
-    if(!script || !path || s->baseline.h!=3840 || s->baseline.v!=2160 ||
-       s->baseline.rate100<2390 || s->baseline.rate100>2409 ||
+    if(!script || !path ||
+       !((s->baseline.h==3840 && s->baseline.v==2160) ||
+         (s->baseline.h==2560 && s->baseline.v==1440) ||
+         (s->baseline.h==1920 && s->baseline.v==1080)) ||
+       s->baseline.rate100<2390 || s->baseline.rate100>3005 ||
        (access("/run/night-arc-mapping-request",F_OK) &&
         (!getenv("NIGHT_ARC_MANUAL_TRIAL") || strcmp(getenv("NIGHT_ARC_MANUAL_TRIAL"),"1")))) return;
     if(presenter_pid>0){

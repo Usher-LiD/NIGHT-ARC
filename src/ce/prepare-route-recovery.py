@@ -43,7 +43,7 @@ part = replace(part, "    gpu = fp->nac_hold.epoch == b->view.epoch && fp->nac_h
     retained = fp->nac_hold.retained;
     outstanding = fp->nac_hold.outstanding;
     empty_hdr = d->nac_session_file && b->stop_entered && b->ever_start_attempted &&
-                b->view.stride_bytes == NAC_AMLY422_STRIDE &&
+                !nac_pool_is_ll422(&b->view) &&
                 b->view.num_slots == ARRAY_SIZE(fp->nac_hold.burst) &&
                 fp->nac_hold.playback && !retained && !b->nac_claimed_once &&
                 !fp->nac_hold.entry;

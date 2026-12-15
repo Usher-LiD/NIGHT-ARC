@@ -28,8 +28,9 @@ replace(main, '|| !strcmp(argv[1],"--owner-current")))',
         '|| !strcmp(argv[1],"--owner-current") || !strcmp(argv[1],"--foreground-current")))')
 replace(main, 'capture_current = !strcmp(argv[1],"--owner-current");',
         '''appliance = !strcmp(argv[1],"--foreground-current");
-        if (appliance) osd_profile = 2;
+        if (appliance) osd_profile = 99;
         capture_current = appliance || !strcmp(argv[1],"--owner-current");''')
+replace("src/v13d1-owner.inc", "if (v13c1_acquire(s, &r, &info, 2))", "if (v13c1_acquire(s, &r, &info, 99))")
 replace(follow, "if (capture_current) {", "if (capture_current && !appliance) {")
 anchor = "static int v13c1_start("
 replace(follow, anchor, "static int wait_foreground_reader(v13c1_session *, const rx_info *);\n" + anchor)

@@ -29,7 +29,7 @@ static void nac_native_vsync_start(struct vdin_dev_s *devp, bool guard_hdr)
     const struct vdin_nac_ext_pool *pool = devp->nac_ext_pool;
 
     if (devp->index || !is_meson_t7_cpu() || devp->parm.port != TVIN_PORT_HDMI0 ||
-        (pool && (!guard_hdr || pool->stride_bytes != NAC_AMLY422_STRIDE)) ||
+        (pool && (!guard_hdr || nac_pool_is_ll422(pool))) ||
         !data || irqd_to_hwirq(data) != 242)
         return;
     spin_lock_irqsave(&nac_native_vsync_lock, flags);
