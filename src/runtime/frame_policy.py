@@ -1,10 +1,17 @@
 """Display calibration for the active sink."""
+import os
 import time
 import struct
-from backend import calibration_path, calibration_value, curve_settings, mapping_style
+from backend import calibration_path, calibration_value, curve_settings, downstream_edid, mapping_style
+from nac_output_format import resolve_sdr_gamut
+
+_GAMUT_CODE = {"bt709": 1, "dci_p3": 2, "bt2020": 3}
+_WIRE_CODE = {"bt709": 1, "bt2020": 2}
+_DRM_CS_NAMES = {"0": "rgb", "1": "y422", "2": "y444", "3": "y420"}
+
 
 class FramePolicy:
-    def __init__(self):
+    def __init__(self, color_space=None, output_bit_depth=None):
         self.display=(0.,0.)
         self.effective_display=None
         self.style=("spline","1.00")
@@ -12,11 +19,41 @@ class FramePolicy:
         self.plus_curve="source"
         self.default_flags=3
         self.next_check=0.
+        if color_space is None:
+            color_space = os.environ.get("NAC_ACTIVE_COLORSPACE") or _DRM_CS_NAMES.get(
+                os.environ.get("NAC_TX_COLORSPACE"), "y444"
+            )
+        self.color_space = color_space
+        if output_bit_depth is None:
+            raw_depth = os.environ.get("NAC_OUTPUT_DEPTH") or os.environ.get("NAC_LL422_OUTPUT_DEPTH") or "10"
+            output_bit_depth = int(raw_depth) if raw_depth in ("8", "10", "12") else 10
+        self.output_bit_depth = int(output_bit_depth)
+        init_wire = os.environ.get("NAC_SDR_PRIMARIES") or "bt2020"
+        if init_wire not in ("bt709", "bt2020"):
+            init_wire = "bt2020"
+        init_mode = os.environ.get("NAC_SDR_GAMUT_MODE") or init_wire
+        if init_mode not in _GAMUT_CODE:
+            init_mode = init_wire
+        self.sdr_gamut_pref = "auto"
+        self.gamut_mode = init_mode
+        self.wire_primaries = init_wire
+
+    def _resolve_gamut(self, pref):
+        if pref in ("bt709", "dci_p3", "bt2020"):
+            return resolve_sdr_gamut(b"", color_space=self.color_space, sdr_gamut_pref=pref)
+        try:
+            edid = downstream_edid()
+        except (OSError, ValueError):
+            edid = None
+        if edid is not None:
+            return resolve_sdr_gamut(edid, color_space=self.color_space, sdr_gamut_pref=pref)
+        return self.gamut_mode, self.wire_primaries
 
     def refresh(self):
         now=time.monotonic()
         if now<self.next_check: return
         self.next_check=now+.25
+        gamut_pref="auto"
         try:
             screen=calibration_path()
             curves=curve_settings(screen)
@@ -30,17 +67,29 @@ class FramePolicy:
             if (p and not 0<peak<=10000) or not 0<=black<10000 or (p and b and black>=peak):
                 raise ValueError('display range')
             self.default_flags=int(not p) | (int(not b)<<1)
+            gamut_pref=calibration_value(screen,'sdr_gamut') or "auto"
         except (OSError,ValueError):
             peak,black=0.,0.
             self.default_flags=3
             self.style=("spline","1.00")
             self.prefer_authored=True
             self.plus_curve="source"
+            gamut_pref="auto"
         self.display=peak,black
+        self.sdr_gamut_pref=gamut_pref
+        self.gamut_mode,self.wire_primaries=self._resolve_gamut(gamut_pref)
 
     def display_packet(self):
         if self.effective_display is None: return b""
-        return struct.pack("=ddB",*self.effective_display,self.default_flags)
+        return struct.pack(
+            "=ddB4B",
+            *self.effective_display,
+            self.default_flags,
+            _GAMUT_CODE.get(self.gamut_mode, 3),
+            _WIRE_CODE.get(self.wire_primaries, 2),
+            1 if self.output_bit_depth == 8 else 0,
+            0,
+        )
 
     def source_style(self, fields, hdr10plus=False):
         # A positive target denotes a validated author curve, including one

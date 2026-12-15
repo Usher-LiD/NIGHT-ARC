@@ -424,16 +424,17 @@ def reprobe_hdmi_output():
     Path("/sys/class/drm/card0-HDMI-A-1/status").write_text("detect")
     return True
 
-def sdr_target(edid):
-    caps=sink_capabilities(edid)
-    # The mapped film normally leaves the Cube as non-constant luminance YCC.
-    return "bt2020" if "BT.2020 YCC" in caps else "bt709"
+def sdr_target(edid, color_space="y444"):
+    from nac_output_format import resolve_sdr_gamut
+    return resolve_sdr_gamut(edid, color_space=color_space, sdr_gamut_pref="auto")[1]
 
-SDR_GAMUT_OPTIONS={"auto":"跟随显示设备","bt709":"BT.709"}
+SDR_GAMUT_OPTIONS={"auto":"跟随显示设备","bt709":"BT.709","dci_p3":"DCI-P3","bt2020":"强制 BT.2020"}
 
-def film_sdr_target(edid):
+def film_sdr_target(edid, color_space="y444"):
+    from nac_output_format import resolve_sdr_gamut
     screen=CONFIG_DIR/"screens"/hashlib.sha256(edid).hexdigest()
-    return "bt709" if _read_setting(screen,"sdr_gamut")=="bt709" else sdr_target(edid)
+    pref=_read_setting(screen,"sdr_gamut") or "auto"
+    return resolve_sdr_gamut(edid, color_space=color_space, sdr_gamut_pref=pref)[0]
 
 def calibration_path():
     return CONFIG_DIR/"screens"/hashlib.sha256(downstream_edid()).hexdigest()
@@ -751,17 +752,39 @@ def supported_mapping_input(rx):
     from hdmi_source import legacy_avi, supported_matrix
     return supported_matrix(legacy_avi()[1])
 
-def mapped_display_status():
+_GAMUT_CODE_MAP={1:"bt709",2:"dci_p3",3:"bt2020"}
+_WIRE_CODE_MAP={1:"bt709",2:"bt2020"}
+_GAMUT_LABELS={"bt709":"SDR · BT.709","dci_p3":"SDR · DCI-P3","bt2020":"SDR · BT.2020"}
+
+def mapped_route_details():
     endpoint=os.environ.get("NIGHT_ARC_PRESENT_SOCKET")
     try:
         if not endpoint: raise ValueError
         data=Path(endpoint).with_suffix(".route").read_bytes()
         if len(data) not in (17,21): raise ValueError
         peak,black,flags=struct.unpack_from("=ddB",data)
-        return (f"{peak:g} cd/m²"+("（lib 推定）" if flags&1 else ""),
-                f"{black:g} cd/m²"+("（lib 推定）" if flags&2 else ""))
+        gamut_mode=wire_primaries=None
+        dither_8bit=False
+        if len(data)==21:
+            g_code,w_code,dither,_=struct.unpack_from("=4B",data,17)
+            gamut_mode=_GAMUT_CODE_MAP.get(g_code)
+            wire_primaries=_WIRE_CODE_MAP.get(w_code)
+            dither_8bit=bool(dither)
+        return dict(peak=peak,black=black,flags=flags,gamut_mode=gamut_mode,
+                    wire_primaries=wire_primaries,dither_8bit=dither_8bit)
     except (OSError,ValueError,struct.error):
+        return None
+
+def mapped_gamut_label(gamut_mode):
+    return _GAMUT_LABELS.get(gamut_mode,"")
+
+def mapped_display_status():
+    details=mapped_route_details()
+    if details is None:
         return ("待确认","待确认")
+    peak,black,flags=details["peak"],details["black"],details["flags"]
+    return (f"{peak:g} cd/m²"+("（lib 推定）" if flags&1 else ""),
+            f"{black:g} cd/m²"+("（lib 推定）" if flags&2 else ""))
 
 def mapping_available():
     endpoint=os.environ.get("NIGHT_ARC_PRESENT_SOCKET")
@@ -850,10 +873,28 @@ def status():
             hz=int(num)/int(den)
         output_mode=timing_text(w,h,scan.lower(),hz)
     hdr=input_hdr_text(rx)
+    tx_space=tx.get("Colourspace","—")
+    tx_eotf=tx.get("EOTF","—")
+    tx_depth=tx.get("Colour depth","")
+    tx_gamut=tx.get("Colourimetry","未声明")
+    if display_route()=="81³ 映射":
+        details=mapped_route_details()
+        gamut_mode=details.get("gamut_mode") if details else None
+        if not gamut_mode:
+            try:
+                from nac_output_format import RX_COLORSPACE_MAP
+                cs=RX_COLORSPACE_MAP.get(tx_space,"y444")
+                gamut_mode=film_sdr_target(downstream_edid(),color_space=cs)
+            except (OSError,ValueError,ImportError):
+                gamut_mode=None
+        if gamut_mode in _GAMUT_LABELS:
+            tx_gamut=_GAMUT_LABELS[gamut_mode]
+        if tx_depth=="8-bit" and ((details and details.get("dither_8bit")) or os.environ.get("NAC_OUTPUT_DEPTH")=="8"):
+            tx_depth="8-bit（抖动）"
     return [("HDMI 输入",input_mode),
             ("输入格式",colour_text(rx.get("Color Space","—").split("-")[-1],hdr)),
             ("当前画面","NIGHT ARC 系统设置"),
             ("HDMI 输出",output_mode),
-            ("输出格式",colour_text(tx.get("Colourspace","—"),tx.get("EOTF","—"),tx.get("Colour depth",""))),
-            ("输出色域",tx.get("Colourimetry","未声明")),
+            ("输出格式",colour_text(tx_space,tx_eotf,tx_depth)),
+            ("输出色域",tx_gamut),
             ("输入分流",input_policy(rx,hdr))]

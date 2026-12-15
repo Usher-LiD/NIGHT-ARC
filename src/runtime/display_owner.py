@@ -1,6 +1,7 @@
 """Serve a single output pool using the native foreground's inherited DRM fd."""
 import array
 import fcntl
+import hashlib
 import io
 import re
 import os
@@ -14,6 +15,15 @@ from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
 from backend import fields,mapping_requested
+from nac_output_format import (
+    HDMI_CONNECTOR_ID,
+    colourimetry_matches,
+    commit_connector_properties,
+    get_connector_properties,
+    negotiate_mapped_format,
+    read_dc_cap,
+    set_connector_color_format,
+)
 from presentation import DisplayFileCleanupError,PlaneCommit,Presentation,receive_pool,register_output_pool,remove_framebuffer
 from plane_layout import properties,query
 
@@ -81,8 +91,10 @@ def fractional_timing(fd, directory, *, fractional=True):
     return revert
 
 
-def mapped_gamut():
-    return "BT.709" if os.environ.get("NAC_SDR_PRIMARIES")=="bt709" else "BT.2020"
+_WIRE_CODE_MAP={1:"bt709",2:"bt2020"}
+
+def mapped_gamut(wire_primaries=None):
+    return "BT.709" if (wire_primaries or os.environ.get("NAC_SDR_PRIMARIES"))=="bt709" else "BT.2020"
 
 def native_policy():
     if os.environ.get("NAC_SINK_SDR_ONLY")=="1":
@@ -90,25 +102,26 @@ def native_policy():
         return "2","1" if target=="bt709" else "2"
     return "1","0"
 
-def wait_output(eotf, enabled):
+def wait_output(eotf, enabled, wire_primaries=None):
     deadline=time.monotonic()+3
     streak=0
     while enabled() and time.monotonic()<deadline:
         tx=fields("/sys/class/amhdmitx/amhdmitx0/config")
         if eotf=="native":
             # A follow-sink policy may already be outputting SDR here.
-            valid=(tx.get("EOTF")=="SDR" and tx.get("Colourimetry")==("BT.709" if native_policy()[1]=="1" else "BT.2020")
+            native_gamut="BT.709" if native_policy()[1]=="1" else "BT.2020"
+            valid=(tx.get("EOTF")=="SDR" and colourimetry_matches(tx,native_gamut)
                    if os.environ.get("NAC_SINK_SDR_ONLY")=="1" else
                    tx.get("EOTF") in ("SDR","HDR10","HDR10+","HDR10Plus"))
         else:
-            valid=tx.get("EOTF")==eotf and tx.get("Colourimetry")==mapped_gamut()
+            valid=tx.get("EOTF")==eotf and colourimetry_matches(tx,mapped_gamut(wire_primaries))
         matches=tx.get("VIC","").endswith("3840x2160p24hz") and valid
         streak=streak+1 if matches else 0
         if streak>=3: return
         time.sleep(.04)
     raise RuntimeError(f"2160p24 {eotf} output did not stabilize")
 
-def prepare_sdr(enabled):
+def prepare_sdr(enabled, get_wire=None):
     # Validate the HDR route during capture warm-up. Keep HDR on the wire
     # until the producer sends its first fence-complete mapped buffer.
     reader=Path(os.environ["NIGHT_ARC_READER_READY"])
@@ -129,18 +142,20 @@ def prepare_sdr(enabled):
         raise RuntimeError("Unexpected initial output policy")
     def switch():
         begin=time.monotonic_ns()
-        policy,native_force=native_policy()
-        force="1" if mapped_gamut()=="BT.709" else "2"
-        if force!=native_force:
+        policy,_=native_policy()
+        wire=get_wire() if get_wire else os.environ.get("NAC_SDR_PRIMARIES","bt2020")
+        force="1" if mapped_gamut(wire)=="BT.709" else "2"
+        if (params/"force_output").read_text().strip()!=force:
             (params/"force_output").write_text(force)
-        if policy!="2":
+        if policy!="2" or (params/"hdr_policy").read_text().strip()!="2":
             (params/"hdr_policy").write_text("2")
         print("NIGHT_ARC_SDR_REQUEST",begin,time.monotonic_ns(),flush=True)
         return begin
     return switch
 
 def exchange(channel,queue,wait,enabled,trace=None,before_first=None,preview_frames=0,
-             native_trace=None,restore_hdr=None,first_ready=None,presented=None,playback=False,latency=None):
+             native_trace=None,restore_hdr=None,first_ready=None,presented=None,playback=False,latency=None,
+             before_commit=None):
     # The renderer sends READY only after GPU completion. Each reply grants
     # exclusive write ownership of a slot, or ends this pool's session.
     channel.settimeout(.2)
@@ -186,6 +201,8 @@ def exchange(channel,queue,wait,enabled,trace=None,before_first=None,preview_fra
                 channel.sendall(bytes([slot]))
                 next_slot=slot
                 break
+            if before_commit:
+                before_commit(packet[9:])
             if switch:
                 switch()
                 if native_trace is None and not playback: switch=None
@@ -304,33 +321,76 @@ def serve(drm_fd,menu_fb,path):
                         queue=Presentation(len(fbs),92,commit)
                         requested_ns=None
                         stable=0
+                        saved_connector=None
+                        active_wire_primaries="bt709" if os.environ.get("NAC_SDR_PRIMARIES")=="bt709" else "bt2020"
+                        def apply_mapped_connector():
+                            nonlocal saved_connector,active_wire_primaries
+                            if saved_connector is not None:
+                                return
+                            try:
+                                from backend import CONFIG_DIR,_read_setting,downstream_edid
+                                sink=downstream_edid()
+                                screen=CONFIG_DIR/"screens"/hashlib.sha256(sink).hexdigest()
+                                gamut_pref=_read_setting(screen,"sdr_gamut") or "auto"
+                                fmt=negotiate_mapped_format(sink,read_dc_cap(),3840,2160,24.0,is_lldv=False,sdr_gamut_pref=gamut_pref)
+                                active_wire_primaries=fmt.wire_primaries
+                                props=get_connector_properties(drm_fd,HDMI_CONNECTOR_ID)
+                                cur_cs=props.get("color_space",(0,None))[1]
+                                cur_depth=props.get("color_depth",(0,None))[1]
+                                if cur_cs!=fmt.drm_color_space or cur_depth!=fmt.bit_depth:
+                                    saved_connector=set_connector_color_format(drm_fd,fmt.color_space,fmt.bit_depth)
+                            except (OSError,ValueError,KeyError,ImportError):
+                                pass
+                        def sync_wire(status):
+                            nonlocal active_wire_primaries,requested_ns,stable
+                            if len(status)!=21:
+                                return
+                            _,w_code,_,_=struct.unpack_from("=4B",status,17)
+                            next_wire=_WIRE_CODE_MAP.get(w_code)
+                            if not next_wire or next_wire==active_wire_primaries:
+                                return
+                            active_wire_primaries=next_wire
+                            if requested_ns is not None:
+                                params=Path("/sys/module/aml_media/parameters")
+                                (params/"force_output").write_text("1" if next_wire=="bt709" else "2")
+                                requested_ns=time.monotonic_ns()
+                                stable=0
                         def arm_sdr():
                             nonlocal stable
-                            apply=prepare_sdr(enabled)
+                            apply=prepare_sdr(enabled,lambda:active_wire_primaries)
                             def switch():
                                 nonlocal requested_ns,restore_output
                                 if requested_ns is None:
+                                    apply_mapped_connector()
                                     restore_output=restore_hdr
                                     requested_ns=apply()
                             if os.environ.get("NIGHT_ARC_EARLY_SDR_TRIAL")=="1":
                                 switch()
-                                wait_output("SDR",enabled)
+                                wait_output("SDR",enabled,active_wire_primaries)
                                 stable=3
                                 print("NIGHT_ARC_SDR_READY",requested_ns,time.monotonic_ns(),flush=True)
                                 return None
                             return switch
                         def restore_hdr():
-                            nonlocal requested_ns,stable,restore_output
+                            nonlocal requested_ns,stable,restore_output,saved_connector
                             params=Path("/sys/module/aml_media/parameters")
-                            if native_policy()[0]!="2":
-                                try:
-                                    (params/"hdr_policy").write_text("1")
-                                finally:
-                                    (params/"force_output").write_text("0")
-                            else:
-                                native_force=native_policy()[1]
-                                if (params/"force_output").read_text().strip()!=native_force:
-                                    (params/"force_output").write_text(native_force)
+                            try:
+                                if native_policy()[0]!="2":
+                                    try:
+                                        (params/"hdr_policy").write_text("1")
+                                    finally:
+                                        (params/"force_output").write_text("0")
+                                else:
+                                    native_force=native_policy()[1]
+                                    if (params/"force_output").read_text().strip()!=native_force:
+                                        (params/"force_output").write_text(native_force)
+                            finally:
+                                if saved_connector is not None:
+                                    old=dict(saved_connector)
+                                    if "UPDATE" in old:
+                                        old["UPDATE"]=1
+                                    saved_connector=None
+                                    commit_connector_properties(drm_fd,old,connector_id=HDMI_CONNECTOR_ID,allow_modeset=True,test_only=True)
                             route.unlink(missing_ok=True)
                             requested_ns=None
                             stable=0
@@ -347,7 +407,7 @@ def serve(drm_fd,menu_fb,path):
                                 start,end,tx=tx_query.result()
                                 tx_query=monitor.submit(read_tx)
                                 if requested_ns is None or start<requested_ns: return event_read,start,end
-                                matches=(tx.get("EOTF")=="SDR" and tx.get("Colourimetry")==mapped_gamut() and
+                                matches=(tx.get("EOTF")=="SDR" and colourimetry_matches(tx,mapped_gamut(active_wire_primaries)) and
                                          tx.get("VIC","").endswith("3840x2160p24hz"))
                                 if matches and stable<3:
                                     stable+=1
@@ -380,7 +440,8 @@ def serve(drm_fd,menu_fb,path):
                                 exchange(channel,queue,wait_flip,enabled,trace,
                                          arm_sdr if os.environ.get("NIGHT_ARC_OUTPUT_PROFILE")=="sdr-bt2020" else None,
                                          360 if os.environ.get("NIGHT_ARC_HANDOFF_TRIAL")=="1" and not manual else 0,
-                                         native_trace,restore_hdr,path.with_suffix(".switchable").touch if manual else None,presented,playback,latency)
+                                         native_trace,restore_hdr,path.with_suffix(".switchable").touch if manual else None,presented,playback,latency,
+                                         before_commit=sync_wire if os.environ.get("NIGHT_ARC_OUTPUT_PROFILE")=="sdr-bt2020" else None)
                     except DisplayFileCleanupError as exc:
                         file_error=exc
                         print("NIGHT_ARC_PRESENT_ERROR",repr(exc),flush=True)

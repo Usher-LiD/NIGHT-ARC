@@ -535,7 +535,13 @@ void main(){
                 raise RuntimeError('Native HDR detector unavailable on this backend')
             self.native_metadata=(C.c_float*6)()
         if os.environ.get("NIGHT_ARC_OUTPUT_PROFILE") == "sdr-bt2020":
-            check='nac_is_sdr709' if os.environ.get('NAC_SDR_PRIMARIES')=='bt709' else 'night_arc_is_sdr2020'
+            gamut_mode=os.environ.get('NAC_SDR_GAMUT_MODE')
+            if gamut_mode=='dci_p3':
+                check='nac_is_sdr_p3'
+            elif gamut_mode=='bt709' or (not gamut_mode and os.environ.get('NAC_SDR_PRIMARIES')=='bt709'):
+                check='nac_is_sdr709'
+            else:
+                check='night_arc_is_sdr2020'
             if not fun(self.api,check,i,[p])(self.ctx):
                 raise RuntimeError("Unexpected libplacebo SDR output primaries or transfer")
         self.render=fun(self.api,'night_arc_map',i,[p])

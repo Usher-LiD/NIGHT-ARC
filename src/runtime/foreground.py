@@ -263,9 +263,12 @@ def run_film():
             f"--property=ExecStopPost=/bin/sh {runner} {directory} restore mapping-display",
             "--setenv=NIGHT_ARC_FILM_ENTRY=1","--setenv=NIGHT_ARC_PLAYBACK=1",
             "--setenv=NAC_SDR_PRIMARIES="+primaries,
+            "--setenv=NAC_SDR_GAMUT_MODE="+(mapped.gamut_mode or primaries),
+            "--setenv=NAC_ACTIVE_COLORSPACE="+mapped.color_space,
             "--setenv=NAC_TX_COLORSPACE="+str(mapped.drm_color_space),
             "--setenv=NAC_TX_COLORDEPTH="+str(mapped.bit_depth),
             "--setenv=NAC_TX_MAX_TMDS_MHZ="+str(int(mapped.max_tmds_clock_mhz)),
+            "--setenv=NAC_OUTPUT_DEPTH="+str(mapped.bit_depth),
             *(["--setenv=NAC_SINK_SDR_ONLY=1","--setenv=NAC_NATIVE_SDR_PRIMARIES="+native_primaries] if sdr_only else []),
             *(["--setenv=NAC_HDR10PLUS_QUEUE=1"] if os.environ.get("NAC_HDR10PLUS_QUEUE")=="1" else []),
             "--setenv=NIGHT_ARC_MANUAL_TRIAL=1","--setenv=NIGHT_ARC_OSD_STARTED=1",
@@ -297,9 +300,12 @@ def run_ll422(player):
                 is_lldv=True, lldv_depth_pref=depth_pref, sdr_gamut_pref=gamut_pref,
             )
             env["NAC_SDR_PRIMARIES"] = mapped.wire_primaries
+            env["NAC_SDR_GAMUT_MODE"] = mapped.gamut_mode or mapped.wire_primaries
+            env["NAC_ACTIVE_COLORSPACE"] = mapped.color_space
             env["NAC_TX_COLORSPACE"] = str(mapped.drm_color_space)
             env["NAC_TX_COLORDEPTH"] = str(mapped.bit_depth)
             env["NAC_TX_MAX_TMDS_MHZ"] = str(int(mapped.max_tmds_clock_mhz))
+            env["NAC_OUTPUT_DEPTH"] = str(mapped.bit_depth)
             if not parsed["hdr"]["pq"]:
                 env["NAC_SINK_SDR_ONLY"] = "1"
             if not env.get("NAC_LL422_AUDIT_DIR") or "NAC_LL422_WIRE12" not in env:
@@ -311,6 +317,8 @@ def run_ll422(player):
                 for flag in ("STARTUP_OVERLAP","ARM_REAL_FRAME","STARTUP_READ_AHEAD",
                              "READ_BEFORE_FLIP","FAST_AVI_CHECK"):
                     env["NAC_LL422_"+flag]="1"
+            elif env.get("NAC_LL422_WIRE12") != "1" and "NAC_LL422_OUTPUT_DEPTH" in env:
+                env["NAC_OUTPUT_DEPTH"] = env["NAC_LL422_OUTPUT_DEPTH"]
             loader_path = env.get("LD_LIBRARY_PATH")
             env["LD_LIBRARY_PATH"] = str(BASE) + (os.pathsep + loader_path if loader_path else "")
             try:

@@ -281,14 +281,17 @@ for width,height in ((1920,1080),(3840,2160)):
                     ui.work=None
                     ui.reload()
                     ui.key(108)
-                    assert ui.rows[ui.index][0]==settings.GAMUT_SWITCH
-                    ui.key(106)
-                    assert not (screen/"sdr_gamut").exists()
+                    assert ui.rows[ui.index][0]==settings.GAMUT_SWITCH and ui.rows[ui.index][1]=="跟随显示设备"
+                    ui.key(352)
+                    assert ui.picker==(screen,"sdr_gamut",list(backend.SDR_GAMUT_OPTIONS)) and ui.choice==0
+                    ui.key(108)
+                    ui.key(108)
+                    assert ui.choice==2 and not (screen/"sdr_gamut").exists()
                     ui.key(352)
                     ui.work.result()
                     ui.work=None
                     ui.reload()
-                    assert ui.rows[ui.index][1]=="BT.709"
+                    assert ui.rows[ui.index][1]=="DCI-P3" and (screen/"sdr_gamut").read_text().strip()=="dci_p3"
                     ui.key(1)
                     state={"phase":"off","manual422":"available"}
                     with patch.object(ui,"edid_control",side_effect=lambda: settings.edid_row(state)), patch.object(settings,"edid_request") as submit:

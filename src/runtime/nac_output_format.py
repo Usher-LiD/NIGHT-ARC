@@ -53,6 +53,7 @@ class OutputFormat:
     wire12: bool = False
     dither_8bit: bool = False
     wire_primaries: str | None = None
+    gamut_mode: str | None = None
     pixel_clock_mhz: float = 0.0
     tmds_clock_mhz: float = 0.0
     max_tmds_clock_mhz: float = TX_MAX_TMDS_MHZ
@@ -74,6 +75,7 @@ class OutputFormat:
             "wire12": self.wire12,
             "dither_8bit": self.dither_8bit,
             "wire_primaries": self.wire_primaries,
+            "gamut_mode": self.gamut_mode,
             "pixel_clock_mhz": self.pixel_clock_mhz,
             "tmds_clock_mhz": self.tmds_clock_mhz,
             "max_tmds_clock_mhz": self.max_tmds_clock_mhz,
@@ -128,6 +130,7 @@ def _coerce_sink_edid(sink_edid) -> dict:
     if isinstance(sink_edid, (bytes, bytearray, memoryview)):
         return dv_edid.parse_sink_edid(bytes(sink_edid))
     return {
+        "has_cta": False,
         "color_spaces": {"rgb": True, "y444": False, "y422": False, "y420": False},
         "bit_depths": [8],
         "max_bit_depth": 8,
@@ -363,12 +366,43 @@ def negotiate_passthrough_format(
     )
 
 
-def _wire_primaries(sink_info: dict, color_space: str, sdr_gamut_pref: str) -> str:
-    if sdr_gamut_pref == "bt709":
-        return "bt709"
+def resolve_sdr_gamut(
+    sink_edid,
+    color_space: str = "y444",
+    sdr_gamut_pref: str = "auto",
+) -> tuple[str, str]:
+    """Resolve (gamut_mode, wire_primaries) for mapped SDR output.
+
+    dci_p3 always targets the native Display-P3 container with non-2020 HDMI
+    wire signaling (bt709), while auto follows the sink's BT.2020 capability
+    in the active color space.
+    """
+    pref = (sdr_gamut_pref or "auto").strip()
+    if pref == "bt709":
+        return "bt709", "bt709"
+    if pref == "dci_p3":
+        return "dci_p3", "bt709"
+    if pref == "bt2020":
+        return "bt2020", "bt2020"
+    sink_info = _coerce_sink_edid(sink_edid)
     gamuts = sink_info.get("gamuts") or {}
-    key = "bt2020_rgb" if color_space == "rgb" else "bt2020_ycc"
-    return "bt2020" if gamuts.get(key) else "bt709"
+    key = "bt2020_rgb" if color_space.lower() == "rgb" else "bt2020_ycc"
+    if gamuts.get(key):
+        return "bt2020", "bt2020"
+    return "bt709", "bt709"
+
+
+def colourimetry_matches(tx: dict, expected_gamut: str) -> bool:
+    """Check whether amhdmitx Colourimetry matches expected_gamut or is unknown on RGB."""
+    colourimetry = str(tx.get("Colourimetry", "")).strip()
+    if colourimetry == expected_gamut:
+        return True
+    cs = str(tx.get("Colourspace", "")).strip().upper()
+    return cs in ("RGB", "0-RGB") and colourimetry == "unknown"
+
+
+def _wire_primaries(sink_info: dict, color_space: str, sdr_gamut_pref: str) -> str:
+    return resolve_sdr_gamut(sink_info, color_space, sdr_gamut_pref)[1]
 
 
 def negotiate_mapped_format(
@@ -398,12 +432,14 @@ def negotiate_mapped_format(
         dc_cap_422_12 = (not dc_caps) or (12 in dc_caps.get("y422", set()))
         tmds_422 = calc_tmds_clock_mhz(pclk, "y422", 12)
         if (dv_12_capable or edid_12_capable) and dc_cap_422_12 and tmds_422 <= max_tmds + 1e-6:
+            gamut_mode, wire_primaries = resolve_sdr_gamut(sink_info, "y422", sdr_gamut_pref)
             return OutputFormat(
                 color_space="y422",
                 bit_depth=12,
                 wire12=True,
                 dither_8bit=False,
-                wire_primaries=_wire_primaries(sink_info, "y422", sdr_gamut_pref),
+                wire_primaries=wire_primaries,
+                gamut_mode=gamut_mode,
                 pixel_clock_mhz=pclk,
                 tmds_clock_mhz=tmds_422,
                 max_tmds_clock_mhz=max_tmds,
@@ -418,12 +454,14 @@ def negotiate_mapped_format(
             ["y420"], (10, 8), sink_info, dc_caps, width, height, hz, pclk, max_tmds, depth_first=True
         )
     cs, depth = picked if picked else ("rgb", 8)
+    gamut_mode, wire_primaries = resolve_sdr_gamut(sink_info, cs, sdr_gamut_pref)
     return OutputFormat(
         color_space=cs,
         bit_depth=depth,
         wire12=False,
         dither_8bit=(depth == 8),
-        wire_primaries=_wire_primaries(sink_info, cs, sdr_gamut_pref),
+        wire_primaries=wire_primaries,
+        gamut_mode=gamut_mode,
         pixel_clock_mhz=pclk,
         tmds_clock_mhz=calc_tmds_clock_mhz(pclk, cs, depth),
         max_tmds_clock_mhz=max_tmds,

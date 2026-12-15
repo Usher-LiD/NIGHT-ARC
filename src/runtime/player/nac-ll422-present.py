@@ -118,9 +118,9 @@ def sdr_policy():
         raise RuntimeError(f"unexpected initial HDMI policy {saved}")
     with ExitStack() as stack:
         applied = None
-        def switch(enable=True, *, gamut=film_policy):
+        def switch(enable=True, *, gamut=None):
             nonlocal applied
-            target = gamut if enable else None
+            target = (film_policy if gamut is None else gamut) if enable else None
             if target == applied:
                 return
             if enable:
@@ -172,7 +172,11 @@ def attached_panel(drm, vdin, geometry, queue, endpoint):
 def run_trial(m, lib, dpy, fun, target_factory, fences):
     from backend import fields
     from nac_ll422_transport import target_gamut
-    film_gamut = target_gamut()
+    from nac_output_format import colourimetry_matches
+    def live_wire():
+        policy=getattr(m,"frame_policy",None)
+        return policy.wire_primaries if policy else os.environ.get("NAC_SDR_PRIMARIES","bt2020")
+    film_gamut = target_gamut(live_wire())
     def api(name, ret, *types):
         return scope["gpuproc"](lib, name, ret, list(types))
     def ext(name, ret, *types):
@@ -338,6 +342,10 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             report["transport12"]=[]
         panel_child=None
         switch=stack.enter_context(sdr_policy())
+        def live_switch(enable=True, *, gamut=None):
+            if enable and gamut is None:
+                gamut=1 if live_wire()=="bt709" else 2
+            return switch(enable, gamut=gamut)
         crc_chunks=[]
         crc_closed=False
         def drain_crc():
@@ -407,7 +415,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                     panel=Path("/run/night-arc-panel.json")
                     report["panel_samples"].append([start,tx.get("Colourspace"),tx.get("Colour depth"),
                             panel.exists() and not panel.with_suffix(".hidden").exists()])
-                if "mapped_packets" not in report and tx.get("EOTF")=="SDR" and tx.get("Colourimetry")==film_gamut:
+                if "mapped_packets" not in report and tx.get("EOTF")=="SDR" and colourimetry_matches(tx, target_gamut(live_wire())):
                     report["mapped_packets"]=Path("/sys/class/amhdmitx/amhdmitx0/hdmitx_pkt_dump").read_text()
                     report["tx_hdr_status"]=Path("/sys/class/amhdmitx/amhdmitx0/hdmi_hdr_status").read_text().strip()
         last_status=None
@@ -431,7 +439,8 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                 marks["event_received"]=clock()
             if panel_child.poll() is not None:
                 raise RuntimeError("OSD exited during presentation")
-            status=struct.pack("=ddB",*m.display_range,m.frame_policy.default_flags)
+            policy=getattr(m,"frame_policy",None)
+            status=(policy.display_packet() if policy else b"") or struct.pack("=ddB",*m.display_range,policy.default_flags if policy else 3)
             if status!=last_status:
                 tmp=endpoint.with_suffix(".new")
                 tmp.write_bytes(status)
@@ -484,6 +493,10 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             route = endpoint.with_suffix(".route")
             report.update(delivered=0, presented=0, toggles=0)
             mapped = False
+            def on_gamut_wire_change(wire):
+                if mapped:
+                    switch(True, gamut=1 if wire=="bt709" else 2)
+            m.on_wire_primaries_change = on_gamut_wire_change
             output_route=ExitStack()
             pending_audit=None
             prefetched=None
@@ -493,10 +506,10 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             setup_worker=ThreadPoolExecutor(max_workers=1) if early_setup else None
             def begin_transport(pool):
                 if args.wire12:
-                    setup=transport(drm,switch,report["transport12"])
+                    setup=transport(drm,live_switch,report["transport12"],live_wire)
                 else:
                     from nac_ll422_transport import ten_bit_output
-                    setup=ten_bit_output(drm,switch,report.setdefault("last_transport10",{}))
+                    setup=ten_bit_output(drm,live_switch,report.setdefault("last_transport10",{}),live_wire)
                 return pool.submit(output_route.enter_context,setup)
             start_flush = (api("glFlush",None) if args.startup_overlap and
                            os.environ.get("NAC_LL422_STARTUP_READ_AHEAD")=="1" else None)
@@ -729,15 +742,15 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                                     break
                                 continue
                         elif not mapped and args.wire12:
-                            first_carrier_flip(output_route,transport(drm,switch,report["transport12"]),
+                            first_carrier_flip(output_route,transport(drm,live_switch,report["transport12"],live_wire),
                                                queue,drm,out)
                         else:
                             if not mapped:
-                                if os.environ.get("NAC_LL422_OUTPUT_DEPTH")=="10":
+                                if os.environ.get("NAC_LL422_OUTPUT_DEPTH") in ("8","10"):
                                     from nac_ll422_transport import ten_bit_output
-                                    output_route.enter_context(ten_bit_output(drm,switch))
+                                    output_route.enter_context(ten_bit_output(drm,live_switch,current_wire=live_wire))
                                 else:
-                                    switch()
+                                    live_switch()
                             queue.ready(out)
                         if not mapped:
                             marks = {} if args.audit_dir and not report.get("audit_started") else None
@@ -796,7 +809,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             if idx:
                 finish_flip(rows[idx-1])
             else:
-                switch()
+                live_switch()
                 sampler=Thread(target=sample_tx)
                 sampler.start()
                 stack.callback(sampler.join)
@@ -855,7 +868,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
         report["stats"]=list(m.native_metadata)
         report["mali_hz"]=int(bench["CLOCK"].read_text())
         tx=report["tx"]
-        if tx.get("EOTF")!="SDR" or tx.get("Colourimetry")!=film_gamut or not tx.get("VIC","").endswith("3840x2160p24hz"):
+        if tx.get("EOTF")!="SDR" or not colourimetry_matches(tx, target_gamut(live_wire())) or not tx.get("VIC","").endswith("3840x2160p24hz"):
             raise ValueError("unexpected mapped HDMI signal")
 
 
@@ -878,8 +891,8 @@ if __name__=="__main__":
     args.two_pairs=os.environ.get("NAC_LL422_TWO_PAIRS")=="1"
     args.startup_overlap=os.environ.get("NAC_LL422_STARTUP_OVERLAP")=="1"
     if args.startup_overlap and not (args.playback and
-            ((args.wire12 and args.two_pairs) or (not args.wire12 and os.environ.get("NAC_LL422_OUTPUT_DEPTH")=="10"))):
-        parser.error("startup overlap requires two-pair 12-bit or 10-bit playback")
+            ((args.wire12 and args.two_pairs) or (not args.wire12 and os.environ.get("NAC_LL422_OUTPUT_DEPTH") in ("8","10")))):
+        parser.error("startup overlap requires two-pair 12-bit or 8/10-bit playback")
     if args.two_pairs and not args.equal_trial:
         parser.error("two-pair decode requires the same 12-bit candidate")
     args.stage_test=os.environ.get("NAC_LL422_STAGE_TEST")=="1"
@@ -893,7 +906,7 @@ if __name__=="__main__":
     if args.frames is None:
         args.frames=2160 if args.audit_dir else 240
     if args.audit_dir and not (args.playback and args.audit_dir.is_dir() and
-                               (args.wire12 or os.environ.get("NAC_LL422_OUTPUT_DEPTH")=="10")):
+                               (args.wire12 or os.environ.get("NAC_LL422_OUTPUT_DEPTH") in ("8","10"))):
         parser.error("audit requires playback with a known output format and an existing trial directory")
     if args.wire12 and not (args.preflight or args.playback):
         parser.error("wire12 requires isolated playback or offscreen preflight")

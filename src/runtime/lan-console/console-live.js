@@ -177,8 +177,12 @@ function draw(){
   el('edid').replaceChildren();for(const [k,v] of Object.entries(s.edid)){const r=document.createElement('div'),a=document.createElement('dt'),b=document.createElement('dd');a.textContent=tr(k==='末端设备'?'显示设备':k);b.textContent=k==='末端设备'?v:tr(v);r.append(a,b);el('edid').append(r)}
   el('picture').querySelector('.grid>.panel:nth-child(2)>p').textContent=s.edid['末端设备']||tr('等待 EDID');
   for(const key of ['lldv_depth','sdr_gamut']){
-    const control=el(key);
-    control.disabled=!s.screen||!s.options[key];
+    const control=el(key),choices=s.options[key];
+    if(choices){
+      const items=Object.entries(choices),stamp=locale+JSON.stringify(items);
+      if(control.dataset.stamp!==stamp){control.replaceChildren(...items.map(([v,n])=>new Option(tr(n),v)));control.dataset.stamp=stamp}
+    }
+    control.disabled=!s.screen||!choices;
     if(document.activeElement!==control||control.disabled)control.value=s.values[key]||'auto';
   }
   label('summaryCal','幕面亮度峰值 '+(s.values.peak?s.values.peak+' cd/m²':'未标定')+'　·　幕面黑位亮度 '+(s.values.black?s.values.black+' cd/m²':'未标定'));

@@ -48,21 +48,20 @@ vec3 composite(vec3 rgb, ivec2 pixel) {
 }
 """
         samples += "    a=composite(a,left); b=composite(b,left+ivec2(1,0));\n"
-    weights, cb_scale, cr_scale = {
-        "bt709": (".2126, .7152, .0722", "1.8556", "1.5748"),
-        "bt2020": (".2627, .6780, .0593", "1.8814", "1.4746"),
-    }[primaries]
-    constants = f"#define WEIGHTS {weights}\n#define CB_SCALE {cb_scale}\n#define CR_SCALE {cr_scale}\n"
-    return atlas + overlay + f"\nlayout(location=0) out highp {output} carrier;\n" + constants + """
+    if primaries not in ("bt709", "bt2020"):
+        raise KeyError(primaries)
+    return atlas + overlay + f"\nlayout(location=0) out highp {output} carrier;\n" + """uniform int carrierBt709;
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
-    const vec3 coefficients = vec3(WEIGHTS);
+    vec3 coefficients = carrierBt709 == 1 ? vec3(.2126, .7152, .0722) : vec3(.2627, .6780, .0593);
+    float cb_scale = carrierBt709 == 1 ? 1.8556 : 1.8814;
+    float cr_scale = carrierBt709 == 1 ? 1.5748 : 1.4746;
     bool odd = (p.x & 1) != 0;
 """ + samples + """
     float ya=dot(a,coefficients),yb=dot(b,coefficients);
     vec3 mid=(a+b)*.5; float y=(ya+yb)*.5;
-    uvec4 q=uvec4(roundEven(vec4(2048.+3584.*(mid.b-y)/CB_SCALE,256.+3504.*ya,
-                                2048.+3584.*(mid.r-y)/CR_SCALE,256.+3504.*yb)));
+    uvec4 q=uvec4(roundEven(vec4(2048.+3584.*(mid.b-y)/cb_scale,256.+3504.*ya,
+                                2048.+3584.*(mid.r-y)/cr_scale,256.+3504.*yb)));
 """ + ("carrier=q;" if paired else """
     uvec2 cy=odd?q.zw:q.xy;
     carrier=vec4(uvec4(cy>>4,((cy.x&15u)<<4)|(cy.y&15u),255u))/255.;
@@ -83,14 +82,28 @@ def instrument_carrier(source, split_panel=False):
                 self.program(self.video_carrier_program)
                 unit=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(self.video_carrier_program,b'volumeLut')
                 fun(lib,'glUniform1i',None,[i,i])(unit,1)
+                loc709=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(self.video_carrier_program,b'carrierBt709')
+                if loc709>=0:
+                    fun(lib,'glUniform1i',None,[i,i])(loc709,init_bt709)
+                    self.carrier_bt709_uniforms.append((self.video_carrier_program,loc709))
+                loc_depth=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(self.video_carrier_program,b'outputBitDepth')
+                if loc_depth>=0: fun(lib,'glUniform1i',None,[i,i])(loc_depth,0)
 """ if split_panel else ""
     source = replace_once(source, original, f"""                source_body={expression}
                 source_program=compile_pass(source_body)
+                self.carrier_bt709_uniforms=[]
+                init_bt709=1 if os.environ.get('NAC_SDR_PRIMARIES','bt2020')=='bt709' else 0
 {setup}
                 self.carrier_program=compile_pass(_carrier_shader(source_body))
                 self.program(self.carrier_program)
                 unit=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(self.carrier_program,b'volumeLut')
                 fun(lib,'glUniform1i',None,[i,i])(unit,1)
+                loc709=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(self.carrier_program,b'carrierBt709')
+                if loc709>=0:
+                    fun(lib,'glUniform1i',None,[i,i])(loc709,init_bt709)
+                    self.carrier_bt709_uniforms.append((self.carrier_program,loc709))
+                loc_depth=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(self.carrier_program,b'outputBitDepth')
+                if loc_depth>=0: fun(lib,'glUniform1i',None,[i,i])(loc_depth,0)
 """)
     source=replace_once(source, "self.program(source_program if self.source_ready",
                         "self.program((self.carrier_program if getattr(self,'write_carrier',False) "

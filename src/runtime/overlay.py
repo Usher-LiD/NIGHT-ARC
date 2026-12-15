@@ -10,7 +10,7 @@ from ui_language import translate
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from settings import ROOT, TABS, SYSTEM_PAGES, Settings, EDIT_LABELS, ENTER, BACK, VIDEO_SWITCHES, DEPTH_SWITCH, option_text, CURVE_CHOICES
-from backend import display_route, fields
+from backend import display_route, fields, SDR_GAMUT_OPTIONS
 
 
 def output_ink():
@@ -248,6 +248,8 @@ class Overlay(Settings):
                 else:
                     required=measure(v)+18
                     if action in ("peak","black"): required+=62
+                    if action=="sdr_gamut":
+                        required=max(measure(option_text(action,key)) for key in SDR_GAMUT_OPTIONS)+30
                     if action in ("ordinary_curve","hdr10plus_choice"):
                         required=max(measure(option_text(action,key)) for key in CURVE_CHOICES if key!="source" or action=="hdr10plus_choice")+30
                 options_width=max(options_width,required)
@@ -339,7 +341,7 @@ class Overlay(Settings):
             if self.in_list and self.rows and self.rows[self.index][0]==DEPTH_SWITCH and hint in ("","操作完成"):
                 hint="下次播放 LLDV 时生效"
             if self.in_list and self.rows and self.rows[self.index][0]=="映射输出色域" and hint in ("","操作完成"):
-                hint="下次进片时生效"
+                hint="观影中实时生效"
             if self.in_list and self.rows and self.rows[self.index][2]=="cec-lipsync" and hint in ("","操作完成"):
                 from backend import cec_lipsync_status, suggested_audio_delay_text
                 hint=f"{cec_lipsync_status()} · 建议前端音频延迟 {suggested_audio_delay_text()}"

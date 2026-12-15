@@ -28,6 +28,7 @@ READER_HASHES = {
     'b33d1866070b0dc3076e4b085c71ed8d66e02dab389ddc8b35ac380d32ca1f39',  # daily-20261206-input-curves
     '969cae86baf335343734e810a3fad6e8a84246c7e02c2be5e3034bd3f1d0711c',  # nac daily
     'ee9fe3df1d5107fdeea0c09890347d1c0ed3518ec296d998dc0ca091d3d62d4b',  # archived reference
+    '6819e8d4456574e1393e35bc658cb7207b79d935bc80fc61fc1dd911e7dc1a98',  # step3 gamut + 8-bit dither
 }
 LIB_SHA = 'fd1c47e6cf77595d14b02eaf0e2716e78b37b476ec29bd9a5e2d32b434ec8fc7'
 CLOCK = Path('/sys/kernel/debug/clk/mali/clk_rate')

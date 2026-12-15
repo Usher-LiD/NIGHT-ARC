@@ -27,7 +27,7 @@
 <div class="row"><div><span>建议前端音频延迟</span><small>无功放场景可直接参考此值设置播放器音频延迟</small></div><strong id="pictureDelay">—</strong></div></div>
 <div class="panel"><h2>幕面标定</h2><p>—</p><div class="row"><label for="peak">幕面亮度峰值</label><select id="peak"></select></div><div class="row"><label for="black">幕面黑位亮度</label><select id="black"></select></div></div></div>
 <div class="panel"><div class="row"><div><label for="lldv_depth">LLDV 映射输出位深</label><small>下次播放 LLDV 时生效</small></div><select id="lldv_depth" disabled><option value="auto">12-bit 优先</option><option value="10">10-bit 兼容</option></select></div>
-<div class="row"><div><label for="sdr_gamut">映射输出色域</label><small>下次进片时生效</small></div><select id="sdr_gamut" disabled><option value="auto">跟随显示设备</option><option value="bt709">BT.709</option></select></div></div></section>
+<div class="row"><div><label for="sdr_gamut">映射输出色域</label><small>观影中实时生效</small></div><select id="sdr_gamut" disabled><option value="auto">跟随显示设备</option><option value="bt709">BT.709</option><option value="dci_p3">DCI-P3</option><option value="bt2020">强制 BT.2020</option></select></div></div></section>
 <section id="system" hidden><div class="sysnav" id="sysnav"></div><div class="panel" id="sysbody"></div></section>
 <p id="notice" class="notice" role="status"></p></div></main>
 <dialog id="modal"><form method="dialog"><h2 id="modalTitle"></h2><p id="modalText"></p><label id="passLabel" hidden>Wi-Fi 密码<input id="pass" type="password" autocomplete="off"></label><div class="actions end"><button value="cancel" autofocus>取消</button><button value="ok" id="accept">确认</button></div></form></dialog>

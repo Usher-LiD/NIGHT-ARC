@@ -50,7 +50,7 @@ VIDEO_SWITCHES={"映射开关":("逐帧映射","原生直通"),EDID_SWITCH:("开
                 BD_COMPAT_SWITCH:("开启","关闭"),
                 SYNC_SWITCH:("开启","关闭"),
                 **{name:("开启","关闭") for name in HDR_SWITCHES},
-                DEPTH_SWITCH:tuple(LLDV_DEPTH_OPTIONS.values()),GAMUT_SWITCH:tuple(SDR_GAMUT_OPTIONS.values())}
+                DEPTH_SWITCH:tuple(LLDV_DEPTH_OPTIONS.values())}
 VIDEO_OPTIONS=(("curve_choice","映射曲线"),("gamma","Gamma 修正"),("peak","幕面亮度峰值"),("black","幕面黑位亮度"))
 CURVE_HINTS={
     "spline":"场景自适应（默认）", "bt2390":"高光平滑收拢",
@@ -65,6 +65,7 @@ def option_text(key,value):
     if key=="hdr10plus_choice" and value=="source": return CURVE_CHOICES[value]
     if key in ("ordinary_curve","hdr10plus_choice") and value in CURVE_HINTS:
         return f"{TONE_CURVES[value]} · {CURVE_HINTS[value]}"
+    if key=="sdr_gamut": return SDR_GAMUT_OPTIONS.get(value,value)
     if key in CALIBRATION_STEPS: return value+" cd/m²" if value else "未标定"
     return value
 EDIT_LABELS={"password":"Wi-Fi 密码","dns":"DNS 服务器","ipv4":"IPv4 地址、子网掩码、网关"}
@@ -81,8 +82,8 @@ def video_rows():
             rows.append((label,values[key] if key in values else calibration_value(screen,key) or "未标定",key))
         depth=calibration_value(screen,"lldv_depth") or "auto"
         rows.append((DEPTH_SWITCH,LLDV_DEPTH_OPTIONS.get(depth,LLDV_DEPTH_OPTIONS["10"]),("lldv_depth",screen)))
-        gamut=calibration_value(screen,"sdr_gamut")
-        rows.append((GAMUT_SWITCH,SDR_GAMUT_OPTIONS.get(gamut,SDR_GAMUT_OPTIONS["auto"]),("sdr_gamut",screen)))
+        gamut=calibration_value(screen,"sdr_gamut") or "auto"
+        rows.append((GAMUT_SWITCH,SDR_GAMUT_OPTIONS.get(gamut,SDR_GAMUT_OPTIONS["auto"]),"sdr_gamut"))
     except (OSError,ValueError):
         labels=[label for _,label in VIDEO_OPTIONS]
         return rows[:1]+[(label,"等待EDID",None) for label in [*labels,DEPTH_SWITCH,GAMUT_SWITCH]]
@@ -279,7 +280,7 @@ class Settings:
         except Exception as exc: self.message=str(exc)
         self.rows=rows
         if not categories: self.index=max(0,min(self.index,max(len(rows)-1,0)))
-        if self.picker and self.picker[1] in ("ordinary_curve","hdr10plus_choice"):
+        if self.picker and self.picker[1] in ("ordinary_curve","hdr10plus_choice","sdr_gamut"):
             if not rows or rows[self.index][2]!=self.picker[1]:
                 self.picker=None
         if categories or not rows or not rows[self.index][2] or rows[self.index][2]=="bypass_only":
@@ -465,10 +466,9 @@ class Settings:
                         self.locale=act[1]
                         self.message=""
                     except OSError as exc: self.message=str(exc)
-                elif isinstance(act,tuple) and act[0] in ("lldv_depth","sdr_gamut"):
+                elif isinstance(act,tuple) and act[0]=="lldv_depth":
                     if self.switch_choice and self.switch_choice!=val:
-                        choices=LLDV_DEPTH_OPTIONS if act[0]=="lldv_depth" else SDR_GAMUT_OPTIONS
-                        choice=next(k for k,v in choices.items() if v==self.switch_choice)
+                        choice=next(k for k,v in LLDV_DEPTH_OPTIONS.items() if v==self.switch_choice)
                         self.start(functools.partial(save_calibration,act[1],act[0],choice))
                     self.switch_choice=None
                 elif isinstance(act,tuple): self.detail=act; self.index=0
@@ -502,7 +502,7 @@ class Settings:
                     if act in ("mapping_request","bypass_only") and (not enabled or (act=="mapping_request" and mapping_available())) and (mapping_requested()!=enabled or (enabled and native_mapping_start())):
                         self.start(functools.partial(set_mapping_requested,enabled))
                     self.switch_choice=None
-                elif act in ("peak","black","ordinary_curve","hdr10plus_choice","gamma"):
+                elif act in ("peak","black","ordinary_curve","hdr10plus_choice","gamma","sdr_gamut"):
                     try:
                         screen=calibration_path()
                         if act in ("ordinary_curve","hdr10plus_choice"):
@@ -511,6 +511,10 @@ class Settings:
                         elif act=="gamma":
                             options=list(GAMMA_STEPS)
                             current=mapping_style(screen)[1]
+                        elif act=="sdr_gamut":
+                            options=list(SDR_GAMUT_OPTIONS)
+                            current=calibration_value(screen,"sdr_gamut") or "auto"
+                            if current not in options: current="auto"
                         else:
                             current=calibration_value(screen,act)
                             options=list(CALIBRATION_STEPS[act])

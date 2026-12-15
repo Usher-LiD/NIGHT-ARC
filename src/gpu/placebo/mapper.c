@@ -29,7 +29,11 @@ struct mapper {
     pl_dispatch hybrid;
     pl_shader_obj hybrid_state;
     struct pl_color_adjustment adjustment;
+    int output_bit_depth;
 };
+
+int nac_set_sdr_gamut(struct mapper *m, const char *gamut_mode, const char *wire_primaries);
+int nac_set_output_bit_depth(struct mapper *m, int depth);
 
 void night_arc_destroy(struct mapper *m)
 {
@@ -67,8 +71,11 @@ struct mapper *night_arc_create(pl_voidfunc_t (*resolve)(const char *),
     const char *native_peak = getenv("NIGHT_ARC_NATIVE_PEAK");
     const char *profile = getenv("NIGHT_ARC_OUTPUT_PROFILE");
     const char *gamut = getenv("NAC_SDR_PRIMARIES");
+    const char *gamut_mode = getenv("NAC_SDR_GAMUT_MODE");
+    const char *depth_env = getenv("NAC_OUTPUT_DEPTH");
     const char *live = getenv("NIGHT_ARC_LIVE_VOLUME");
     bool live_sdr = live && !strcmp(live, "1") && profile && !strcmp(profile, "sdr-bt2020");
+    m->output_bit_depth = 10;
     m->gl = pl_opengl_create(m->log, pl_opengl_params(.get_proc_addr=resolve,
         .no_compute=live_sdr || (native_peak && !strcmp(native_peak, "1"))));
     if (!m->gl) goto fail;
@@ -103,12 +110,12 @@ struct mapper *night_arc_create(pl_voidfunc_t (*resolve)(const char *),
     if (profile) {
         if (strcmp(profile, "sdr-bt2020") != 0)
             goto fail;
-        if (gamut && strcmp(gamut,"bt709") && strcmp(gamut,"bt2020"))
-            goto fail;
         m->dst.color = (struct pl_color_space){
-            .primaries = gamut && !strcmp(gamut,"bt709") ? PL_COLOR_PRIM_BT_709 : PL_COLOR_PRIM_BT_2020,
+            .primaries = PL_COLOR_PRIM_BT_2020,
             .transfer = PL_COLOR_TRC_BT_1886,
         };
+        if (!nac_set_sdr_gamut(m, gamut_mode, gamut))
+            goto fail;
     }
     if (!profile) {
         m->dst.color.hdr.max_luma = target_nits;
@@ -119,6 +126,13 @@ struct mapper *night_arc_create(pl_voidfunc_t (*resolve)(const char *),
     m->color_map = pl_color_map_default_params;
     m->params.color_map_params = &m->color_map;
     m->params.peak_detect_params = NULL;
+    if (!nac_set_output_bit_depth(m, 10)) goto fail;
+    if (depth_env && *depth_env) {
+        char *end = NULL;
+        long depth = strtol(depth_env, &end, 10);
+        if (!end || *end || !nac_set_output_bit_depth(m, (int)depth))
+            goto fail;
+    }
     return m;
 fail:
     night_arc_destroy(m);
@@ -143,9 +157,64 @@ int nac_is_sdr709(const struct mapper *m)
            m->dst.color.transfer == PL_COLOR_TRC_BT_1886;
 }
 
+int nac_is_sdr_p3(const struct mapper *m)
+{
+    return m->dst.color.primaries == PL_COLOR_PRIM_DISPLAY_P3 &&
+           m->dst.color.transfer == PL_COLOR_TRC_BT_1886;
+}
+
 static bool sdr_target(const struct mapper *m)
 {
-    return night_arc_is_sdr2020(m) || nac_is_sdr709(m);
+    return night_arc_is_sdr2020(m) || nac_is_sdr709(m) || nac_is_sdr_p3(m);
+}
+
+int nac_set_sdr_gamut(struct mapper *m, const char *gamut_mode, const char *wire_primaries)
+{
+    if (!m || !sdr_target(m))
+        return 0;
+    enum pl_color_primaries prim;
+    if (gamut_mode && *gamut_mode) {
+        if (!strcmp(gamut_mode, "bt709")) {
+            if (wire_primaries && *wire_primaries && strcmp(wire_primaries, "bt709") != 0)
+                return 0;
+            prim = PL_COLOR_PRIM_BT_709;
+        } else if (!strcmp(gamut_mode, "dci_p3")) {
+            if (wire_primaries && *wire_primaries && strcmp(wire_primaries, "bt709") != 0)
+                return 0;
+            prim = PL_COLOR_PRIM_DISPLAY_P3;
+        } else if (!strcmp(gamut_mode, "bt2020")) {
+            if (wire_primaries && *wire_primaries && strcmp(wire_primaries, "bt2020") != 0)
+                return 0;
+            prim = PL_COLOR_PRIM_BT_2020;
+        } else {
+            return 0;
+        }
+    } else if (wire_primaries && *wire_primaries) {
+        if (!strcmp(wire_primaries, "bt709"))
+            prim = PL_COLOR_PRIM_BT_709;
+        else if (!strcmp(wire_primaries, "bt2020"))
+            prim = PL_COLOR_PRIM_BT_2020;
+        else
+            return 0;
+    } else {
+        prim = PL_COLOR_PRIM_BT_2020;
+    }
+    m->dst.color.primaries = prim;
+    m->dst.color.transfer = PL_COLOR_TRC_BT_1886;
+    return 1;
+}
+
+int nac_set_output_bit_depth(struct mapper *m, int depth)
+{
+    if (!m || (depth != 8 && depth != 10 && depth != 12))
+        return 0;
+    m->output_bit_depth = depth;
+    m->dst.repr.bits = (struct pl_bit_encoding){
+        .sample_depth = depth,
+        .color_depth = depth,
+    };
+    m->params.dither_params = depth == 8 ? &pl_dither_default_params : NULL;
+    return 1;
 }
 
 /* Only the approved 4K PQ / YCbCr path uses this adapter. levels describes
@@ -168,7 +237,7 @@ int night_arc_set_source(struct mapper *m, int levels, int avi, int anchors,
         break;
     default: return 0;
     }
-    if (m->src.repr.sys != sys || m->src.repr.levels != levels || m->src.color.primaries != prim)
+    if (m->src.repr.sys != sys || m->src.repr.levels != (enum pl_color_levels)levels || m->src.color.primaries != prim)
         pl_reset_detected_peak(m->detector_history);
     m->src.repr.sys = sys;
     m->src.repr.levels = levels;
@@ -282,11 +351,15 @@ static struct pl_hook_res store_volume_node(void *priv, const struct pl_hook_par
 static int render_atlas(struct mapper *m, int domain, const struct pl_render_params *params)
 {
     struct pl_frame src = m->src, dst = m->dst;
+    struct pl_render_params rparams = *params;
     if (domain != 1) src.repr = pl_color_repr_rgb;
     if (domain == 2) dst.color.transfer = PL_COLOR_TRC_LINEAR;
+    /* Atlas knots feed a continuous 3D LUT / 3x1D+3D lookup, never 8-bit quantized output. */
+    dst.repr.bits = (struct pl_bit_encoding){0};
+    rparams.dither_params = NULL;
     src.planes[0].texture = m->atlas_in;
     dst.planes[0].texture = m->atlas_out;
-    return pl_render_image(m->renderer, &src, &dst, params) &&
+    return pl_render_image(m->renderer, &src, &dst, &rparams) &&
            !pl_renderer_get_errors(m->renderer).errors;
 }
 

@@ -541,9 +541,21 @@ void main(){
                 self.read_peak=fun(self.api,'night_arc_read_native_peak',i,[p,C.POINTER(C.c_float)])
             self.peak_pending=False
         if os.environ.get("NIGHT_ARC_OUTPUT_PROFILE") == "sdr-bt2020":
-            check='nac_is_sdr709' if os.environ.get('NAC_SDR_PRIMARIES')=='bt709' else 'night_arc_is_sdr2020'
+            gamut_mode=os.environ.get('NAC_SDR_GAMUT_MODE')
+            if gamut_mode=='dci_p3':
+                check='nac_is_sdr_p3'
+            elif gamut_mode=='bt709' or (not gamut_mode and os.environ.get('NAC_SDR_PRIMARIES')=='bt709'):
+                check='nac_is_sdr709'
+            else:
+                check='night_arc_is_sdr2020'
             if not fun(self.api,check,i,[p])(self.ctx):
                 raise RuntimeError("Unexpected libplacebo SDR output primaries or transfer")
+        raw_depth=os.environ.get('NAC_OUTPUT_DEPTH') or os.environ.get('NAC_LL422_OUTPUT_DEPTH') or '10'
+        self.output_bit_depth=int(raw_depth) if raw_depth in ('8','10','12') else 10
+        if hasattr(self.api,'nac_set_output_bit_depth'):
+            if not fun(self.api,'nac_set_output_bit_depth',i,[p,i])(self.ctx,self.output_bit_depth):
+                raise RuntimeError('Unsupported output bit depth')
+        self.on_wire_primaries_change=None
         self.render=fun(self.api,'night_arc_map',i,[p])
         self.peak=fun(self.api,'night_arc_peak',i,[p,C.POINTER(C.c_float),C.POINTER(C.c_float)])
         self.reset=fun(self.api,'night_arc_reset',None,[p])
@@ -610,6 +622,7 @@ void main(){
         if fun(lib,'glCheckFramebufferStatus',u,[u])(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE:
             raise RuntimeError('Atlas node framebuffer unavailable')
         self.matrix_uniforms=[]
+        self.depth_uniforms=[]
         def compile_pass(body,vertex=None):
             src=f'#version 300 es\nprecision highp float; precision highp int; const int N={n}, T={tiles};\n'+body
             fs=shader(lib,GL_FRAGMENT_SHADER,src)
@@ -623,6 +636,12 @@ void main(){
                 location=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(prog,b'sourceRows[0]')
                 if location<0: raise RuntimeError('Missing libplacebo decode matrix')
                 self.matrix_uniforms.append((prog,location))
+            if 'uniform int carrierBt709;' not in body:
+                depth_loc=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(prog,b'outputBitDepth')
+                if depth_loc>=0:
+                    self.program(prog)
+                    fun(lib,'glUniform1i',None,[i,i])(depth_loc,self.output_bit_depth)
+                    self.depth_uniforms.append((prog,depth_loc))
             return prog
         identity=compile_pass(('#define LOCAL_FACE\n' if local else '') + ATLAS_NODES)
         self.program(identity)
@@ -678,7 +697,10 @@ void main(){
                 set_display=fun(self.api,'night_arc_target_display',i,[p,C.c_float,C.c_float,u,C.POINTER(C.c_float)])
                 effective=(C.c_float*2)()
                 set_style=fun(self.api,'night_arc_set_style',i,[p,C.c_char_p,C.c_float])
+                set_gamut=fun(self.api,'nac_set_sdr_gamut',i,[p,C.c_char_p,C.c_char_p])
+                set_uniform1i=fun(lib,'glUniform1i',None,[i,i])
                 self.display_range=self.display_request=self.style=None
+                self.gamut_request=(self.frame_policy.gamut_mode,self.frame_policy.wire_primaries)
                 def policy_stats():
                     policy=self.frame_policy
                     policy.refresh()
@@ -691,6 +713,24 @@ void main(){
                             raise ValueError('Invalid libplacebo tone mapping settings')
                         self.style=style
                         self.scene_key=None
+                    gamut=(policy.gamut_mode,policy.wire_primaries)
+                    if self.gamut_request!=gamut:
+                        old_wire=self.gamut_request[1]
+                        if not set_gamut(self.ctx,gamut[0].encode('ascii'),gamut[1].encode('ascii')):
+                            raise ValueError('Invalid libplacebo SDR gamut settings')
+                        self.gamut_request=gamut
+                        self.scene_key=None
+                        uniforms=getattr(self,'carrier_bt709_uniforms',None)
+                        if uniforms:
+                            bt709=1 if gamut[1]=='bt709' else 0
+                            for program,location in uniforms:
+                                self.program(program)
+                                set_uniform1i(location,bt709)
+                            self.restore()
+                        if gamut[1]!=old_wire:
+                            cb=getattr(self,'on_wire_primaries_change',None)
+                            if cb is not None:
+                                cb(gamut[1])
                     request=(*policy.display,policy.default_flags)
                     if self.display_request!=request:
                         if not set_display(self.ctx,*request,effective):
@@ -1601,6 +1641,28 @@ uniform highp usampler2D colors;
 #ifdef MERGE_PAIRS
 uniform highp sampler2D evenPixels;
 #endif
+uniform int outputBitDepth;
+#if !defined(STORE_COLOR) && !defined(EVEN_ONLY)
+float bayer8x8(ivec2 pos) {
+    uint x=uint(pos.x)&7u;
+    uint y=uint(pos.y)&7u;
+    uint z=x^y;
+    uint bayer=((z&1u)<<5u)|((y&1u)<<4u)|((z&2u)<<2u)|((y&2u)<<1u)|((z&4u)>>1u)|((y&4u)>>2u);
+    return (float(bayer)+0.5)/64.0;
+}
+vec4 finishOutput(vec4 col, ivec2 pos) {
+    if (outputBitDepth==8) {
+        vec3 clamped=clamp(col.rgb,0.0,1.0);
+        float threshold=bayer8x8(pos);
+        return vec4(clamp(floor(clamped*255.0+threshold),0.0,255.0)/255.0,col.a);
+    }
+    return col;
+}
+#else
+vec4 finishOutput(vec4 col, ivec2 pos) {
+    return col;
+}
+#endif
 vec2 atlasUV(vec2 rg,int z) {
     return (rg+vec2(z%T,z/T)*float(N)+0.5)/float(N*T);
 }
@@ -1619,7 +1681,7 @@ void main(){
 #ifdef FIND_COLOR
     uvec4 saved=texelFetch(colors,bucket(key,xy.y),0);
     if(saved.x==key){
-        result=vec4(uintBitsToFloat(saved.yzw),1.);
+        result=finishOutput(vec4(uintBitsToFloat(saved.yzw),1.),xy);
         return;
     }
 #endif
@@ -1629,7 +1691,7 @@ void main(){
     ivec2 pairXY=ivec2(xy.x/2,xy.y);
     uvec4 codes=texelFetch(pairs,pairXY,0);
     if ((xy.x&1)==0 || codes.x==codes.z) {
-        result=vec4(texelFetch(evenPixels,pairXY,0).rgb*(1024./1023.),1.);
+        result=finishOutput(vec4(texelFetch(evenPixels,pairXY,0).rgb*(1024./1023.),1.),xy);
         return;
     }
 #endif
@@ -1667,12 +1729,12 @@ void main(){
     int j=max(slot,0);
     vec3 origin=vec3(j%3,(j/3)%3,3+j/9)*27.;
     vec3 coord=slot>=0?origin+(grid-vec3(cell))*26.:pos;
-    result=vec4(textureLod(fineLut,(coord+.5)/vec3(81.,81.,135.),0.).rgb,1.);
+    result=finishOutput(vec4(textureLod(fineLut,(coord+.5)/vec3(81.,81.,135.),0.).rgb,1.),xy);
     return;
 #else
     if(slot>=0){
         vec3 origin=vec3(slot%3,(slot/3)%3,slot/9)*27.;
-        result=vec4(textureLod(fineLut,(origin+(grid-vec3(cell))*26.+.5)/vec3(81.,81.,54.),0.).rgb,1.);
+        result=finishOutput(vec4(textureLod(fineLut,(origin+(grid-vec3(cell))*26.+.5)/vec3(81.,81.,54.),0.).rgb,1.),xy);
         return;
     }
 #endif
@@ -1702,6 +1764,11 @@ void main(){
 #ifdef LINEAR_LIGHT
     vec3 p=pow(max(vec3(0.),result.rgb)*(203./10000.),vec3(.1593017578125));
     result.rgb=pow((.8359375+18.8515625*p)/(1.+18.6875*p),vec3(78.84375));
+#endif
+#ifdef DIRECT_PAIRS
+    result=finishOutput(result,xy);
+#else
+    result=finishOutput(result,ivec2(gl_FragCoord.xy));
 #endif
 }"""
 ANALYSIS_SHADER = """#version 300 es
