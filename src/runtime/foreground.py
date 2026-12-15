@@ -69,11 +69,82 @@ def video_profile():
     try:
         rx=locked_input()
         w,h,rate=(int(rx[k]) for k in ("Hactive","Vactive","Frame Rate"))
+        if rx.get("Color Space")=="3-YUV420" and h>=2160 and w<=2048:
+            w*=2
         if (rx.get("Interlace")=="0" and 720<=w<=4096 and 480<=h<=2160
                 and 2300<=rate<=12035 and rx["HDR EOTF"] in ("SDR","SMPTE_ST_2048")):
             return w,h,round(rate/100),rx["HDR EOTF"]
     except (OSError,KeyError,ValueError):
         pass
+
+def _select_waiting_mode(parsed_edid):
+    best=None
+    best_score=-1
+    for res in parsed_edid.get("resolutions") or ():
+        if res.get("interlaced"):
+            continue
+        w=int(res.get("width",0))
+        h=int(res.get("height",0))
+        hz=float(res.get("refresh_hz",0.0))
+        if not w or not h or w>4096 or h>2160:
+            continue
+        area=3840*2160-1 if (w==4096 and h==2160) else w*h
+        clamped_hz=min(60,round(hz))
+        score=area*1024+clamped_hz*4+(2 if round(hz)==60 else 0)+(1 if res.get("source")=="dtd" else 0)
+        if score>best_score:
+            best_score=score
+            best=(w,h,hz)
+    return best or (1920,1080,60.0)
+
+def _read_rx_for_format():
+    rx=locked_input()
+    if rx:
+        try:
+            rx=dict(rx)
+            hdr=Path("/sys/class/hdmirx/hdmirx0/hdmi_hdr_status").read_text().strip()
+            if hdr:
+                rx["hdmi_hdr_status"]=hdr
+        except OSError:
+            pass
+    return rx
+
+def _apply_passthrough_env(env, sink, *, for_waiting=False):
+    if not isinstance(sink,(bytes,bytearray,memoryview)):
+        return False
+    try:
+        from backend import parse_sink_edid
+        from nac_output_format import negotiate_passthrough_format, read_dc_cap
+        parsed=parse_sink_edid(sink)
+        dc_cap=read_dc_cap()
+        if not parsed["hdr"]["pq"]:
+            env["NAC_SINK_SDR_ONLY"]="1"
+        max_tmds=int(min(parsed.get("max_tmds_clock_mhz") or 600,600))
+        env["NAC_TX_MAX_TMDS_MHZ"]=str(max_tmds)
+        if for_waiting:
+            w,h,hz=_select_waiting_mode(parsed)
+            fmt=negotiate_passthrough_format({},parsed,dc_cap,w,h,hz)
+            env["NAC_TX_COLORSPACE"]=str(fmt.drm_color_space)
+            env["NAC_TX_COLORDEPTH"]=str(fmt.bit_depth)
+        else:
+            rx=_read_rx_for_format()
+            prof=video_profile()
+            if prof:
+                w,h,hz,_=prof
+            elif rx and rx.get("Hactive","").isdecimal() and rx.get("Vactive","").isdecimal():
+                w,h=int(rx["Hactive"]),int(rx["Vactive"])
+                if rx.get("Color Space")=="3-YUV420" and h>=2160 and w<=2048:
+                    w*=2
+                rate=rx.get("Frame Rate","")
+                hz=int(rate)/100.0 if rate.isdecimal() and int(rate) else 60.0
+            else:
+                w,h,hz=_select_waiting_mode(parsed)
+            fmt=negotiate_passthrough_format(rx,parsed,dc_cap,w,h,float(hz))
+            if fmt.tunnel is None or not parsed["hdr"]["dv"]:
+                env["NAC_TX_COLORSPACE"]=str(fmt.drm_color_space)
+                env["NAC_TX_COLORDEPTH"]=str(fmt.bit_depth)
+        return True
+    except (OSError,ValueError,ImportError):
+        return False
 
 @contextmanager
 def monitor_released_receiver(player):
@@ -124,7 +195,10 @@ def wait_for_input(failed_profile=None, released_player=None):
                     if profile and profile == previous and (profile != failed_profile or now >= start+5):
                         return profile, sink
                     if (ui is None or ui.poll() is not None) and now >= next_ui:
-                        ui = subprocess.Popen([sys.executable, str(BASE/"overlay.py"), "--waiting"])
+                        ui_env = os.environ.copy()
+                        if not _apply_passthrough_env(ui_env, sink, for_waiting=True):
+                            ui_env = None
+                        ui = subprocess.Popen([sys.executable, str(BASE/"overlay.py"), "--waiting"], env=ui_env)
                         next_ui = now+2
                 elif now >= next_probe:
                     try:
@@ -139,8 +213,10 @@ def wait_for_input(failed_profile=None, released_player=None):
             stop_waiting_ui(ui)
 
 def run_native(native, env, sink):
+    proc_env = dict(env) if env is not None else os.environ.copy()
+    _apply_passthrough_env(proc_env, sink, for_waiting=False)
     # The input timing can stay locked while the projector is unplugged.
-    with subprocess.Popen([str(native), "--appliance", "auto"], env=env) as owner:
+    with subprocess.Popen([str(native), "--appliance", "auto"], env=proc_env) as owner:
         changed = None
         while True:
             try:
@@ -158,11 +234,19 @@ def run_native(native, env, sink):
                     return 0
 
 def run_film():
-    from backend import downstream_edid,sink_capabilities,film_sdr_target,sdr_target
+    import hashlib
+    from backend import CONFIG_DIR,_read_setting,downstream_edid,parse_sink_edid,sink_capabilities
+    from nac_output_format import negotiate_mapped_format,read_dc_cap
     try:
         sink=downstream_edid()
-        primaries=film_sdr_target(sink)
+        parsed=parse_sink_edid(sink)
+        dc_cap=read_dc_cap()
+        screen=CONFIG_DIR/"screens"/hashlib.sha256(sink).hexdigest()
+        gamut_pref=_read_setting(screen,"sdr_gamut") or "auto"
+        mapped=negotiate_mapped_format(parsed,dc_cap,3840,2160,24.0,is_lldv=False,sdr_gamut_pref=gamut_pref)
+        primaries=mapped.wire_primaries
         sdr_only="PQ" not in sink_capabilities(sink)
+        native_primaries=negotiate_mapped_format(parsed,dc_cap,3840,2160,24.0,is_lldv=False,sdr_gamut_pref="auto").wire_primaries
     except (OSError,ValueError):
         return 1
     runner=str(BASE/"run-night-arc-burst.sh")
@@ -179,7 +263,10 @@ def run_film():
             f"--property=ExecStopPost=/bin/sh {runner} {directory} restore mapping-display",
             "--setenv=NIGHT_ARC_FILM_ENTRY=1","--setenv=NIGHT_ARC_PLAYBACK=1",
             "--setenv=NAC_SDR_PRIMARIES="+primaries,
-            *(["--setenv=NAC_SINK_SDR_ONLY=1","--setenv=NAC_NATIVE_SDR_PRIMARIES="+sdr_target(sink)] if sdr_only else []),
+            "--setenv=NAC_TX_COLORSPACE="+str(mapped.drm_color_space),
+            "--setenv=NAC_TX_COLORDEPTH="+str(mapped.bit_depth),
+            "--setenv=NAC_TX_MAX_TMDS_MHZ="+str(int(mapped.max_tmds_clock_mhz)),
+            *(["--setenv=NAC_SINK_SDR_ONLY=1","--setenv=NAC_NATIVE_SDR_PRIMARIES="+native_primaries] if sdr_only else []),
             *(["--setenv=NAC_HDR10PLUS_QUEUE=1"] if os.environ.get("NAC_HDR10PLUS_QUEUE")=="1" else []),
             "--setenv=NIGHT_ARC_MANUAL_TRIAL=1","--setenv=NIGHT_ARC_OSD_STARTED=1",
             "/bin/sh",runner,directory,"run","mapping-display"]).returncode
@@ -188,7 +275,9 @@ def run_film():
 
 
 def run_ll422(player):
-    from backend import downstream_edid, lldv_output_depth, film_sdr_target
+    import hashlib
+    from backend import CONFIG_DIR,_read_setting,downstream_edid,parse_sink_edid
+    from nac_output_format import negotiate_mapped_format,read_dc_cap
     request = Path("/run/night-arc-mapping-request")
     request.unlink(missing_ok=True)
     try:
@@ -197,13 +286,26 @@ def run_ll422(player):
             env = os.environ.copy()
             try:
                 sink = downstream_edid()
+                parsed = parse_sink_edid(sink)
             except (OSError, ValueError):
                 return 1
-            env["NAC_SDR_PRIMARIES"] = film_sdr_target(sink)
+            screen = CONFIG_DIR / "screens" / hashlib.sha256(sink).hexdigest()
+            depth_pref = _read_setting(screen, "lldv_depth") or "auto"
+            gamut_pref = _read_setting(screen, "sdr_gamut") or "auto"
+            mapped = negotiate_mapped_format(
+                parsed, read_dc_cap(), 3840, 2160, 24.0,
+                is_lldv=True, lldv_depth_pref=depth_pref, sdr_gamut_pref=gamut_pref,
+            )
+            env["NAC_SDR_PRIMARIES"] = mapped.wire_primaries
+            env["NAC_TX_COLORSPACE"] = str(mapped.drm_color_space)
+            env["NAC_TX_COLORDEPTH"] = str(mapped.bit_depth)
+            env["NAC_TX_MAX_TMDS_MHZ"] = str(int(mapped.max_tmds_clock_mhz))
+            if not parsed["hdr"]["pq"]:
+                env["NAC_SINK_SDR_ONLY"] = "1"
             if not env.get("NAC_LL422_AUDIT_DIR") or "NAC_LL422_WIRE12" not in env:
-                depth=lldv_output_depth(sink)
+                depth = mapped.bit_depth
                 env["NAC_LL422_OUTPUT_DEPTH"]=str(depth)
-                env["NAC_LL422_WIRE12"]="1" if depth==12 else "0"
+                env["NAC_LL422_WIRE12"]="1" if mapped.wire12 else "0"
                 for flag in ("EQUAL_LOOKUP","TWO_PAIRS","CACHED_PANEL","FILM_TILES"):
                     env["NAC_LL422_"+flag]=env["NAC_LL422_WIRE12"]
                 for flag in ("STARTUP_OVERLAP","ARM_REAL_FRAME","STARTUP_READ_AHEAD",

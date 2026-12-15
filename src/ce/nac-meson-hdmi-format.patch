@@ -1,0 +1,301 @@
+--- a/common_drivers/drivers/drm/meson_hdmi.c
++++ b/common_drivers/drivers/drm/meson_hdmi.c
+@@ -86,19 +86,27 @@
+ struct hdmitx_color_attr color_attr_list[] = {
+ 	{HDMI_COLORSPACE_YUV420, 10}, //"420,10bit"
+ 	{HDMI_COLORSPACE_YUV422, 12}, //"422,12bit"
++	{HDMI_COLORSPACE_YUV444, 10}, //"444,10bit"
++	{HDMI_COLORSPACE_RGB, 10}, //"rgb,10bit"
++	{HDMI_COLORSPACE_YUV422, 10}, //"422,10bit"
+ 	{HDMI_COLORSPACE_YUV420, 8}, //"420,8bit"
+ 	{HDMI_COLORSPACE_YUV444, 8}, //"444,8bit"
+ 	{HDMI_COLORSPACE_RGB, 8}, //"rgb,8bit"
++	{HDMI_COLORSPACE_YUV422, 8}, //"422,8bit"
+ 	{HDMI_COLORSPACE_RESERVED6, COLORDEPTH_RESERVED}
+ };
+ 
+ /* this is prior selected list of other display mode */
+ struct hdmitx_color_attr other_color_attr_list[] = {
++	{HDMI_COLORSPACE_YUV444, 12}, //"444,12bit"
++	{HDMI_COLORSPACE_RGB, 12}, //"rgb,12bit"
+ 	{HDMI_COLORSPACE_YUV444, 10}, //"444,10bit"
+ 	{HDMI_COLORSPACE_YUV422, 12}, //"422,12bit"
+ 	{HDMI_COLORSPACE_RGB, 10}, //"rgb,10bit"
++	{HDMI_COLORSPACE_YUV422, 10}, //"422,10bit"
+ 	{HDMI_COLORSPACE_YUV444, 8}, //"444,8bit"
+ 	{HDMI_COLORSPACE_RGB, 8}, //"rgb,8bit"
++	{HDMI_COLORSPACE_YUV422, 8}, //"422,8bit"
+ 	{HDMI_COLORSPACE_RESERVED6, COLORDEPTH_RESERVED}
+ };
+ 
+@@ -296,16 +304,105 @@
+ 	       mode != AMDV_OUTPUT_MODE_SDR8;
+ }
+ 
++static bool meson_hdmitx_attr_supported(struct hdmitx_common *common,
++	char *outputmode, enum hdmi_vic vic,
++	enum hdmi_colorspace cs, int bitdepth)
++{
++	struct rx_cap *rxcap = &common->rxcap;
++	struct hdmi_format_para tst_para;
++	char attr_str[HDMITX_ATTR_LEN_MAX];
++	unsigned int rx_max_tmds_clk;
++
++	if (rxcap->ieeeoui != HDMI_IEEE_OUI &&
++	    (cs != HDMI_COLORSPACE_RGB || bitdepth != 8))
++		return false;
++
++	switch (cs) {
++	case HDMI_COLORSPACE_YUV444:
++		if (!(rxcap->native_Mode & (1 << 5)))
++			return false;
++		if (bitdepth == 10 &&
++		    !(rxcap->dc_y444 && (rxcap->dc_30bit || rxcap->dc_36bit ||
++			rxcap->dv_info.sup_10b_12b_444 == 0x1 ||
++			rxcap->dv_info2.sup_10b_12b_444 == 0x1)))
++			return false;
++		if (bitdepth == 12 &&
++		    !(rxcap->dc_y444 && (rxcap->dc_36bit ||
++			rxcap->dv_info.sup_10b_12b_444 == 0x2 ||
++			rxcap->dv_info2.sup_10b_12b_444 == 0x2)))
++			return false;
++		break;
++	case HDMI_COLORSPACE_RGB:
++		if (bitdepth == 10 &&
++		    !(rxcap->dc_30bit || rxcap->dc_36bit ||
++		      rxcap->dv_info.sup_10b_12b_444 == 0x1 ||
++		      rxcap->dv_info2.sup_10b_12b_444 == 0x1))
++			return false;
++		if (bitdepth == 12 &&
++		    !(rxcap->dc_36bit ||
++		      rxcap->dv_info.sup_10b_12b_444 == 0x2 ||
++		      rxcap->dv_info2.sup_10b_12b_444 == 0x2))
++			return false;
++		break;
++	case HDMI_COLORSPACE_YUV422:
++		if (!is_support_y422(rxcap))
++			return false;
++		break;
++	case HDMI_COLORSPACE_YUV420:
++		if (!is_hdmi4k_support_420(vic & 0xff) ||
++		    !hdmitx_edid_check_y420_support(rxcap, vic))
++			return false;
++		if (bitdepth == 10 && !rxcap->dc_30bit_420 && !rxcap->dc_36bit_420)
++			return false;
++		if (bitdepth == 12 && !rxcap->dc_36bit_420)
++			return false;
++		break;
++	default:
++		return false;
++	}
++
++	if (rxcap->Max_TMDS_Clock2)
++		rx_max_tmds_clk = rxcap->Max_TMDS_Clock2 * 5;
++	else if (rxcap->Max_TMDS_Clock1 >= 0xf)
++		rx_max_tmds_clk = rxcap->Max_TMDS_Clock1 * 5;
++	else
++		rx_max_tmds_clk = DEFAULT_MAX_TMDS_CLK * 5;
++
++	memset(&tst_para, 0, sizeof(tst_para));
++	if (hdmitx_common_build_format_para(common, &tst_para, vic,
++			common->frac_rate_policy, cs,
++			bitdepth_to_colordepth(bitdepth),
++			HDMI_QUANTIZATION_RANGE_FULL) < 0)
++		return false;
++
++	if (common->tx_hw &&
++	    common->tx_hw->hdmi_tx_cap.tx_max_frl_rate == FRL_NONE &&
++	    (tst_para.tmds_clk / 1000) > rx_max_tmds_clk)
++		return false;
++
++	build_hdmitx_attr_str(attr_str, cs, bitdepth);
++	return hdmitx_common_chk_mode_attr_sup(outputmode, attr_str);
++}
++
+ static int meson_hdmitx_decide_color_attr
+ 	(struct hdmitx_common *common, struct am_meson_crtc_state *crtc_state,
+ 	struct hdmitx_color_attr *attr, u64 sequence_id)
+ {
+-	struct hdmitx_common_state comm_state;
+ 	char *outputmode = crtc_state->base.adjusted_mode.name;
+ 	enum hdmi_vic vic;
+-	char* colour_sampling[] = {"RGB","YUV422","YUV444","YUV420"};
++	char *colour_sampling[] = {"RGB", "YUV422", "YUV444", "YUV420"};
+ 	struct hdmitx_color_attr fmt_attr = {};
++	static const enum hdmi_colorspace cs_order[] = {
++		HDMI_COLORSPACE_YUV444,
++		HDMI_COLORSPACE_RGB,
++		HDMI_COLORSPACE_YUV422,
++		HDMI_COLORSPACE_YUV420,
++	};
++	static const int depth_order[] = {10, 8, 12};
++	bool force_cs, force_depth, matched = false;
++	unsigned int i, j;
+ 
++	(void)sequence_id;
+ 	if (!outputmode) {
+ 		DRM_ERROR("%s current mode empty.\n", __func__);
+ 		return -EINVAL;
+@@ -317,107 +414,80 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	// set default
+-	comm_state.state_sequence_id = sequence_id;
+-	attr->colorformat = HDMI_COLORSPACE_YUV444;
++	attr->colorformat = HDMI_COLORSPACE_RGB;
+ 	attr->bitdepth = 8;
+ 
+-	// read override fmt_attr by boot param hdmitx=
+-	hdmitx_parse_color_attr(common->fmt_attr, &fmt_attr.colorformat, &fmt_attr.bitdepth, &fmt_attr.colorrange);
++	hdmitx_parse_color_attr(common->fmt_attr, &fmt_attr.colorformat,
++				&fmt_attr.bitdepth, &fmt_attr.colorrange);
+ 	fmt_attr.bitdepth = colordepth_to_bitdepth(fmt_attr.bitdepth);
+ 
+-	// try autoselect
+-	// check if any colour subsampling is set
+-	// force colour subsampling when DV mode
+ 	if (is_amdv_output_dv()) {
+-		int cs = attr->colorformat;
+ 		if (get_amdv_ll_policy() == 0 /* DOLBY_VISION_LL_DISABLE */) {
+ 			attr->colorformat = HDMI_COLORSPACE_YUV444;
++			attr->bitdepth = colordepth_to_bitdepth(COLORDEPTH_24B);
+ 		} else {
+ 			attr->colorformat = HDMI_COLORSPACE_YUV422;
++			attr->bitdepth = colordepth_to_bitdepth(COLORDEPTH_36B);
+ 		}
+-		if (cs != attr->colorformat)
+-			DRM_INFO("[%s]: display colour subsampling is forced to %s by Dolby Vision tunneling\n", __func__,
+-				colour_sampling[attr->colorformat]);
+-	} else {
+-		if (strstr(common->fmt_attr, "rgb") == NULL &&
+-		    strstr(common->fmt_attr, "420") == NULL &&
+-		    strstr(common->fmt_attr, "422") == NULL &&
+-		    strstr(common->fmt_attr, "444") == NULL) {
+-			if (is_hdmi4k_support_420(vic & 0xff)) {
+-				/*
+-				* Use YCbCr 4:2:2 when supported by the sink,
+-				* otherwise retain the existing YCbCr 4:2:0
+-				* behaviour.
+-				*/
+-				if (is_support_y422(&common->rxcap))
+-					attr->colorformat = HDMI_COLORSPACE_YUV422;
+-				else
+-					attr->colorformat = HDMI_COLORSPACE_YUV420;
+-
+-				DRM_INFO("[%s]: display colour subsampling is forced to %s because of current video information code %d\n", __func__,
+-					colour_sampling[attr->colorformat], vic);
+-			}
+-			else
+-				DRM_INFO("[%s]: display colour subsampling is auto set to %s\n", __func__,
+-					colour_sampling[attr->colorformat]);
+-		}
+-		else
+-		{
+-			DRM_INFO("[%s]: display colour subsampling is forced by attr to %s: %s\n", __func__,
+-				colour_sampling[fmt_attr.colorformat], common->fmt_attr);
+-				attr->colorformat = fmt_attr.colorformat;
+-		}
++		DRM_INFO("[%s]: DV tunnel attr[%s,%dbit]\n", __func__,
++			 colour_sampling[attr->colorformat], attr->bitdepth);
++		return 0;
+ 	}
+ 
+-	// check for bit colourdepth limit
+-	// force bit colourdepth when DV mode
+-	if (is_amdv_output_dv()) {
+-		int cd = bitdepth_to_colordepth(attr->bitdepth);
+-		if (get_amdv_ll_policy() == 0 /* DOLBY_VISION_LL_DISABLE */) {
+-			attr->bitdepth = colordepth_to_bitdepth(COLORDEPTH_24B);
+-		} else {
+-			attr->bitdepth = colordepth_to_bitdepth(COLORDEPTH_36B);
+-		}
+-		if (cd != bitdepth_to_colordepth(attr->bitdepth))
+-			DRM_INFO("[%s]: display colourdepth is forced to %d bits because of Dolby Vision sink capability\n", __func__,
+-				attr->bitdepth);
+-	} else {
+-		// check colourdepth
+-		if (strstr(common->fmt_attr, "bit") != NULL) {
+-			DRM_INFO("[%s]: display colourdepth is forced by attr to %d bits: %s\n", __func__,
+-				fmt_attr.bitdepth, common->fmt_attr);
++	force_cs = strstr(common->fmt_attr, "rgb") != NULL ||
++		   strstr(common->fmt_attr, "420") != NULL ||
++		   strstr(common->fmt_attr, "422") != NULL ||
++		   strstr(common->fmt_attr, "444") != NULL;
++	force_depth = strstr(common->fmt_attr, "bit") != NULL;
++
++	if (force_cs) {
++		if (force_depth) {
++			if (meson_hdmitx_attr_supported(common, outputmode, vic,
++					fmt_attr.colorformat, fmt_attr.bitdepth)) {
++				attr->colorformat = fmt_attr.colorformat;
+ 				attr->bitdepth = fmt_attr.bitdepth;
++				matched = true;
++			}
+ 		} else {
+-			if (common->rxcap.ColorDeepSupport & 0x78 && attr->colorformat != HDMI_COLORSPACE_YUV420) {
+-				enum hdmi_color_depth cd;
+-				for (cd = COLORDEPTH_30B; cd >= COLORDEPTH_24B; cd--) {
+-					if (common->rxcap.ColorDeepSupport & (1 << (cd - 1))) {
+-						attr->bitdepth = colordepth_to_bitdepth(cd);
+-						break;
+-					}
++			for (j = 0; j < ARRAY_SIZE(depth_order); j++) {
++				int d = common->flag_3dfp ? 8 : depth_order[j];
++				if (meson_hdmitx_attr_supported(common, outputmode, vic,
++						fmt_attr.colorformat, d)) {
++					attr->colorformat = fmt_attr.colorformat;
++					attr->bitdepth = d;
++					matched = true;
++					break;
+ 				}
+-			} else if (common->rxcap.hf_ieeeoui == HF_IEEEOUI) {
+-				if (common->rxcap.dc_30bit_420)
+-					attr->bitdepth = colordepth_to_bitdepth(COLORDEPTH_30B);
+-				else
+-					attr->bitdepth = colordepth_to_bitdepth(COLORDEPTH_24B);
++				if (common->flag_3dfp)
++					break;
+ 			}
++		}
++	}
+ 
+-			if (is_hdmi4k_support_420(vic & 0xff)) {
+-				if (attr->colorformat == HDMI_COLORSPACE_RGB || attr->colorformat == HDMI_COLORSPACE_YUV444) {
+-					attr->bitdepth = colordepth_to_bitdepth(COLORDEPTH_24B);
+-					DRM_INFO("[%s]: display colourdepth is forced to %d bits because of current video information code %d\n", __func__,
+-						attr->bitdepth, vic);
++	for (i = 0; !matched && i < ARRAY_SIZE(cs_order); i++) {
++		if (force_depth) {
++			if (meson_hdmitx_attr_supported(common, outputmode, vic,
++					cs_order[i], fmt_attr.bitdepth)) {
++				attr->colorformat = cs_order[i];
++				attr->bitdepth = fmt_attr.bitdepth;
++				matched = true;
++				break;
++			}
++		} else {
++			for (j = 0; j < ARRAY_SIZE(depth_order); j++) {
++				int d = common->flag_3dfp ? 8 : depth_order[j];
++				if (meson_hdmitx_attr_supported(common, outputmode, vic,
++						cs_order[i], d)) {
++					attr->colorformat = cs_order[i];
++					attr->bitdepth = d;
++					matched = true;
++					break;
+ 				}
++				if (common->flag_3dfp)
++					break;
+ 			}
+-			if (common->flag_3dfp) {
+-				attr->bitdepth = colordepth_to_bitdepth(COLORDEPTH_24B);
+-				DRM_INFO("[%s]: display colourdepth is auto set to %d bits because of 3dfp mode\n", __func__,
+-					attr->bitdepth);
+-			} else
+-				DRM_INFO("[%s]: display colourdepth is auto set to %d bits\n", __func__,
+-					attr->bitdepth);
++			if (matched)
++				break;
+ 		}
+ 	}
+ 

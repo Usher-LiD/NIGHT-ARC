@@ -82,10 +82,6 @@ assert s.count(anchor)==1
 s=s.replace(anchor,"if(appliance){session.rearm_timing=sample; expected_next_profile=99;}\n            "+anchor)
 s=s.replace('if(initial_profile!=(osd_profile ? osd_profile : 1)){',
             'if(osd_profile!=99 && initial_profile!=(osd_profile ? osd_profile : 1)){')
-s=s.replace('(profile==1 && strstr(b,','((profile==1 || profile==3) && strstr(b,')
-s=s.replace('(profile==2 && strstr(b,','((profile==2 || profile==4) && strstr(b,')
-s=s.replace('((profile==1 || profile==3) && strstr(b,"BT.709"))',
-            '((profile==1 || profile==3) && strstr(b,"BT.709")) || (profile==3 && (strstr(b,"BT.601") || strstr(b,"BT.2020")))')
 anchor="int expected_next_profile=3-v13c1_profile(&session.baseline);"
 assert s.count(anchor)==1
 s=s.replace(anchor,anchor+'''
@@ -161,6 +157,22 @@ anchor="    close(dfd);"
 s=s.replace(anchor,"    if(display_held){display_held=0;v13c1_teardown(&held_display);}\n"+anchor)
 p.write_text(s)
 p=Path("src/v13d1_auto.c");s=p.read_text()
+if "bool rx420" not in s:
+    s=s.replace('rx_info tmp={0};', 'rx_info tmp={0}; bool rx420=false;')
+    anchor = 'if (!strcmp(s,"Color Space: 1-YUV422")) tmp.rx_yuv422=1;'
+    if anchor in s:
+        s=s.replace(anchor, anchor + '\n            if (!strcmp(s,"Color Space: 3-YUV420")) rx420=true;')
+    else:
+        anchor = '(void)value_after_colon(s,"Interlace",&tmp.interlace);'
+        assert s.count(anchor)==1
+        s=s.replace(anchor, anchor + '\n            if (!strcmp(s,"Color Space: 3-YUV420")) rx420=true;')
+    anchor = '        if(verbose)printf("RX_INFO_PATH='
+    assert s.count(anchor)==1
+    s=s.replace(anchor, '''        if (rx420 && tmp.v>=2160 && tmp.h<=2048) {
+            tmp.h *= 2;
+            if (tmp.ht<4000) tmp.ht *= 2;
+        }
+''' + anchor)
 s=s.replace('if(m->hdisplay!=r->h || m->vdisplay!=r->v)continue;',
             'if((m->flags & DRM_MODE_FLAG_INTERLACE) || m->hdisplay!=r->h || m->vdisplay!=r->v)continue;')
 s=s.replace('if(argc==3 && !strcmp(argv[1],"--keyboard-osd"))','if(argc==3 && (!strcmp(argv[1],"--keyboard-osd") || !strcmp(argv[1],"--appliance")))')

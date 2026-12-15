@@ -724,9 +724,16 @@ def locked_input():
         if not (hw&1 and hw&0x10 and hw&0x10000): rx={}
     except (OSError,ValueError):
         rx={}
-    if (rx.get('Color Space'), rx.get('Hactive'), rx.get('Htotal'), rx.get('Vactive'), rx.get('Vtotal')) == (
-            '3-YUV420', '1920', '2200', '2160', '2250'):
-        rx.update(Hactive='3840', Htotal='4400')
+    if rx.get('Color Space')=='3-YUV420':
+        try:
+            w,h=int(rx['Hactive']),int(rx['Vactive'])
+            if h>=2160 and w<=2048:
+                rx['Hactive']=str(w*2)
+                ht=rx.get('Htotal','')
+                if ht.isdecimal() and int(ht)<4000:
+                    rx['Htotal']=str(int(ht)*2)
+        except (KeyError,ValueError):
+            pass
     return rx
 
 def mapping_timing_422(rx):

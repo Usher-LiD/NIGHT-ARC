@@ -144,22 +144,181 @@ static int v13d1_video_geometry_ok(int w,int h){
     }
     fclose(f);return got_w==w && got_h==h;
 }
-static int v13d1_tx_ready(int w,int h,int profile){
-    FILE *f=fopen(HDMI_TX,"r");if(!f)return 0;
-    char b[512],dim[64];snprintf(dim,sizeof(dim),"%dx%d",w,h);
-    int mode=0,have_eotf=0,have_color=0;
-    while(fgets(b,sizeof(b),f)){
-        if(!strncmp(b,"VIC:",4) && strstr(b,dim))mode=1;
-        if(!strncmp(b,"EOTF:",5)){
-            if((profile==1 && strstr(b,"SDR")) ||
-               (profile==2 && strstr(b,"HDR10")))have_eotf=1;
-        }
-        if(!strncmp(b,"Colourimetry:",13)){
-            if((profile==1 && strstr(b,"BT.709")) ||
-               (profile==2 && strstr(b,"BT.2020")))have_color=1;
+static int nac_parse_env_int(const char *name, int min_v, int max_v, int *out){
+    const char *raw=getenv(name);
+    if(!raw || !*raw)return -1;
+    char *end=NULL;errno=0;long v=strtol(raw,&end,10);
+    if(errno || end==raw || *end || v<min_v || v>max_v)return -1;
+    *out=(int)v;return 0;
+}
+static unsigned long long nac_tmds_khz(unsigned clock_khz,int cs,int depth){
+    if(cs==1)return (unsigned long long)clock_khz;
+    if(cs==3)return ((unsigned long long)clock_khz*(unsigned)depth)/16ULL;
+    return ((unsigned long long)clock_khz*(unsigned)depth)/8ULL;
+}
+static int nac_dc_cap_has(const char *dc_cap,const char *token){
+    size_t len=strlen(token);
+    const char *p=dc_cap;
+    while((p=strstr(p,token))!=NULL){
+        int left_ok=(p==dc_cap)||isspace((unsigned char)p[-1]);
+        int right_ok=!p[len]||isspace((unsigned char)p[len]);
+        if(left_ok && right_ok)return 1;
+        p+=len;
+    }
+    return 0;
+}
+static int nac_dc_cap_supports(const char *dc_cap,int cs,int depth){
+    if(!dc_cap || !*dc_cap)return 1;
+    const char *prefix=(cs==0)?"rgb,":(cs==1)?"422,":(cs==2)?"444,":"420,";
+    char exact[16];
+    snprintf(exact,sizeof(exact),"%s%dbit",prefix,depth);
+    if(nac_dc_cap_has(dc_cap,exact))return 1;
+    if(cs==1 && (nac_dc_cap_has(dc_cap,"422,12bit") ||
+                 (depth<=10 && nac_dc_cap_has(dc_cap,"422,10bit"))))return 1;
+    return 0;
+}
+static int nac_pick_tx_color(const struct drm_mode_modeinfo *mode,int *cs_out,int *depth_out){
+    unsigned clock_khz=mode ? mode->clock : 0;
+    unsigned max_tmds_khz=600000U;
+    int max_tmds_mhz=0;
+    if(nac_parse_env_int("NAC_TX_MAX_TMDS_MHZ",50,6000,&max_tmds_mhz)==0)
+        max_tmds_khz=(unsigned)max_tmds_mhz*1000U;
+    char dc_cap[512]={0};
+    int have_dc_cap=0;
+    const char *dc_path=getenv("NAC_DC_CAP_PATH");
+    FILE *f=fopen(dc_path && *dc_path ? dc_path : "/sys/class/amhdmitx/amhdmitx0/dc_cap","r");
+    if(f){
+        size_t n=fread(dc_cap,1,sizeof(dc_cap)-1,f);
+        fclose(f);
+        dc_cap[n]='\0';
+        have_dc_cap=n>0;
+    }
+    int cs=-1,depth=-1;
+    if(nac_parse_env_int("NAC_TX_COLORSPACE",0,3,&cs)==0 &&
+       nac_parse_env_int("NAC_TX_COLORDEPTH",8,12,&depth)==0 &&
+       (depth==8 || depth==10 || depth==12)){
+        int bw_ok=!clock_khz || nac_tmds_khz(clock_khz,cs,depth)<=max_tmds_khz;
+        int cap_ok=!have_dc_cap || nac_dc_cap_supports(dc_cap,cs,depth);
+        if(bw_ok && cap_ok){*cs_out=cs;*depth_out=depth;return 0;}
+    }
+    if(!have_dc_cap)return -1;
+    static const int order_hi[]={2,0,1,3};
+    static const int order_lo[]={2,0,1};
+    const int *order=clock_khz>300000U ? order_hi : order_lo;
+    unsigned n=clock_khz>300000U ? 4U : 3U;
+    static const int depths[]={10,8,12};
+    for(unsigned i=0;i<n;++i){
+        for(unsigned j=0;j<3U;++j){
+            if(!nac_dc_cap_supports(dc_cap,order[i],depths[j]))continue;
+            if(clock_khz && nac_tmds_khz(clock_khz,order[i],depths[j])>max_tmds_khz)continue;
+            *cs_out=order[i];*depth_out=depths[j];return 0;
         }
     }
-    fclose(f);return mode && have_eotf && have_color;
+    return -1;
+}
+static int nac_apply_tx_color(int fd,uint32_t connector_id,const struct drm_mode_modeinfo *mode){
+    int cs=-1,depth=-1;
+    if(nac_pick_tx_color(mode,&cs,&depth))return 0;
+    const char *names[]={"color_space","color_depth","color_force","UPDATE"};
+    uint32_t prop_ids[4]={0};
+    uint32_t ids[128]={0};
+    uint64_t values[128]={0};
+    struct drm_set_client_cap atomic={.capability=DRM_CLIENT_CAP_ATOMIC,.value=1};
+    struct drm_mode_obj_get_properties props={
+        .obj_id=connector_id,.obj_type=DRM_MODE_OBJECT_CONNECTOR,
+        .count_props=128,.props_ptr=(uintptr_t)ids,.prop_values_ptr=(uintptr_t)values
+    };
+    if(xioctl(fd,DRM_IOCTL_SET_CLIENT_CAP,&atomic) ||
+       xioctl(fd,DRM_IOCTL_MODE_OBJ_GETPROPERTIES,&props) ||
+       props.count_props>128)return 0;
+    for(unsigned i=0;i<props.count_props;++i){
+        struct drm_mode_get_property p={.prop_id=ids[i]};
+        if(xioctl(fd,DRM_IOCTL_MODE_GETPROPERTY,&p))return -1;
+        for(unsigned j=0;j<4;++j){
+            if(!strcmp(names[j],p.name))prop_ids[j]=ids[i];
+        }
+    }
+    if(!prop_ids[0] || !prop_ids[1])return 0;
+    uint32_t send_ids[4]={0};
+    uint64_t send_vals[4]={0};
+    uint32_t count=0;
+    send_ids[count]=prop_ids[0];send_vals[count++]=(uint64_t)cs;
+    send_ids[count]=prop_ids[1];send_vals[count++]=(uint64_t)depth;
+    if(prop_ids[2]){send_ids[count]=prop_ids[2];send_vals[count++]=1;}
+    if(prop_ids[3]){send_ids[count]=prop_ids[3];send_vals[count++]=1;}
+    struct drm_mode_atomic a={
+        .count_objs=1,.objs_ptr=(uintptr_t)&connector_id,
+        .count_props_ptr=(uintptr_t)&count,.props_ptr=(uintptr_t)send_ids,
+        .prop_values_ptr=(uintptr_t)send_vals,
+        .flags=DRM_MODE_ATOMIC_ALLOW_MODESET|DRM_MODE_ATOMIC_TEST_ONLY
+    };
+    if(xioctl(fd,DRM_IOCTL_MODE_ATOMIC,&a))return -1;
+    a.flags=DRM_MODE_ATOMIC_ALLOW_MODESET;
+    return xioctl(fd,DRM_IOCTL_MODE_ATOMIC,&a);
+}
+static int v13d1_rx_is_lldv(void){
+    const char *env_lldv=getenv("NAC_RX_LLDV");
+    if(env_lldv && !strcmp(env_lldv,"1"))return 1;
+    const char *hdr_path=getenv("NAC_RX_HDR_PATH");
+    FILE *f=fopen(hdr_path && *hdr_path ? hdr_path : "/sys/class/hdmirx/hdmirx0/hdmi_hdr_status","r");
+    if(f){
+        char hdr[64]={0};
+        int ok=fscanf(f,"%63s",hdr)==1 && !strcmp(hdr,"DolbyVision-Lowlatency");
+        fclose(f);
+        if(ok)return 1;
+    }
+    const char *info_path=getenv("NAC_RX_INFO_PATH");
+    FILE *fi=fopen(info_path && *info_path ? info_path : "/sys/class/hdmirx/hdmirx0/info","r");
+    if(fi){
+        char line[256];
+        int dv=0;
+        while(fgets(line,sizeof(line),fi)){
+            if(value_after_colon(trim(line),"Dolby Vision",&dv) && dv==2){
+                fclose(fi);
+                return 1;
+            }
+        }
+        fclose(fi);
+    }
+    return 0;
+}
+static int v13d1_tx_ready(int w,int h,int profile){
+    const char *tx_path=getenv("NAC_HDMI_TX_PATH");
+    FILE *f=fopen(tx_path && *tx_path ? tx_path : HDMI_TX,"r");if(!f)return 0;
+    char b[512],dim[64];snprintf(dim,sizeof(dim),"%dx%d",w,h);
+    const char *sdr_sink=getenv("NAC_SINK_SDR_ONLY");
+    int lldv=v13d1_rx_is_lldv();
+    int allow_sdr=((profile==2 || profile==4) && sdr_sink && !strcmp(sdr_sink,"1")) || lldv;
+    int mode=0,have_eotf=0,have_color=0,sdr_eotf=0,sdr_gamut=0;
+    int is_rgb=0,unknown_color=0;
+    while(fgets(b,sizeof(b),f)){
+        if(!strncmp(b,"VIC:",4) && strstr(b,dim))mode=1;
+        if(!strncmp(b,"Colourspace:",12) && strstr(b,"RGB"))is_rgb=1;
+        if(!strncmp(b,"EOTF:",5)){
+            if(((profile==1 || profile==3) && strstr(b,"SDR")) ||
+               ((profile==2 || profile==4) && strstr(b,"HDR10")) ||
+               (lldv && strstr(b,"DV-LL")))have_eotf=1;
+            if(strstr(b,"SDR"))sdr_eotf=1;
+        }
+        if(!strncmp(b,"Colourimetry:",13)){
+            if(strstr(b,"unknown"))unknown_color=1;
+            if(((profile==1 || profile==3) && strstr(b,"BT.709")) ||
+               (profile==3 && (strstr(b,"BT.601") || strstr(b,"BT.2020"))) ||
+               ((profile==2 || profile==4) && strstr(b,"BT.2020")) ||
+               (lldv && (strstr(b,"BT.709") || strstr(b,"BT.2020"))))have_color=1;
+            if(strstr(b,"BT.709") || strstr(b,"BT.2020"))sdr_gamut=1;
+        }
+    }
+    fclose(f);
+    if(is_rgb && unknown_color){
+        have_color=1;
+        sdr_gamut=1;
+    }
+    if(lldv && unknown_color){
+        have_color=1;
+        sdr_gamut=1;
+    }
+    return mode && ((have_eotf && have_color) || (allow_sdr && sdr_eotf && sdr_gamut));
 }
 /* Monotonic timestamps can be compared with dmesg uptime only within same boot;
  * they are not physical pixel/VSync timestamps. */
@@ -328,6 +487,7 @@ static int v13c1_start(v13c1_session *s,int rearm,int expected_profile){
     if(xioctl(s->dfd,DRM_IOCTL_MODE_SETCRTC,&crtc))return -1;
     printf("V13D1_TIME_STAGE=DRM_FB_AND_MODESET_MS VALUE=%.1f UP_SEC=%.3f\n",
          (v13d1_now_sec()-setup_begin)*1000.,v13d1_now_sec());
+    if(nac_apply_tx_color(s->dfd,HDMI_CONN,&target))return -1;
     /* D1: bounded adaptive TX readiness, still require a >=350ms floor.
      * Never use source EOTF as an early unmute proxy here.
      * The original geometry/EOTF/VPTS gates remain AFTER VDIN START. */

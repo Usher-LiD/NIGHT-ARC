@@ -1,6 +1,8 @@
 /* Set up a DRM framebuffer for the independent settings process. Closing the
  * inherited DRM file description releases its framebuffer and GEM objects. */
 #include <stdint.h>
+#include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -82,9 +84,150 @@ int open_display(struct settings_surface *surface)
     return open_display_mode(surface, 0, 0, 0);
 }
 
+static int nac_parse_env_int(const char *name, int min_v, int max_v, int *out)
+{
+    const char *raw = getenv(name);
+    if (!raw || !*raw) return -1;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(raw, &end, 10);
+    if (errno || end == raw || *end || v < min_v || v > max_v) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static unsigned long long nac_tmds_khz(unsigned clock_khz, int cs, int depth)
+{
+    if (cs == 1) return (unsigned long long)clock_khz;
+    if (cs == 3) return ((unsigned long long)clock_khz * (unsigned)depth) / 16ULL;
+    return ((unsigned long long)clock_khz * (unsigned)depth) / 8ULL;
+}
+
+static int nac_dc_cap_has(const char *dc_cap, const char *token)
+{
+    size_t len = strlen(token);
+    const char *p = dc_cap;
+    while ((p = strstr(p, token)) != NULL) {
+        int left_ok = (p == dc_cap) || isspace((unsigned char)p[-1]);
+        int right_ok = !p[len] || isspace((unsigned char)p[len]);
+        if (left_ok && right_ok) return 1;
+        p += len;
+    }
+    return 0;
+}
+
+static int nac_dc_cap_supports(const char *dc_cap, int cs, int depth)
+{
+    if (!dc_cap || !*dc_cap) return 1;
+    const char *prefix = (cs == 0) ? "rgb," : (cs == 1) ? "422," : (cs == 2) ? "444," : "420,";
+    char exact[16];
+    snprintf(exact, sizeof(exact), "%s%dbit", prefix, depth);
+    if (nac_dc_cap_has(dc_cap, exact)) return 1;
+    if (cs == 1 && (nac_dc_cap_has(dc_cap, "422,12bit") ||
+                    (depth <= 10 && nac_dc_cap_has(dc_cap, "422,10bit"))))
+        return 1;
+    return 0;
+}
+
+static int nac_pick_tx_color(const struct drm_mode_modeinfo *mode, int *cs_out, int *depth_out)
+{
+    unsigned clock_khz = mode ? mode->clock : 0;
+    unsigned max_tmds_khz = 600000U;
+    int max_tmds_mhz = 0;
+    if (nac_parse_env_int("NAC_TX_MAX_TMDS_MHZ", 50, 6000, &max_tmds_mhz) == 0)
+        max_tmds_khz = (unsigned)max_tmds_mhz * 1000U;
+    char dc_cap[512] = {0};
+    int have_dc_cap = 0;
+    const char *dc_path = getenv("NAC_DC_CAP_PATH");
+    FILE *f = fopen(dc_path && *dc_path ? dc_path : "/sys/class/amhdmitx/amhdmitx0/dc_cap", "r");
+    if (f) {
+        size_t n = fread(dc_cap, 1, sizeof(dc_cap) - 1, f);
+        fclose(f);
+        dc_cap[n] = '\0';
+        have_dc_cap = n > 0;
+    }
+    int cs = -1, depth = -1;
+    if (nac_parse_env_int("NAC_TX_COLORSPACE", 0, 3, &cs) == 0 &&
+        nac_parse_env_int("NAC_TX_COLORDEPTH", 8, 12, &depth) == 0 &&
+        (depth == 8 || depth == 10 || depth == 12)) {
+        int bw_ok = !clock_khz || nac_tmds_khz(clock_khz, cs, depth) <= max_tmds_khz;
+        int cap_ok = !have_dc_cap || nac_dc_cap_supports(dc_cap, cs, depth);
+        if (bw_ok && cap_ok) {
+            *cs_out = cs;
+            *depth_out = depth;
+            return 0;
+        }
+    }
+    if (!have_dc_cap) return -1;
+    static const int order_hi[] = {2, 0, 1, 3};
+    static const int order_lo[] = {2, 0, 1};
+    const int *order = clock_khz > 300000U ? order_hi : order_lo;
+    unsigned n = clock_khz > 300000U ? 4U : 3U;
+    static const int depths[] = {10, 8, 12};
+    for (unsigned i = 0; i < n; ++i) {
+        for (unsigned j = 0; j < 3U; ++j) {
+            if (!nac_dc_cap_supports(dc_cap, order[i], depths[j])) continue;
+            if (clock_khz && nac_tmds_khz(clock_khz, order[i], depths[j]) > max_tmds_khz) continue;
+            *cs_out = order[i];
+            *depth_out = depths[j];
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int nac_apply_tx_color(int fd, uint32_t connector_id, const struct drm_mode_modeinfo *mode)
+{
+    int cs = -1, depth = -1;
+    if (nac_pick_tx_color(mode, &cs, &depth)) return 0;
+    const char *names[] = {"color_space", "color_depth", "color_force", "UPDATE"};
+    uint32_t prop_ids[4] = {0};
+    uint32_t ids[128] = {0};
+    uint64_t values[128] = {0};
+    struct drm_set_client_cap atomic = {.capability = DRM_CLIENT_CAP_ATOMIC, .value = 1};
+    struct drm_mode_obj_get_properties props = {
+        .obj_id = connector_id,
+        .obj_type = DRM_MODE_OBJECT_CONNECTOR,
+        .count_props = 128,
+        .props_ptr = (uintptr_t)ids,
+        .prop_values_ptr = (uintptr_t)values
+    };
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &atomic) ||
+        ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) ||
+        props.count_props > 128)
+        return 0;
+    for (unsigned i = 0; i < props.count_props; ++i) {
+        struct drm_mode_get_property p = {.prop_id = ids[i]};
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &p)) return -1;
+        for (unsigned j = 0; j < 4; ++j) {
+            if (!strcmp(names[j], p.name)) prop_ids[j] = ids[i];
+        }
+    }
+    if (!prop_ids[0] || !prop_ids[1]) return 0;
+    uint32_t send_ids[4] = {0};
+    uint64_t send_vals[4] = {0};
+    uint32_t count = 0;
+    send_ids[count] = prop_ids[0]; send_vals[count++] = (uint64_t)cs;
+    send_ids[count] = prop_ids[1]; send_vals[count++] = (uint64_t)depth;
+    if (prop_ids[2]) { send_ids[count] = prop_ids[2]; send_vals[count++] = 1; }
+    if (prop_ids[3]) { send_ids[count] = prop_ids[3]; send_vals[count++] = 1; }
+    struct drm_mode_atomic a = {
+        .count_objs = 1,
+        .objs_ptr = (uintptr_t)&connector_id,
+        .count_props_ptr = (uintptr_t)&count,
+        .props_ptr = (uintptr_t)send_ids,
+        .prop_values_ptr = (uintptr_t)send_vals,
+        .flags = DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a)) return -1;
+    a.flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+    return ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a);
+}
+
 int present_display(struct settings_surface *surface)
 {
-    return ioctl(surface->fd,DRM_IOCTL_MODE_SETCRTC,&surface->crtc);
+    if (ioctl(surface->fd, DRM_IOCTL_MODE_SETCRTC, &surface->crtc)) return -1;
+    return nac_apply_tx_color(surface->fd, surface->connector, &surface->crtc.mode);
 }
 
 size_t surface_size(void) { return sizeof(struct settings_surface); }

@@ -12,28 +12,16 @@ def replace(path, old, new):
 
 main = "src/v13d1_auto.c"
 follow = "src/v13d1_follow.inc"
-# A PQ input can have a native SDR picture when TX follows an SDR-only sink.
-# Check the on-wire transfer and gamut as a pair in the native unmute gate.
-anchor='int mode=0,have_eotf=0,have_color=0;'
-replace(follow,anchor,anchor+'''
-    const char *sdr_sink = getenv("NAC_SINK_SDR_ONLY");
-    int allow_sdr = profile == 2 && sdr_sink && !strcmp(sdr_sink, "1");
-    int sdr_eotf = 0, sdr_gamut = 0;''')
-anchor='if(!strncmp(b,"EOTF:",5)){'
-replace(follow,anchor,anchor+'\n            if (strstr(b,"SDR")) sdr_eotf=1;')
-anchor='if(!strncmp(b,"Colourimetry:",13)){'
-replace(follow,anchor,anchor+'\n            if (strstr(b,"BT.709") || strstr(b,"BT.2020")) sdr_gamut=1;')
-replace(follow,'return mode && have_eotf && have_color;',
-        'return mode && ((have_eotf && have_color) || (allow_sdr && sdr_eotf && sdr_gamut));')
-# For the external CE's 2160p60 YUV420 menu, T7 reports horizontal sample
-# pairs (1920/2200), while the DRM mode is expressed in pixels (3840/4400).
-replace(main, 'rx_info tmp={0};', 'rx_info tmp={0}; bool rx420=false;')
-anchor = 'if (!strcmp(s,"Color Space: 1-YUV422")) tmp.rx_yuv422=1;'
-replace(main, anchor, anchor + '\n            if (!strcmp(s,"Color Space: 3-YUV420")) rx420=true;')
-anchor = '        if(verbose)printf("RX_INFO_PATH='
-replace(main, anchor, '''        if (rx420 && tmp.h==1920 && tmp.v==2160 && tmp.ht==2200 && tmp.vt==2250) {
+# For external CE 4K50/60 YUV420 modes, T7 reports horizontal sample counts
+# (<=2048), while DRM modes are expressed in full horizontal pixels.
+if "bool rx420" not in Path(main).read_text():
+    replace(main, 'rx_info tmp={0};', 'rx_info tmp={0}; bool rx420=false;')
+    anchor = 'if (!strcmp(s,"Color Space: 1-YUV422")) tmp.rx_yuv422=1;'
+    replace(main, anchor, anchor + '\n            if (!strcmp(s,"Color Space: 3-YUV420")) rx420=true;')
+    anchor = '        if(verbose)printf("RX_INFO_PATH='
+    replace(main, anchor, '''        if (rx420 && tmp.v>=2160 && tmp.h<=2048) {
             tmp.h *= 2;
-            tmp.ht *= 2;
+            if (tmp.ht<4000) tmp.ht *= 2;
         }
 ''' + anchor)
 replace(main, '|| !strcmp(argv[1],"--owner-current")))',
@@ -180,8 +168,8 @@ anchor = 'if (!strcmp(s,"Color Space: 1-YUV422")) tmp.rx_yuv422=1;'
 replace(main, anchor, anchor+'\n            if (!strcmp(s,"Color Space: 0-RGB")) tmp.rx_rgb=1;')
 anchor = "static int v13d1_tx_ready("
 replace(follow, anchor, '#include "tv-led.inc"\nstatic struct tv_led_session tv_led;\n'+anchor)
-anchor = "    fclose(f);return mode &&"
-replace(follow, anchor, "    fclose(f);\n    if (tv_led.active) return mode && tv_led_wire_ready();\n    return mode &&")
+anchor = "    return mode && ((have_eotf && have_color)"
+replace(follow, anchor, "    if (tv_led.active) return mode && tv_led_wire_ready();\n" + anchor)
 anchor = "    s->started=1;"
 replace(follow, anchor, anchor+'''
     if (appliance && access(NAC_DV_DRAIN,F_OK)==0 && tv_led_drain()) return -1;
