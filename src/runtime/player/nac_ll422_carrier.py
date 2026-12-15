@@ -1,4 +1,15 @@
 """T7 display-byte output for the pinned native-statistics, 81³ LLDV reader."""
+import os
+
+ALLOWED_GEOMETRIES = ((3840, 2160), (2560, 1440), (1920, 1080))
+
+
+def _frame_dimensions(width=None, height=None):
+    w = int(width if width is not None else (os.environ.get("NAC_FRAME_WIDTH", "3840") or "3840"))
+    h = int(height if height is not None else (os.environ.get("NAC_FRAME_HEIGHT", "2160") or "2160"))
+    if (w, h) not in ALLOWED_GEOMETRIES:
+        raise ValueError(f"Unsupported frame geometry {w}x{h}")
+    return w, h
 
 
 def replace_once(source, original, replacement):
@@ -116,8 +127,11 @@ def instrument_carrier(source, split_panel=False):
             self.fixed_lookup""")
 
 
-def prepare_pair_target(stack, m, api, shader, lib, discard_old=False):
+def prepare_pair_target(stack, m, api, shader, lib, discard_old=False, width=None, height=None):
     import ctypes as C
+    frame_w, frame_h = _frame_dimensions(width, height)
+    pairs = frame_w // 2
+    m.carrier_width, m.carrier_height = frame_w, frame_h
     U,I,P = C.c_uint,C.c_int,C.c_void_p
     tex,fb = U(),U()
     api("glGenTextures",None,I,P)(1,C.byref(tex))
@@ -126,7 +140,7 @@ def prepare_pair_target(stack, m, api, shader, lib, discard_old=False):
     stack.callback(api("glDeleteFramebuffers",None,I,P),1,C.byref(fb))
     m.active(0x84c0)
     m.bind(0xde1,tex.value)
-    api("glTexStorage2D",None,U,I,U,I,I)(0xde1,1,0x8d76,1920,2160)
+    api("glTexStorage2D",None,U,I,U,I,I)(0xde1,1,0x8d76,pairs,frame_h)
     for key in (0x2800,0x2801):
         api("glTexParameteri",None,U,U,I)(0xde1,key,0x2600)
     m.bindfb(0x8d40,fb.value)
@@ -164,7 +178,7 @@ void main(){
         m.bindfb(0x8d40,fb.value)
         if invalidate:
             invalidate(0x8d40,1,color)
-        m.viewport(0,0,1920,2160)
+        m.viewport(0,0,pairs,frame_h)
         if split and getattr(m,"panel_tiles",None):
             enable(0x0c11)
             try:
@@ -181,7 +195,7 @@ void main(){
         m.bindfb(0x8d40,m.fb[1])
         if invalidate:
             invalidate(0x8d40,1,color)
-        m.viewport(0,0,3840,2160)
+        m.viewport(0,0,frame_w,frame_h)
         m.active(0x84c0)
         m.bind(0xde1,tex.value)
         m.program(prog)
@@ -191,19 +205,24 @@ void main(){
     m.restore()
 
 
-def bind_panel(m, api, texture, rect, origin=(0,0)):
+def bind_panel(m, api, texture, rect, origin=(0,0), width=None, height=None):
     import ctypes as C
+    frame_w, frame_h = _frame_dimensions(
+        width if width is not None else getattr(m, "carrier_width", None),
+        height if height is not None else getattr(m, "carrier_height", None),
+    )
+    pairs = frame_w // 2
     U,I = C.c_uint,C.c_int
     video=getattr(m,"video_carrier_program",None)
     if video:
         x,y,w,h=rect
-        if min(x,y,w,h)<0 or x+w>3840 or y+h>2160:
-            raise ValueError("Panel bounds exceed 4K output")
+        if min(x,y,w,h)<0 or x+w>frame_w or y+h>frame_h:
+            raise ValueError(f"Panel bounds exceed {frame_w}x{frame_h} output")
         lo,hi=x//2,(x+w+1)//2
         # Pair coordinates. The panel shader handles an odd first or last
         # pixel; no sample pair can be submitted twice or left unpainted.
-        regions=((video,(0,0,1920,y)),(video,(0,y+h,1920,2160-y-h)),
-                 (video,(0,y,lo,h)),(video,(hi,y,1920-hi,h)),
+        regions=((video,(0,0,pairs,y)),(video,(0,y+h,pairs,frame_h-y-h)),
+                 (video,(0,y,lo,h)),(video,(hi,y,pairs-hi,h)),
                  (m.carrier_program,(lo,y,hi-lo,h)))
         m.panel_tiles=[(program,r) for program,r in regions if r[2] and r[3]]
     m.program(m.carrier_program)

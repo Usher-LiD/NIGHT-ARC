@@ -350,8 +350,11 @@ import statistics
 import time
 from array import array
 
-PAIRS = 1920
-H = 2160
+FRAME_W = int(os.environ.get('NAC_FRAME_WIDTH', '3840') or '3840')
+H = int(os.environ.get('NAC_FRAME_HEIGHT', '2160') or '2160')
+if (FRAME_W, H) not in ((3840, 2160), (2560, 1440), (1920, 1080)):
+    raise ValueError(f'Unsupported frame geometry {FRAME_W}x{H}')
+PAIRS = FRAME_W // 2
 PITCH = PAIRS * 5
 W = PITCH // 4  # RGBA8 byte carrier texels per row
 ALLOC = PITCH * H
@@ -426,7 +429,7 @@ uniform int shiftRow;
 layout(location=0) out highp uvec4 codes;
 ''' + AMLY + '''
 void main() { ivec2 xy=ivec2(gl_FragCoord.xy);
-xy.y=(xy.y+shiftRow)%2160; codes=amly422Pair(src,xy); }''')
+xy.y=(xy.y+shiftRow)%''' + str(H) + '''; codes=amly422Pair(src,xy); }''')
         prog = api('glCreateProgram', u)()
         attach = api('glAttachShader', None, u, u)
         attach(prog, vs)
@@ -499,7 +502,7 @@ class Mapping:
         fun(lib,'glGenFramebuffers',None,[i,C.POINTER(u)])(2,self.fb)
         for texture,fbo in zip(self.tex,self.fb):
             self.bind(GL_TEXTURE_2D,texture)
-            fun(lib,'glTexStorage2D',None,[u,i,u,i,i])(GL_TEXTURE_2D,1,0x881A,3840,H)
+            fun(lib,'glTexStorage2D',None,[u,i,u,i,i])(GL_TEXTURE_2D,1,0x881A,FRAME_W,H)
             self.bindfb(GL_FRAMEBUFFER,fbo)
             fun(lib,'glFramebufferTexture2D',None,[u,u,u,u,i])(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,texture,0)
             if fun(lib,'glCheckFramebufferStatus',u,[u])(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE:
@@ -522,7 +525,7 @@ void main(){
         fun(lib,'glGetProgramiv',None,[u,u,C.POINTER(i)])(self.expand,GL_LINK_STATUS,C.byref(ok))
         if not ok.value: raise RuntimeError('422 expansion program failed')
         self.api=C.CDLL(os.environ['NIGHT_ARC_MAP'])
-        self.ctx=fun(self.api,'night_arc_create',p,[p,u,u,i,i,C.c_float])(C.cast(lib.eglGetProcAddress,p),*self.tex,3840,H,100.)
+        self.ctx=fun(self.api,'night_arc_create',p,[p,u,u,i,i,C.c_float])(C.cast(lib.eglGetProcAddress,p),*self.tex,FRAME_W,H,100.)
         if not self.ctx: raise RuntimeError('Cannot create libplacebo GL renderer')
         self.native_metadata=None
         self.source_ready=False
@@ -571,7 +574,7 @@ void main(){
             fun(lib,'glGenFramebuffers',None,[i,C.POINTER(u)])(1,C.byref(self.stat_fb))
             self.bindfb(GL_FRAMEBUFFER,self.stat_fb.value)
             fun(lib,'glFramebufferTexture2D',None,[u,u,u,u,i])(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,self.stat_tex.value,0)
-            statfs=shader(lib,GL_FRAGMENT_SHADER,ANALYSIS_SHADER)
+            statfs=shader(lib,GL_FRAGMENT_SHADER,ANALYSIS_SHADER.replace('vec2(40.0)',f'vec2({FRAME_W/96.0:.6f},{H/54.0:.6f})'))
             self.stats_prog=fun(lib,'glCreateProgram',u,[])()
             for sh in (vert,statfs): fun(lib,'glAttachShader',None,[u,u])(self.stats_prog,sh)
             fun(lib,'glLinkProgram',None,[u])(self.stats_prog)
@@ -658,7 +661,7 @@ void main(){
                            ('#define YUV_GRID\n' if ycbcr else '')+
                            ('#define TETRA\n' if variant.endswith('tetra') else '')+ATLAS_SHADER)
         if self.direct_pairs:
-            source=ANALYSIS_SHADER.split('\n',1)[1]
+            source=ANALYSIS_SHADER.split('\n',1)[1].replace('vec2(40.0)',f'vec2({FRAME_W/96.0:.6f},{H/54.0:.6f})')
             source=source.replace('uniform sampler2D normalized422;',PAIR_READER)
             source=source.replace('texelFetch(normalized422,xy,0).rgb','readPair(xy)')
             if self.native_metadata is None:
@@ -905,7 +908,7 @@ void main(){
                     return
                 self.bindfb(GL_FRAMEBUFFER,self.fb[1])
                 if discard: invalidate(GL_FRAMEBUFFER,1,color)
-                self.viewport(0,0,3840,H)
+                self.viewport(0,0,FRAME_W,H)
                 program=patch[0] if volume_mode==2 else volume_program if volume_mode else apply
                 self.program(source_program if self.source_ready else fused_program if self.fused_input else program)
                 if volume_mode==2:
@@ -925,7 +928,7 @@ void main(){
                     self.program(populate)
                     self.draw(0,0,point_count)
                     self.bindfb(GL_FRAMEBUFFER,self.fb[1])
-                    self.viewport(0,0,3840,H)
+                    self.viewport(0,0,FRAME_W,H)
                     self.program(cached)
                     self.active(0x84c2)
                     self.bind(GL_TEXTURE_2D,cache_tex.value)
@@ -936,7 +939,7 @@ void main(){
                     self.program(even_program)
                     self.draw(4,0,3)
                     self.bindfb(GL_FRAMEBUFFER,self.fb[1])
-                    self.viewport(0,0,3840,H)
+                    self.viewport(0,0,FRAME_W,H)
                     self.program(merge_program)
                     self.active(0x84c2)
                     self.bind(GL_TEXTURE_2D,self.tex[0])
@@ -987,7 +990,7 @@ void main(){
                 if not hybrid(self.ctx,tiles,hybrids[variant]): raise RuntimeError('Hybrid shader failed')
                 return
             self.bindfb(GL_FRAMEBUFFER,self.fb[1])
-            self.viewport(0,0,3840,H)
+            self.viewport(0,0,FRAME_W,H)
             self.program(apply)
             self.active(0x84c1)
             self.bind(GL_TEXTURE_2D,ids[1])
@@ -1120,8 +1123,8 @@ out vec4 c; void main(){
             self.finish()
         def samples():
             self.bindfb(GL_FRAMEBUFFER,self.fb[1])
-            row=(C.c_float*(3840*4))()
-            self.read(0,H//2,3840,1,0x1908,0x1406,row)
+            row=(C.c_float*(FRAME_W*4))()
+            self.read(0,H//2,FRAME_W,1,0x1908,0x1406,row)
             if checker:
                 inverse=pow(137,-1,len(colors))
                 return [tuple(row[8*((j*inverse)%len(colors))+c] for c in range(3)) for j in range(len(colors))]
@@ -1168,8 +1171,8 @@ out vec4 c; void main(){
                 continue
             if knot_test:
                 self.bindfb(GL_FRAMEBUFFER,self.fb[0])
-                source=(C.c_float*(3840*4))()
-                self.read(0,H//2,3840,1,0x1908,0x1406,source)
+                source=(C.c_float*(FRAME_W*4))()
+                self.read(0,H//2,FRAME_W,1,0x1908,0x1406,source)
                 pixels=[tuple(source[(2*j+1)*width*4+c] for c in range(3)) for j in range(len(colors))]
                 self.exact_knots(pixels,ref,knot_errors)
                 continue
@@ -1363,7 +1366,7 @@ out vec4 c; void main(){
 
     def expand_pairs(self,*args):
         self.bindfb(GL_FRAMEBUFFER,self.fb[0])
-        self.viewport(0,0,3840,H)
+        self.viewport(0,0,FRAME_W,H)
         self.program(self.expand)
         self.bind(GL_TEXTURE_2D,self.raw_tex)
         self.draw(*args)
@@ -1463,7 +1466,7 @@ void storePair(ivec2 k,uvec4 code){
         self.bindfb(GL_FRAMEBUFFER,self.fb[1])
         # Read floating-point PQ output outside the timed fence.
         color=(C.c_float*4)()
-        self.read(120,1080,1,1,0x1908,0x1406,color)
+        self.read(FRAME_W//32,H//2,1,1,0x1908,0x1406,color)
         self.restore()
         if self.error(): raise RuntimeError('Mapped pixel read failed')
         return dict(detected=bool(detected),peak_pq=peak.value,mean_pq=mean.value,rgb_pq=list(color)[:3])
@@ -1604,7 +1607,7 @@ void main(){
     gl_Position=vec4((vec2(bucket(k,sourcePixel.y))+.5)/halfSide-1.,0.,1.);
     gl_PointSize=1.;
 }
-"""
+""".replace('3840u',f'{FRAME_W}u').replace('2160u',f'{H}u')
 ATLAS_SHADER = """
 #ifdef SOURCE_MATRIX
 uniform highp vec4 sourceRows[3];
@@ -2034,7 +2037,7 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
                 count+=1
                 if PLAYBACK:
                     continue
-                read(0,1080,PAIRS,1,0x8d99,0x1403,row)
+                read(0,H//2,PAIRS,1,0x8d99,0x1403,row)
                 if error(): raise RuntimeError('Readback error')
                 codes = signature(row[k:k+4] for k in indexes)
                 fid = reference.get(codes)
@@ -2135,7 +2138,7 @@ def foreground_output(lib,dpy,mapping,path):
 @contextmanager
 def scanout_target(lib,dpy,heap_name="heap-gfx",modifier=0):
     i,u,p,f=C.c_int,C.c_uint,C.c_void_p,C.c_float
-    width,height=3840,2160
+    width,height=FRAME_W,H
     pitch=width*4
     allocation=pitch*height
     if modifier:
@@ -2205,7 +2208,7 @@ def check_scanout_target(lib,dpy,mapping=None):
                     if word!=expected: raise RuntimeError(f"AB30 {word:#x} expected {expected:#x}")
             finally:
                 fcntl.ioctl(fd,0x40086200,struct.pack("=Q",5))
-    print("heap-gfx 3840x2160 AB30 GPU render target passed: two patterns, six sample words, released",flush=True)
+    print(f"heap-gfx {FRAME_W}x{H} AB30 GPU render target passed: two patterns, six sample words, released",flush=True)
 
 def compare_mapped_target(mapping,target,fd,memory,pitch,height):
     # The original lookup binds fb[1] on each draw. Only its destination changes.
@@ -2224,7 +2227,7 @@ def compare_mapped_target(mapping,target,fd,memory,pitch,height):
             if mapping.error(): raise RuntimeError("Mapped target draw failed")
             fcntl.ioctl(fd,0x40086200,struct.pack("=Q",1))
             try:
-                word=struct.unpack_from("<I",memory,(height//2)*pitch+120*4)[0]
+                word=struct.unpack_from("<I",memory,(height//2)*pitch+(pitch//128)*4)[0]
             finally:
                 fcntl.ioctl(fd,0x40086200,struct.pack("=Q",5))
             got=[(word>>shift)&1023 for shift in (0,10,20)]

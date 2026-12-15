@@ -14,22 +14,31 @@ import struct
 import time
 from contextlib import ExitStack, contextmanager
 
-from nac_ll422_import import import_native_slot
+from nac_ll422_import import ALLOWED_GEOMETRIES, import_native_slot
 
 HERE = Path(__file__).resolve().parent
 RX = Path("/sys/class/hdmirx/hdmirx0")
 VDIN = Path("/sys/class/vdin/vdin0/nac_pool_slots")
 QUEUE = "/sys/kernel/debug/nac_core/capture_ll422"
 POP, CLAIM, RELEASE = 0x80204c77, 0x40204c75, 0x40204c76
-PITCH, HEIGHT = 11520, 2160
+W = int(os.environ.get("NAC_FRAME_WIDTH", "3840") or "3840")
+H = int(os.environ.get("NAC_FRAME_HEIGHT", "2160") or "2160")
+if (W, H) not in ALLOWED_GEOMETRIES:
+    raise ValueError(f"unsupported LLDV geometry {W}x{H}")
+PAIRS = W // 2
+PITCH, HEIGHT = W * 3, H
+FRAME_BYTES = ((PITCH * HEIGHT + 4095) // 4096) * 4096
 
 
-def chart_signal():
+def chart_signal(width=None, height=None):
+    w = W if width is None else int(width)
+    h = H if height is None else int(height)
     info = dict(line.split(": ", 1) for line in (RX / "info").read_text().splitlines() if ": " in line)
-    required = {"Color Space": "1-YUV422", "Interlace": "0", "Hactive": "3840",
-                "Vactive": "2160", "Dolby Vision": "1", "HDCP14 state": "0", "HDCP22 state": "0"}
+    required = {"Color Space": "1-YUV422", "Interlace": "0", "Hactive": str(w),
+                "Vactive": str(h), "Dolby Vision": "1", "HDCP14 state": "0", "HDCP22 state": "0"}
+    rate = info.get("Frame Rate", "")
     return (all(info.get(key) == value for key, value in required.items())
-            and 2390 <= int(info.get("Frame Rate", "0")) <= 2409
+            and rate.isdecimal() and 2390 <= int(rate) <= 3005
             and (RX / "hdmi_hdr_status").read_text().strip() == "DolbyVision-Lowlatency")
 
 
@@ -59,22 +68,26 @@ def stable_format(call, fd):
 
 
 @contextmanager
-def writer(epoch, prestart=None):
+def writer(epoch, prestart=None, width=None, height=None):
     call = tvin_api()
+    w = W if width is None else int(width)
+    h = HEIGHT if height is None else int(height)
+    stride = w * 3
+    frame_bytes = ((stride * h + 4095) // 4096) * 4096
     with ExitStack() as stack:
         fd = os.open("/dev/vdin0", os.O_RDWR | os.O_CLOEXEC)
         stack.callback(os.close, fd)
         ctl = stack.enter_context(open(QUEUE, "wb", buffering=0))
-        ctl.write(f"{fd} {epoch}\n".encode())
+        ctl.write(f"{fd} {epoch} {w} {h}\n".encode())
         state = VDIN.read_text()
-        if not re.search(rf"active=1 epoch={epoch} slots=10 stride=11520 height=2160 frame_bytes=24883200\b", state):
+        if not re.search(rf"active=1 epoch={epoch} slots=10 stride={stride} height={h} frame_bytes={frame_bytes}\b", state):
             raise RuntimeError("unexpected bound pool: " + state[:180])
         call("open", fd)
         stack.callback(call, "close", fd)
         fmt = stable_format(call, fd)
         if prestart is not None:
             stack.enter_context(prestart(ctl, fd))
-            if not chart_signal() or call("format", fd) != fmt:
+            if not chart_signal(w, h) or call("format", fd) != fmt:
                 raise RuntimeError("input changed during pre-start imports")
         call("start", fd, fmt)
         stack.callback(call, "stop", fd)
@@ -107,10 +120,11 @@ def gpu_done(m, dpy):
 def read_chart(m, framebuffer, save_rows=None):
     gl = m.api
     gl("glBindFramebuffer", None, m.U, m.U)(0x8ca8, framebuffer)
-    row = (C.c_ushort * (1920 * 4))()
+    row = (C.c_ushort * (PAIRS * 4))()
     rows = bytearray()
-    for y in range(360, 1801, 96):
-        gl("glReadPixels", None, m.I,m.I,m.I,m.I,m.U,m.U,m.P)(0,y,1920,1,0x8d99,0x1403,row)
+    first, step = HEIGHT // 6, HEIGHT * 96 // 2160
+    for y in range(first, first + 15 * step + 1, step):
+        gl("glReadPixels", None, m.I,m.I,m.I,m.I,m.U,m.U,m.P)(0,y,PAIRS,1,0x8d99,0x1403,row)
         rows.extend(bytes(row))
     m.check("chart row readback")
     if save_rows is not None:
@@ -121,10 +135,11 @@ def read_chart(m, framebuffer, save_rows=None):
 def sample_owned_slot(fd, out):
     # The caller holds the slot and its GPU fence has signaled.
     rows = bytearray()
+    first, step = HEIGHT // 6, HEIGHT * 96 // 2160
     with mmap.mmap(fd, PITCH*HEIGHT, access=mmap.ACCESS_READ) as backing:
         fcntl.ioctl(fd, 0x40086200, struct.pack("=Q", 1))  # START | READ
         try:
-            for y in range(360, 1801, 96):
+            for y in range(first, first + 15 * step + 1, step):
                 rows.extend(backing[y*PITCH:(y+1)*PITCH])
         finally:
             fcntl.ioctl(fd, 0x40086200, struct.pack("=Q", 5))  # END | READ
@@ -139,7 +154,7 @@ def decoder():
     with m.context():
         gl, u, i, p = m.api, m.U, m.I, m.P
         dpy = gl("eglGetCurrentDisplay", p)()
-        tex = m.texture(0x8d76, 1920)
+        tex = m.texture(0x8d76, PAIRS)
         program = m.compute((HERE / "nac-ll422-tunnel.comp").read_text())
         fb = u()
         gl("glGenFramebuffers", None, i, p)(1, C.byref(fb))
@@ -155,7 +170,7 @@ def decoder():
 
 def decode(m, texture):
     m.api("glBindTexture", None,m.U,m.U)(m.TEX,texture)
-    m.api("glDispatchCompute", None,m.U,m.U,m.U)(120,270,1)
+    m.api("glDispatchCompute", None,m.U,m.U,m.U)(PAIRS // 16, HEIGHT // 8, 1)
     m.api("glMemoryBarrier", None,m.U)(0x428)
     m.check("decode native slot")
 

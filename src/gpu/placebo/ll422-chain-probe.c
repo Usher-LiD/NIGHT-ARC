@@ -14,10 +14,14 @@ const char *nac_probe_normalizer(void)
 
 int nac_probe_input12(struct mapper *m, unsigned tex, int paired)
 {
+    if (!m || !m->detector_gl || !m->src.planes[0].texture) return 0;
     pl_gpu gpu = m->detector_gl->gpu;
+    const struct pl_tex_params *src_params = &m->src.planes[0].texture->params;
+    int w = src_params->w, h = src_params->h;
+    if (w <= 0 || h <= 0 || (paired && (w & 1))) return 0;
     pl_tex input = pl_opengl_wrap(gpu, &(struct pl_opengl_wrap_params){
         .texture=tex, .target=0x0de1, .iformat=paired ? 0x8d76 : 0x8814,
-        .width=paired ? 1920 : 3840, .height=2160,
+        .width=paired ? w / 2 : w, .height=h,
     });
     if (!input || !input->params.sampleable) return 0;
     pl_tex_destroy(gpu, &m->detector_expanded);
@@ -28,6 +32,10 @@ int nac_probe_input12(struct mapper *m, unsigned tex, int paired)
 
 int nac_probe_pair_peak(struct mapper *m)
 {
+    if (!m || !m->detector || !m->detector_expanded || !m->src.planes[0].texture) return 0;
+    const struct pl_tex_params *src_params = &m->src.planes[0].texture->params;
+    int w = src_params->w, h = src_params->h;
+    if (w <= 0 || h <= 0) return 0;
     pl_shader sh=pl_dispatch_begin(m->detector);
     struct pl_shader_desc desc={
         .desc={.name="packedPair",.type=PL_DESC_SAMPLED_TEX},
@@ -46,7 +54,7 @@ int nac_probe_pair_peak(struct mapper *m)
         pl_dispatch_abort(m->detector,&sh);
         return 0;
     }
-    return pl_dispatch_compute(m->detector,pl_dispatch_compute_params(.shader=&sh,.width=3840,.height=2160));
+    return pl_dispatch_compute(m->detector,pl_dispatch_compute_params(.shader=&sh,.width=w,.height=h));
 fail:
     pl_dispatch_abort(m->detector,&sh);
     return 0;
@@ -64,13 +72,16 @@ void nac_probe_ref_destroy(pl_renderer ref) { pl_renderer_destroy(&ref); }
 
 int nac_probe_full(pl_renderer reference, struct mapper *m, unsigned tex, float result[6])
 {
+    if (!reference || !m || !m->detector_gl || !m->detector_expanded || !m->src.planes[0].texture) return 0;
     pl_gpu gpu=m->detector_gl->gpu;
-    if (!reference || !m->detector_expanded) return 0;
+    const struct pl_tex_params *src_params = &m->src.planes[0].texture->params;
+    int w = src_params->w, h = src_params->h;
+    if (w <= 0 || h <= 0) return 0;
     struct pl_frame src=m->src, dst=m->dst;
     src.color.hdr=m->authored;
     src.planes[0].texture=m->detector_expanded;
     dst.planes[0].texture=pl_opengl_wrap(gpu,&(struct pl_opengl_wrap_params){
-        .texture=tex,.target=0x0de1,.iformat=0x8814,.width=3840,.height=2160,
+        .texture=tex,.target=0x0de1,.iformat=0x8814,.width=w,.height=h,
     });
     if (!dst.planes[0].texture) return 0;
     struct pl_render_params params=m->params;

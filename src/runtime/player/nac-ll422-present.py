@@ -63,17 +63,28 @@ def display(targets, directory, info):
     geometry=(U*3)()
     offset=C.c_uint64()
     width,height,refresh,fractional = film_timing()
-    fd = lib.nac_open_film_panel(width,height,refresh,C.byref(primary),geometry,C.byref(offset))
+    out_w,out_h = OUT_W,OUT_H
+    if (out_w,out_h)==(width,height):
+        try:
+            from backend import downstream_edid,resolve_output_dimensions
+            out_w,out_h = resolve_output_dimensions(downstream_edid(),width,height)
+        except (OSError,ValueError,ImportError):
+            out_w,out_h = width,height
+    if (out_w,out_h)!=(width,height) and args.wire12:
+        raise ValueError("12-bit carrier output cannot scale across mismatched CRTC dimensions")
+    fd = lib.nac_open_film_panel(out_w,out_h,refresh,C.byref(primary),geometry,C.byref(offset))
     if fd < 0:
         error = C.get_errno()
-        raise OSError(error, f"{width}x{height}p{refresh} DRM primary: {os.strerror(error)}")
+        raise OSError(error, f"{out_w}x{out_h}p{refresh} DRM primary: {os.strerror(error)}")
     with ExitStack() as stack:
         stack.callback(os.close, fd)
-        stack.callback(fractional_timing(fd, directory, fractional=fractional))
-        fbs = register_output_pool(fd, tuple(t[1] for t in targets), MOD)
+        stack.callback(fractional_timing(fd, directory, fractional=fractional, nominal=refresh))
+        fbs = register_output_pool(fd, tuple(t[1] for t in targets), MOD, width=width, height=height)
         queue = None
         try:
-            commit = PlaneCommit.for_owner(fd, 92, 0, primary.value, fbs, MOD)
+            commit = PlaneCommit.for_owner(fd, 92, 0, primary.value, fbs, MOD,
+                                           src_width=width, src_height=height,
+                                           crtc_width=out_w, crtc_height=out_h)
             if args.wire12:
                 from plane_layout import read_planes
                 planes=read_planes(fd)
@@ -189,7 +200,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
         stack.callback(api("glDeleteTextures", None, I, P), 1, C.byref(tex))
         m.active(0x84c0)
         m.bind(0x0de1, tex.value)
-        api("glTexStorage2D", None, U,I,U,I,I)(0x0de1,1,0x8d76,1920,2160)
+        api("glTexStorage2D", None, U,I,U,I,I)(0x0de1,1,0x8d76,PAIRS,H)
         for key in (0x2800,0x2801):
             api("glTexParameteri",None,U,U,I)(0x0de1,key,0x2600)
         m.offscreen_input = tex.value
@@ -242,7 +253,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
         if args.wire12:
             from nac_ll422_carrier import prepare_pair_target, bind_panel
             m.write_carrier=True
-            prepare_pair_target(stack,m,api,scope["shader"],lib,discard_old=film_tiles)
+            prepare_pair_target(stack,m,api,scope["shader"],lib,discard_old=film_tiles,width=W,height=H)
         stack.callback(m.fb.__setitem__,1,original)
         def unpack(texture):
             m.input_tex=texture
@@ -251,9 +262,9 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             m.program(words_prog if stages and stages.fast else prog)
             m.bind_unpack_image(0,tex.value,0,0,0,0x88b9,0x8d76)
             if film_tiles:
-                m.dispatch_unpack(30,540,1)
+                m.dispatch_unpack(W//128,H//4,1)
             else:
-                m.dispatch_unpack(60 if args.two_pairs else 120,270,1)
+                m.dispatch_unpack(PAIRS//(32 if args.two_pairs else 16),H//8,1)
             m.unpack_barrier(0x428)
             m.source_ready=True
             m.restore()
@@ -297,24 +308,28 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                     0x0de1,0,0x8058,1,1,0,0x1908,0x1401,C.byref(U(0)))
                 for key in (0x2800,0x2801):
                     api("glTexParameteri",None,U,U,I)(0x0de1,key,0x2600)
-                bind_panel(m,api,warm_ui.value,(95,1416,1,1))
+                warm_x=47 if W<3840 else 95
+                warm_y=708 if H==1080 else 1068 if H==1440 else 1416
+                bind_panel(m,api,warm_ui.value,(warm_x,warm_y,1,1),width=W,height=H)
             raw=(args.preflight or HERE/"ordinary-same.raw").read_bytes()
             if len(raw)!=184320:
                 raise ValueError("expected 16 native rows")
-            size=11520*2160
-            alloc=bytearray(struct.pack("=QIIQ",size,0,os.O_CLOEXEC|os.O_RDWR,0))
+            size=PITCH*H
+            alloc_bytes=((size+4095)//4096)*4096
+            alloc=bytearray(struct.pack("=QIIQ",alloc_bytes,0,os.O_CLOEXEC|os.O_RDWR,0))
             with open("/dev/dma_heap/heap-codecmm","rb",buffering=0) as heap:
                 fcntl.ioctl(heap,0xc0184800,alloc,True)
             fd=struct.unpack_from("=I",alloc,8)[0]
             warm.callback(os.close,fd)
+            first_row,step_row=H//6,H*96//2160
             with mmap.mmap(fd,size,access=mmap.ACCESS_WRITE) as buf:
                 fcntl.ioctl(fd,0x40086200,struct.pack("=Q",2))
                 try:
-                    for i,y in enumerate(range(360,1801,96)):
-                        buf[y*11520:(y+1)*11520]=raw[i*11520:(i+1)*11520]
+                    for i,y in enumerate(range(first_row,first_row+15*step_row+1,step_row)):
+                        buf[y*PITCH:(y+1)*PITCH]=raw[i*11520:i*11520+PITCH]
                 finally:
                     fcntl.ioctl(fd,0x40086200,struct.pack("=Q",6))
-            image=warm.enter_context(import_native_slot(api,dpy,fd,11520,2160))
+            image=warm.enter_context(import_native_slot(api,dpy,fd,PITCH,H))
             report["prewarm_ms"]=[]
             for j in range(max(2,len(targets))):
                 start=clock()
@@ -380,7 +395,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         key=(stat.st_dev,stat.st_ino)
                         if key in identities.values():
                             raise RuntimeError("duplicate preimported slot")
-                        textures[slot]=refs.enter_context(import_native_slot(api,dpy,fd,11520,2160))
+                        textures[slot]=refs.enter_context(import_native_slot(api,dpy,fd,PITCH,H))
                         identities[slot]=key
                         entries.append(dict(slot=slot,inode=stat.st_ino,start_ns=start,end_ns=clock()))
                     finally:
@@ -472,7 +487,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                     if (stat.st_dev,stat.st_ino)!=identities[slot]:
                         raise RuntimeError("claimed storage differs from preimported slot")
                 elif slot not in textures:
-                    textures[slot]=image_refs.enter_context(import_native_slot(api,dpy,fd,11520,2160))
+                    textures[slot]=image_refs.enter_context(import_native_slot(api,dpy,fd,PITCH,H))
                 row["gpu_start_ns"]=clock()
                 unpack(textures[slot])
                 queue_stats=with_stats and not (stages and stages.probe)
@@ -506,10 +521,10 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             setup_worker=ThreadPoolExecutor(max_workers=1) if early_setup else None
             def begin_transport(pool):
                 if args.wire12:
-                    setup=transport(drm,live_switch,report["transport12"],live_wire)
+                    setup=transport(drm,live_switch,report["transport12"],live_wire,out_w=OUT_W,out_h=OUT_H,hz_tag=HZ_TAG)
                 else:
                     from nac_ll422_transport import ten_bit_output
-                    setup=ten_bit_output(drm,live_switch,report.setdefault("last_transport10",{}),live_wire)
+                    setup=ten_bit_output(drm,live_switch,report.setdefault("last_transport10",{}),live_wire,out_w=OUT_W,out_h=OUT_H,hz_tag=HZ_TAG)
                 return pool.submit(output_route.enter_context,setup)
             start_flush = (api("glFlush",None) if args.startup_overlap and
                            os.environ.get("NAC_LL422_STARTUP_READ_AHEAD")=="1" else None)
@@ -556,7 +571,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                     rx = fields('/sys/class/hdmirx/hdmirx0/info')
                     if rx.get('HDCP14 state') != '0' or rx.get('HDCP22 state') != '0':
                         return False
-                    if live['chart_signal']() and legacy_avi()[1:3] == bytes((0x63, 1)):
+                    if live['chart_signal'](W, H) and legacy_avi()[1:3] == bytes((0x63, 1)):
                         return True
                 report['end_input'] = {k:rx.get(k) for k in ('Hactive','Vactive','Frame Rate','Color Space','Dolby Vision')}
                 return False
@@ -572,7 +587,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         reason="pool retired"
                         break
                     now=time.monotonic()
-                    if live["chart_signal"]():
+                    if live["chart_signal"](W, H):
                         lost_since=None
                     elif lost_since is None:
                         lost_since=now
@@ -670,7 +685,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         report["end"]="input ended before claim"
                         break
                     except (OSError, TimeoutError):
-                        if live["chart_signal"]():
+                        if live["chart_signal"](W, H):
                             raise
                         report["end"] = "input ended"
                         break
@@ -742,13 +757,13 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                                     break
                                 continue
                         elif not mapped and args.wire12:
-                            first_carrier_flip(output_route,transport(drm,live_switch,report["transport12"],live_wire),
+                            first_carrier_flip(output_route,transport(drm,live_switch,report["transport12"],live_wire,out_w=OUT_W,out_h=OUT_H,hz_tag=HZ_TAG),
                                                queue,drm,out)
                         else:
                             if not mapped:
                                 if os.environ.get("NAC_LL422_OUTPUT_DEPTH") in ("8","10"):
                                     from nac_ll422_transport import ten_bit_output
-                                    output_route.enter_context(ten_bit_output(drm,live_switch,current_wire=live_wire))
+                                    output_route.enter_context(ten_bit_output(drm,live_switch,current_wire=live_wire,out_w=OUT_W,out_h=OUT_H,hz_tag=HZ_TAG))
                                 else:
                                     live_switch()
                             queue.ready(out)
@@ -831,15 +846,15 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             if api("glCheckFramebufferStatus",U,U)(0x8ca8)!=0x8cd5:
                 raise RuntimeError("private pair readback incomplete")
             point=(C.c_ushort*4)()
-            api("glReadPixels",None,I,I,I,I,U,U,P)(60,1080,1,1,0x8d99,0x1403,point)
+            api("glReadPixels",None,I,I,I,I,U,U,P)(W//64,H//2,1,1,0x8d99,0x1403,point)
             if m.error(): raise RuntimeError("input motion probe failed")
             report["hold"]["input"].append([f["seq"],*point])
             if i==6:
                 # Color probes share one source frame and sit outside the timing window.
                 points=report["color_probes"]=[]
-                for x in range(120,3840,240):
-                    api("glReadPixels",None,I,I,I,I,U,U,P)(x//2,1080,1,1,0x8d99,0x1403,point)
-                    points.append(dict(x=x,row=1080,cb_y0_cr_y1=list(point)))
+                for x in range(W//32,W,W//16):
+                    api("glReadPixels",None,I,I,I,I,U,U,P)(x//2,H//2,1,1,0x8d99,0x1403,point)
+                    points.append(dict(x=x,row=H//2,cb_y0_cr_y1=list(point)))
                 if m.error(): raise RuntimeError("color input readback failed")
                 out=queue.acquire()
                 if out is None: raise RuntimeError("no buffer for motion resumption")
@@ -854,7 +869,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                 m.bindfb(0x8ca8,targets[out][0])
                 for sample in points:
                     packed=U()
-                    api("glReadPixels",None,I,I,I,I,U,U,P)(sample["x"],1080,1,1,0x1908,0x8368,C.byref(packed))
+                    api("glReadPixels",None,I,I,I,I,U,U,P)(sample["x"],H//2,1,1,0x1908,0x8368,C.byref(packed))
                     sample["ab30_rgb"]=[(packed.value>>n)&1023 for n in (0,10,20)]
                     sample["alpha2"]=packed.value>>30
                 if m.error(): raise RuntimeError("mapped AFBC color readback failed")
@@ -868,7 +883,8 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
         report["stats"]=list(m.native_metadata)
         report["mali_hz"]=int(bench["CLOCK"].read_text())
         tx=report["tx"]
-        if tx.get("EOTF")!="SDR" or not colourimetry_matches(tx, target_gamut(live_wire())) or not tx.get("VIC","").endswith("3840x2160p24hz"):
+        from nac_ll422_transport import _vic_matches
+        if tx.get("EOTF")!="SDR" or not colourimetry_matches(tx, target_gamut(live_wire())) or not _vic_matches(tx.get("VIC",""), OUT_W, OUT_H, HZ_TAG):
             raise ValueError("unexpected mapped HDMI signal")
 
 
@@ -922,6 +938,46 @@ if __name__=="__main__":
     if bench["hashfile"](reader) not in bench["READER_HASHES"] or bench["hashfile"](release/"libplacebo.so.387")!=bench["LIB_SHA"]:
         raise ValueError("daily renderer or libplacebo fingerprint mismatch")
     sys.path.insert(0,str(release))
+    in_w_s,in_h_s=os.environ.get("NAC_FRAME_WIDTH",""),os.environ.get("NAC_FRAME_HEIGHT","")
+    rate_s=os.environ.get("NAC_FRAME_RATE100","")
+    if not (in_w_s.isdecimal() and in_h_s.isdecimal()):
+        from backend import fields,mapping_timing_422
+        rx=fields(live["RX"]/"info")
+        if mapping_timing_422(rx):
+            in_w_s,in_h_s=rx["Hactive"],rx["Vactive"]
+            if not rate_s.isdecimal():
+                rate_s=rx["Frame Rate"]
+        else:
+            in_w_s,in_h_s="3840","2160"
+        os.environ["NAC_FRAME_WIDTH"]=in_w_s
+        os.environ["NAC_FRAME_HEIGHT"]=in_h_s
+    W,H=int(in_w_s),int(in_h_s)
+    if (W,H) not in ((3840,2160),(2560,1440),(1920,1080)):
+        raise ValueError(f"Unsupported LLDV geometry {W}x{H}")
+    PAIRS,PITCH=W//2,W*3
+    HZ_TAG=round(int(rate_s)/100) if rate_s.isdecimal() and int(rate_s)>0 else None
+    out_w_s,out_h_s=os.environ.get("NAC_OUTPUT_WIDTH",""),os.environ.get("NAC_OUTPUT_HEIGHT","")
+    if out_w_s.isdecimal() and out_h_s.isdecimal():
+        OUT_W,OUT_H=int(out_w_s),int(out_h_s)
+    else:
+        OUT_W,OUT_H=W,H
+        if not args.preflight:
+            try:
+                from backend import downstream_edid,resolve_output_dimensions
+                OUT_W,OUT_H=resolve_output_dimensions(downstream_edid(),W,H)
+            except (OSError,ValueError,ImportError):
+                pass
+    if (OUT_W,OUT_H)!=(W,H) and not ((W,H)==(3840,2160) and (OUT_W,OUT_H)==(1920,1080)):
+        raise ValueError(f"Unsupported LLDV output geometry {W}x{H} -> {OUT_W}x{OUT_H}")
+    os.environ["NAC_OUTPUT_WIDTH"]=str(OUT_W)
+    os.environ["NAC_OUTPUT_HEIGHT"]=str(OUT_H)
+    if (OUT_W,OUT_H)!=(W,H):
+        args.wire12=False
+        args.equal_trial=False
+        args.two_pairs=False
+        if os.environ.get("NAC_LL422_OUTPUT_DEPTH") not in ("8","10"):
+            os.environ["NAC_LL422_OUTPUT_DEPTH"]="10"
+            os.environ["NAC_OUTPUT_DEPTH"]="10"
     os.environ.update(NIGHT_ARC_MAP=str(HERE/"chain.so"),NIGHT_ARC_MAP_CHECK="1",
                       NIGHT_ARC_MAP_MODE="atlas",NIGHT_ARC_LIVE_VOLUME="1",NIGHT_ARC_NATIVE_PEAK="1",
                       NIGHT_ARC_EARLY_NATIVE_STATS="1",NIGHT_ARC_VOLUME_COPY="direct-queued",

@@ -14,7 +14,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
-from backend import fields,mapping_requested
+from backend import fields,mapping_requested,mapping_timing_422,resolve_output_dimensions
 from nac_output_format import (
     HDMI_CONNECTOR_ID,
     colourimetry_matches,
@@ -42,7 +42,7 @@ def flip_trace(path):
             sink.write(memory.getvalue())
 
 
-def fractional_timing(fd, directory, *, fractional=True):
+def fractional_timing(fd, directory, *, fractional=True, nominal=24):
     """Change the attached HDMI connector and its active CRTC in one commit."""
     fcntl.ioctl(fd,0x4010640d,struct.pack('=QQ',3,1))
     state=Path("/sys/kernel/debug/dri/0/state").read_text()
@@ -81,7 +81,7 @@ def fractional_timing(fd, directory, *, fractional=True):
         hz=((b-a)&0xffffffff)*1000000/(u-t)
         info=Path('/sys/class/display/vinfo').read_text()
         (directory/'fractional-vinfo').write_text(f'DRM measured Hz: {hz:.6f}\n'+info)
-        target=24000/1001 if fractional else 24
+        target=nominal*1000/1001 if fractional else nominal
         if abs(hz-target)>.008:
             raise RuntimeError(f'Expected {target:.6f} Hz output, measured {hz:.6f} Hz')
         print('NIGHT_ARC_FRAC',hz,flush=True)
@@ -102,7 +102,36 @@ def native_policy():
         return "2","1" if target=="bt709" else "2"
     return "1","0"
 
-def wait_output(eotf, enabled, wire_primaries=None):
+def _output_dimensions():
+    in_w=int(os.environ.get("NAC_FRAME_WIDTH","3840") or "3840")
+    in_h=int(os.environ.get("NAC_FRAME_HEIGHT","2160") or "2160")
+    out_w=int(os.environ.get("NAC_OUTPUT_WIDTH") or in_w)
+    out_h=int(os.environ.get("NAC_OUTPUT_HEIGHT") or in_h)
+    return out_w,out_h
+
+def _env_hz_tag():
+    raw=os.environ.get("NAC_FRAME_RATE100","")
+    if raw.isdecimal() and int(raw)>0:
+        return round(int(raw)/100)
+    return None
+
+def vic_matches_output(vic, out_w, out_h, hz_tag=None):
+    mode=(vic or "").strip().split(" ",1)[-1]
+    match=re.fullmatch(r"(\d+)x(\d+)p(\d+(?:\.\d+)?)hzV?",mode,re.I)
+    if not match:
+        return False
+    mw,mh,mhz=int(match.group(1)),int(match.group(2)),round(float(match.group(3)))
+    if mw!=out_w or mh!=out_h:
+        return False
+    return mhz==hz_tag if hz_tag is not None else mhz in (24,25,30)
+
+def wait_output(eotf, enabled, wire_primaries=None, out_w=None, out_h=None, hz_tag=None):
+    if out_w is None or out_h is None:
+        ew,eh=_output_dimensions()
+        out_w=ew if out_w is None else out_w
+        out_h=eh if out_h is None else out_h
+    if hz_tag is None:
+        hz_tag=_env_hz_tag()
     deadline=time.monotonic()+3
     streak=0
     while enabled() and time.monotonic()<deadline:
@@ -115,13 +144,13 @@ def wait_output(eotf, enabled, wire_primaries=None):
                    tx.get("EOTF") in ("SDR","HDR10","HDR10+","HDR10Plus"))
         else:
             valid=tx.get("EOTF")==eotf and colourimetry_matches(tx,mapped_gamut(wire_primaries))
-        matches=tx.get("VIC","").endswith("3840x2160p24hz") and valid
+        matches=vic_matches_output(tx.get("VIC",""),out_w,out_h,hz_tag) and valid
         streak=streak+1 if matches else 0
         if streak>=3: return
         time.sleep(.04)
-    raise RuntimeError(f"2160p24 {eotf} output did not stabilize")
+    raise RuntimeError(f"{out_w}x{out_h}p{hz_tag or 24} {eotf} output did not stabilize")
 
-def prepare_sdr(enabled, get_wire=None):
+def prepare_sdr(enabled, get_wire=None, out_w=None, out_h=None, hz_tag=None):
     # Validate the HDR route during capture warm-up. Keep HDR on the wire
     # until the producer sends its first fence-complete mapped buffer.
     reader=Path(os.environ["NIGHT_ARC_READER_READY"])
@@ -133,7 +162,7 @@ def prepare_sdr(enabled, get_wire=None):
         time.sleep(.01)
     if started.read_text().strip()!=reader.read_text().strip():
         raise RuntimeError("Unexpected VDIN epoch")
-    wait_output("native",enabled)
+    wait_output("native",enabled,out_w=out_w,out_h=out_h,hz_tag=hz_tag)
     offset=int(os.environ.get("NIGHT_ARC_PHASE_MS","0"))
     if offset not in (0,14,28): raise ValueError("Unexpected trial phase offset")
     if offset: time.sleep(offset/1000)
@@ -292,10 +321,23 @@ def serve(drm_fd,menu_fb,path):
                 with channel:
                     if not enabled(): continue
                     rx=fields("/sys/class/hdmirx/hdmirx0/info")
-                    if not (rx.get("Hactive")=="3840" and rx.get("Vactive")=="2160"
-                            and rx.get("HDR EOTF")=="SMPTE_ST_2048" and rx.get("Dolby Vision")=="0"
-                            and rx.get("Color Space")=="1-YUV422" and rx.get("Frame Rate","").isdecimal()
-                            and 2390<=int(rx["Frame Rate"])<=2409): continue
+                    if not (mapping_timing_422(rx)
+                            and rx.get("HDR EOTF")=="SMPTE_ST_2048" and rx.get("Dolby Vision")=="0"): continue
+                    in_w,in_h=int(rx["Hactive"]),int(rx["Vactive"])
+                    rate100=int(rx["Frame Rate"])
+                    hz_tag=round(rate100/100)
+                    out_w,out_h=in_w,in_h
+                    env_ow,env_oh=os.environ.get("NAC_OUTPUT_WIDTH",""),os.environ.get("NAC_OUTPUT_HEIGHT","")
+                    if env_ow.isdecimal() and env_oh.isdecimal():
+                        cw,ch=int(env_ow),int(env_oh)
+                        if (cw,ch)==(in_w,in_h) or ((in_w,in_h)==(3840,2160) and (cw,ch)==(1920,1080)):
+                            out_w,out_h=cw,ch
+                    else:
+                        try:
+                            from backend import downstream_edid
+                            out_w,out_h=resolve_output_dimensions(downstream_edid(),in_w,in_h)
+                        except (OSError,ValueError,ImportError):
+                            pass
                     channel.settimeout(1)
                     try: descriptors,modifier=receive_pool(channel)
                     except (OSError,ValueError): continue
@@ -311,12 +353,16 @@ def serve(drm_fd,menu_fb,path):
                                 sample=fields("/sys/class/hdmirx/hdmirx0/info").get("Frame Rate","")
                                 if sample.isdecimal(): rates.append(int(sample))
                                 time.sleep(.04)
-                            if len(rates)<5 or not 2394<=sorted(rates)[len(rates)//2]<=2399:
+                            median_rate=sorted(rates)[len(rates)//2] if rates else 0
+                            frac_target=round(hz_tag*1000/1001*100)
+                            if len(rates)<5 or not (frac_target-5<=median_rate<=frac_target+3):
                                 print("NIGHT_ARC_FRAC_RX",rates,flush=True)
                                 raise ValueError('Expected fractional input')
-                            revert=fractional_timing(drm_fd,Path(os.environ["NIGHT_ARC_READER_READY"]).parent)
-                        fbs=register_output_pool(drm_fd,descriptors,modifier)
-                        commit=PlaneCommit.for_owner(drm_fd,92,0,menu_fb,fbs,modifier)
+                            revert=fractional_timing(drm_fd,Path(os.environ["NIGHT_ARC_READER_READY"]).parent,nominal=hz_tag)
+                        fbs=register_output_pool(drm_fd,descriptors,modifier,width=in_w,height=in_h)
+                        commit=PlaneCommit.for_owner(drm_fd,92,0,menu_fb,fbs,modifier,
+                                                     src_width=in_w,src_height=in_h,
+                                                     crtc_width=out_w,crtc_height=out_h)
                         for slot in range(len(fbs)): commit.check(slot)
                         queue=Presentation(len(fbs),92,commit)
                         requested_ns=None
@@ -332,7 +378,7 @@ def serve(drm_fd,menu_fb,path):
                                 sink=downstream_edid()
                                 screen=CONFIG_DIR/"screens"/hashlib.sha256(sink).hexdigest()
                                 gamut_pref=_read_setting(screen,"sdr_gamut") or "auto"
-                                fmt=negotiate_mapped_format(sink,read_dc_cap(),3840,2160,24.0,is_lldv=False,sdr_gamut_pref=gamut_pref)
+                                fmt=negotiate_mapped_format(sink,read_dc_cap(),out_w,out_h,rate100/100.0,is_lldv=False,sdr_gamut_pref=gamut_pref)
                                 active_wire_primaries=fmt.wire_primaries
                                 props=get_connector_properties(drm_fd,HDMI_CONNECTOR_ID)
                                 cur_cs=props.get("color_space",(0,None))[1]
@@ -357,7 +403,7 @@ def serve(drm_fd,menu_fb,path):
                                 stable=0
                         def arm_sdr():
                             nonlocal stable
-                            apply=prepare_sdr(enabled,lambda:active_wire_primaries)
+                            apply=prepare_sdr(enabled,lambda:active_wire_primaries,out_w=out_w,out_h=out_h,hz_tag=hz_tag)
                             def switch():
                                 nonlocal requested_ns,restore_output
                                 if requested_ns is None:
@@ -366,7 +412,7 @@ def serve(drm_fd,menu_fb,path):
                                     requested_ns=apply()
                             if os.environ.get("NIGHT_ARC_EARLY_SDR_TRIAL")=="1":
                                 switch()
-                                wait_output("SDR",enabled,active_wire_primaries)
+                                wait_output("SDR",enabled,active_wire_primaries,out_w=out_w,out_h=out_h,hz_tag=hz_tag)
                                 stable=3
                                 print("NIGHT_ARC_SDR_READY",requested_ns,time.monotonic_ns(),flush=True)
                                 return None
@@ -408,7 +454,7 @@ def serve(drm_fd,menu_fb,path):
                                 tx_query=monitor.submit(read_tx)
                                 if requested_ns is None or start<requested_ns: return event_read,start,end
                                 matches=(tx.get("EOTF")=="SDR" and colourimetry_matches(tx,mapped_gamut(active_wire_primaries)) and
-                                         tx.get("VIC","").endswith("3840x2160p24hz"))
+                                         vic_matches_output(tx.get("VIC",""),out_w,out_h,hz_tag))
                                 if matches and stable<3:
                                     stable+=1
                                     if stable==3:

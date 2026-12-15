@@ -454,9 +454,25 @@ def calibration_value(screen,key):
 LLDV_DEPTH_OPTIONS={"auto":"12-bit 优先","10":"10-bit 兼容"}
 HDMITX=Path("/sys/class/amhdmitx/amhdmitx0")
 
-def lldv_output_depth(sink=None):
+def lldv_output_depth(sink=None, width=None, height=None, hz=None, *, output_width=None, output_height=None):
     """Choose once per eligible movie, using the physical sink, never the RX override."""
     try:
+        if width is None or height is None or hz is None:
+            rx=locked_input()
+            if (rx.get("Hactive","").isdecimal() and rx.get("Vactive","").isdecimal()
+                    and rx.get("Frame Rate","").isdecimal()):
+                rw,rh,rr=int(rx["Hactive"]),int(rx["Vactive"]),int(rx["Frame Rate"])
+                if (rw,rh) in MAPPING_DIMENSIONS and 2390<=rr<=3005:
+                    width=width or rw
+                    height=height or rh
+                    hz=hz or (rr/100.0)
+        width=int(width or 3840)
+        height=int(height or 2160)
+        hz=float(hz or 24.0)
+        out_w=int(output_width or width)
+        out_h=int(output_height or height)
+        if (out_w,out_h)!=(width,height):
+            return 10
         if sink is None:
             sink=downstream_edid()
         screen=CONFIG_DIR/"screens"/hashlib.sha256(sink).hexdigest()
@@ -467,8 +483,9 @@ def lldv_output_depth(sink=None):
         caps=sink_capabilities(sink)
         depths=(HDMITX/"dc_cap").read_text().splitlines()
         modes=(HDMITX/"disp_cap").read_text().splitlines()
+        target_mode=f"{out_h}p{round(hz)}hz"
         if (caps & {"Deep Color 36","DV 422 12-bit"} and "422,12bit" in depths
-                and any(m.rstrip("*")=="2160p24hz" for m in modes) and downstream_edid()==sink):
+                and any(m.rstrip("*")==target_mode for m in modes) and downstream_edid()==sink):
             return 12
     except (ValueError,OSError):
         pass
@@ -703,7 +720,7 @@ def display_route():
 def input_policy(rx,hdr):
     rate=rx.get("Frame Rate","")
     if not rate.isdecimal() or not int(rate): return "等待输入锁定"
-    if int(rate)>3000: return "直通 · HDMI 超过 30 Hz"
+    if int(rate)>3005: return "直通 · HDMI 超过 30 Hz"
     if rx.get("Dolby Vision","0") not in ("0",""):
         if hdr=="Dolby Vision（TV-LED）": return "TV-LED · 原生直通"
         if hdr=="Dolby Vision（LLDV）":
@@ -737,10 +754,33 @@ def locked_input():
             pass
     return rx
 
+MAPPING_DIMENSIONS = frozenset({(3840, 2160), (2560, 1440), (1920, 1080)})
+
+def resolve_output_dimensions(sink, in_w, in_h, *, bluray_compat=None):
+    """Resolve (out_w, out_h) for a mapping input, honoring 4K->1080p BD compat."""
+    if bluray_compat is None:
+        bluray_compat = (
+            os.environ.get("NAC_BLURAY_1080P_HDR_COMPAT") == "1"
+            or bluray_1080p_hdr_compat_enabled()
+        )
+    if (in_w, in_h) == (3840, 2160) and bluray_compat:
+        parsed = parse_sink_edid(sink) if isinstance(sink, (bytes, bytearray, memoryview)) else sink
+        if isinstance(parsed, dict) and not parsed.get("supports_4k"):
+            has_1080 = any(
+                r.get("width") == 1920 and r.get("height") == 1080 and not r.get("interlaced")
+                for r in (parsed.get("resolutions") or ())
+            )
+            if has_1080:
+                return 1920, 1080
+    return in_w, in_h
+
 def mapping_timing_422(rx):
     rate=rx.get("Frame Rate","")
-    return (rx.get("Hactive")=="3840" and rx.get("Vactive")=="2160" and
-            rx.get("Interlace")=="0" and rate.isdecimal() and 2390<=int(rate)<=2409 and
+    h,v=rx.get("Hactive",""),rx.get("Vactive","")
+    if not (h.isdecimal() and v.isdecimal() and rate.isdecimal()):
+        return False
+    return ((int(h),int(v)) in MAPPING_DIMENSIONS and
+            rx.get("Interlace")=="0" and 2390<=int(rate)<=3005 and
             rx.get("Color Space")=="1-YUV422")
 
 def supported_mapping_input(rx):

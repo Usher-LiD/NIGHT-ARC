@@ -12,14 +12,18 @@ from sdr422_output_probe import H, W, reference
 def test_panel(stack,m,api,upload=False,skip_cleared=False,cached=False):
     from nac_ll422_carrier import bind_panel
     # An odd left edge exercises pairs straddling video and panel. The
-    # rectangle is the same size as the largest 4K foreground panel.
-    x,y,w,h=95,1416,2880,648
+    # rectangle matches the foreground panel at the active output resolution.
+    scale=2 if W>=3840 else 1
+    w,h=1440*scale,324*scale
+    x=min(48*scale,max(0,W-720*scale))-1
+    y=H-h-48*scale
+    usage_row=586 if h==648 else 256*scale
     palette=np.array([[0,0,0,0],[13,25,38,160],[69,103,119,215],[231,240,251,255]],np.uint8)
     yy,xx=np.ogrid[:h,:w]
     rgba=np.ascontiguousarray(palette[(xx//17 + yy//29 + ((yy%29)==0))%4])
     if upload:
         from nac_ll422_panel_buffer import panel_upload,track_paint
-        x=96
+        x+=1
         root=Path(stack.enter_context(tempfile.TemporaryDirectory()))
         primary=stack.enter_context(tempfile.TemporaryFile())
         primary.truncate(W*H*4)
@@ -38,7 +42,7 @@ def test_panel(stack,m,api,upload=False,skip_cleared=False,cached=False):
             def clear_panel(self):
                 self.paint(np.zeros_like(rgba))
             def draw_usage(self):
-                for row in range(586,h):
+                for row in range(usage_row,h):
                     start=((y+row)*W+x)*4
                     self.fb[start:start+w*4]=staged[row][:,[2,1,0,3]].tobytes()
         painter=track_paint(Painter,state.fileno(),shadow)()
@@ -47,7 +51,7 @@ def test_panel(stack,m,api,upload=False,skip_cleared=False,cached=False):
                 painter.clear_panel()
                 staged.fill(0)
             elif frame==2:
-                staged[586:]=rgba[586:]
+                staged[usage_row:]=rgba[usage_row:]
                 if skip_cleared:
                     painter.paint(staged)
                 painter.draw_usage()

@@ -22,13 +22,19 @@ import threading
 
 import numpy as np
 
-W, H = 3840,2160
+W = int(os.environ.get('NAC_FRAME_WIDTH', '3840') or '3840')
+H = int(os.environ.get('NAC_FRAME_HEIGHT', '2160') or '2160')
+if (W, H) not in ((3840, 2160), (2560, 1440), (1920, 1080)):
+    raise ValueError(f'Unsupported geometry {W}x{H}')
+PAIRS = W // 2
+PITCH = W * 3
 READER_HASHES = {
     '5572a03156cf2d8761c18ed8585b6018158bf4d00c5c21c2a5539d26b9604107',  # CEC flip timing
     'b33d1866070b0dc3076e4b085c71ed8d66e02dab389ddc8b35ac380d32ca1f39',  # daily-20261206-input-curves
     '969cae86baf335343734e810a3fad6e8a84246c7e02c2be5e3034bd3f1d0711c',  # nac daily
     'ee9fe3df1d5107fdeea0c09890347d1c0ed3518ec296d998dc0ca091d3d62d4b',  # archived reference
     '6819e8d4456574e1393e35bc658cb7207b79d935bc80fc61fc1dd911e7dc1a98',  # step3 gamut + 8-bit dither
+    'b9d90ffee293c32aea13f3f2ee6524aeb48aa4d9c998c41fc87f0b5bc6824573',  # step4b multires dynamic W/H
 }
 LIB_SHA = 'fd1c47e6cf77595d14b02eaf0e2716e78b37b476ec29bd9a5e2d32b434ec8fc7'
 CLOCK = Path('/sys/kernel/debug/clk/mali/clk_rate')
@@ -59,18 +65,20 @@ def upload_reference(api,tex,name,manifest):
     api('glBindTexture',None,U,U)(0xde1,tex)
     upload=api('glTexSubImage2D',None,U,I,I,I,I,I,U,U,P)
     for row in range(0,H,48):
-        pair=words[row:row+48]
-        rgba=np.ones((48,W,4),'f4')
+        chunk=min(48,H-row)
+        pair=words[row:row+chunk]
+        rgba=np.ones((chunk,W,4),'f4')
         for parity,y in enumerate((1,3)):
             for channel,k in enumerate((y,0,2)):
                 rgba[:,parity::2,channel]=pair[:,:,k]/np.float32(4095)
-        upload(0xde1,0,0,row,W,48,0x1908,0x1406,rgba.ctypes.data)
+        upload(0xde1,0,0,row,W,chunk,0x1908,0x1406,rgba.ctypes.data)
 
 
 def compare(a,b):
     hist=np.zeros(1024,'i8')
     for row in range(0,H,48):
-        av,bv=a[row:row+48],b[row:row+48]
+        chunk=min(48,H-row)
+        av,bv=a[row:row+chunk],b[row:row+chunk]
         worst=np.zeros(av.shape,'i2')
         for shift in (0,10,20):
             ca=((av>>shift)&1023).astype('i2')
@@ -96,8 +104,9 @@ def instrument(source,mode,output12=False):
         start=source.index('def scanout_target(')
         stop=source.index('def check_scanout_target(',start)
         target=source[start:stop]
-        for before,after in [('modifier=0):','modifier=0, width=3840, fourcc=b"AB30"):'),
-                             ('width,height=3840,2160','height=2160'),
+        dim_pair=('width,height=FRAME_W,H','height=H','FRAME_W') if 'width,height=FRAME_W,H' in target else ('width,height=3840,2160','height=2160','3840')
+        for before,after in [('modifier=0):',f'modifier=0, width={dim_pair[2]}, fourcc=b"AB30"):'),
+                             (dim_pair[0],dim_pair[1]),
                              ('int.from_bytes(b"AB30","little")','int.from_bytes(fourcc,"little")')]:
             if target.count(before)!=1: raise ValueError('Unexpected DMA-BUF allocator')
             target=target.replace(before,after)
@@ -227,7 +236,7 @@ def replay(m,lib,dpy,fun,target_factory,fence_factory,input_resources):
                     input_resources.callback(os.close,carrier_fd)
                     def proc(name,result,*params):
                         return scope["gpuproc"](lib,name,result,list(params))
-                    native_tex=input_resources.enter_context(import_native_slot(proc,dpy,carrier_fd,11520,H))
+                    native_tex=input_resources.enter_context(import_native_slot(proc,dpy,carrier_fd,PITCH,H))
                     if resident_film:
                         seed_carrier(name)
                         del carriers[name]

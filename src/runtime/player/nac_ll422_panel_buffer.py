@@ -6,6 +6,18 @@ import os
 import struct
 
 
+ALLOWED_PANEL_GEOMETRIES = ((3840, 2160), (2560, 1440), (1920, 1080))
+
+
+def panel_rect(width, height):
+    scale = 2 if width >= 3840 else 1
+    w, h = 1440 * scale, 324 * scale
+    x = min(48 * scale, max(0, width - 720 * scale))
+    w = min(w, width - x)
+    y = height - h - 48 * scale
+    return x, y, w, h, scale
+
+
 def track_paint(base, state_fd,shadow=None):
     class Panel(base):
         def changed(self, which, draw, *args, visible=None):
@@ -18,7 +30,8 @@ def track_paint(base, state_fd,shadow=None):
                     draw(*args)
                 else:
                     from nac_ll422_panel_shadow import PanelWrites
-                    writes=PanelWrites(self.fb,self.pitch,shadow)
+                    rect = (self.x, self.y, self.paint_width, self.h) if hasattr(self, "paint_width") else None
+                    writes=PanelWrites(self.fb,self.pitch,shadow,rect=rect)
                     self.fb=writes
                     try:
                         draw(*args)
@@ -48,19 +61,23 @@ def track_paint(base, state_fd,shadow=None):
 def panel_upload(stack,api,m,drm,geometry,marker,cached=False):
     from nac_ll422_carrier import bind_panel
     width,height,pitch,offset=geometry
-    if (width,height,pitch)!=(3840,2160,15360):
-        raise ValueError("Expected the candidate's 4K ARGB primary")
+    if (width,height) not in ALLOWED_PANEL_GEOMETRIES or pitch!=width*4:
+        raise ValueError(f"Unexpected ARGB primary geometry {width}x{height} pitch={pitch}")
     # The primary is the front end's own dumb buffer. Use the very same CPU
     # mapping as its painter. No GEM export, imported attachment or extra DMA-BUF.
     state=stack.enter_context(marker.open("x+b",buffering=0))
     state.write(struct.pack("=3Q",0,0,1))
+    x,y,w,h,scale=panel_rect(width,height)
     if cached:
-        from nac_ll422_panel_shadow import PIXELS,SIZE,VERSIONS,rectangles
-        state.truncate(SIZE)
-        mem=stack.enter_context(mmap.mmap(state.fileno(),SIZE))
+        from nac_ll422_panel_shadow import PIXELS,TH,TW,rectangles
+        cols=(w+TW-1)//TW
+        rows=(h+TH-1)//TH
+        versions_struct=struct.Struct(f"={cols*rows}Q")
+        shadow_size=PIXELS+4*w*h
+        state.truncate(shadow_size)
+        mem=stack.enter_context(mmap.mmap(state.fileno(),shadow_size))
     else:
         mem=stack.enter_context(mmap.mmap(drm,pitch*height,offset=offset))
-    x,y,w,h=96,1416,2880,648
     U,I,P=C.c_uint,C.c_int,C.c_void_p
     tex=U()
     api("glGenTextures",None,I,P)(1,C.byref(tex))
@@ -70,10 +87,11 @@ def panel_upload(stack,api,m,drm,geometry,marker,cached=False):
     api("glTexStorage2D",None,U,I,U,I,I)(0xde1,1,0x8058,w,h)
     for key,val in ((0x2800,0x2600),(0x2801,0x2600),(0x8e42,0x1905),(0x8e44,0x1903)):
         api("glTexParameteri",None,U,U,I)(0xde1,key,val)
-    bind_panel(m,api,tex.value,(x,y,w,h))
+    bind_panel(m,api,tex.value,(x,y,w,h),width=width,height=height)
     last=versions=None
     store=api("glPixelStorei",None,U,I)
     upload=api("glTexSubImage2D",None,U,I,I,I,I,I,U,U,P)
+    usage_row=256*scale
     def update(skip_cleared=False):
         nonlocal last,versions
         try:
@@ -84,7 +102,7 @@ def panel_upload(stack,api,m,drm,geometry,marker,cached=False):
             current=struct.unpack("=3Q",os.pread(state.fileno(),24,0))
             skip=bool(skip_cleared and not current[2])
             if skip!=getattr(m,"panel_skipped",False):
-                bind_panel(m,api,tex.value,(0,0,0,0) if skip else (x,y,w,h))
+                bind_panel(m,api,tex.value,(0,0,0,0) if skip else (x,y,w,h),width=width,height=height)
                 m.panel_skipped=skip
                 last=None
                 versions=None
@@ -93,11 +111,11 @@ def panel_upload(stack,api,m,drm,geometry,marker,cached=False):
             if current==last:
                 return
             if cached:
-                latest=VERSIONS.unpack_from(mem,24)
-                regions=rectangles(versions,latest)
+                latest=versions_struct.unpack_from(mem,24)
+                regions=rectangles(versions,latest,w=w,h=h)
                 origin,stride=PIXELS,w*4
             else:
-                row=0 if last is None or current[0]!=last[0] else 586
+                row=0 if last is None or current[0]!=last[0] else usage_row
                 regions=[(0,row,w,h-row)]
                 origin,stride=y*pitch+x*4,pitch
             m.active(0x84c3)

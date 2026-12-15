@@ -1,18 +1,29 @@
-"""Import a ready linear T7 4K LLDV 4:2:2 slot. Its producer owns the release fence."""
+"""Import a ready linear T7 LLDV 4:2:2 slot. Its producer owns the release fence."""
 import ctypes as C
 import os
 from contextlib import ExitStack, contextmanager
 
-W, H, PITCH = 3840,2160,11520
+ALLOWED_GEOMETRIES = ((3840, 2160), (2560, 1440), (1920, 1080))
+W = int(os.environ.get("NAC_FRAME_WIDTH", "3840") or "3840")
+H = int(os.environ.get("NAC_FRAME_HEIGHT", "2160") or "2160")
+if (W, H) not in ALLOWED_GEOMETRIES:
+    raise ValueError(f"unsupported T7 LLDV geometry {W}x{H}")
+PAIRS = W // 2
+PITCH = W * 3
 
 
 @contextmanager
-def import_native_slot(api, dpy, fd, pitch, height):
-    if pitch!=PITCH or height!=H or os.fstat(fd).st_size<pitch*height:
-        raise ValueError("incompatible linear T7 4K native slot")
+def import_native_slot(api, dpy, fd, pitch=None, height=None):
+    expected_pitch = PITCH if pitch is None else int(pitch)
+    expected_height = H if height is None else int(height)
+    expected_width = expected_pitch // 3
+    if ((expected_width, expected_height) not in ALLOWED_GEOMETRIES
+            or expected_pitch != expected_width * 3
+            or os.fstat(fd).st_size < expected_pitch * expected_height):
+        raise ValueError("incompatible linear T7 native slot")
     u,i,p=C.c_uint,C.c_int,C.c_void_p
-    attrs=(i*13)(0x3057,pitch//4,0x3056,height,0x3271,int.from_bytes(b"AB24","little"),
-                 0x3272,fd,0x3273,0,0x3274,pitch,0x3038)
+    attrs=(i*13)(0x3057,expected_pitch//4,0x3056,expected_height,0x3271,int.from_bytes(b"AB24","little"),
+                 0x3272,fd,0x3273,0,0x3274,expected_pitch,0x3038)
     with ExitStack() as stack:
         image=api("eglCreateImageKHR",p,p,p,u,p,C.POINTER(i))(dpy,None,0x3270,None,attrs)
         if not image:

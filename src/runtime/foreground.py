@@ -233,20 +233,48 @@ def run_native(native, env, sink):
                     owner.wait()
                     return 0
 
+def _resolve_mapping_input():
+    from backend import MAPPING_DIMENSIONS
+    rx = locked_input()
+    if rx:
+        h_s, v_s, r_s = rx.get("Hactive", ""), rx.get("Vactive", ""), rx.get("Frame Rate", "")
+        if not (h_s.isdecimal() and v_s.isdecimal() and r_s.isdecimal()):
+            return None
+        w, h, rate100 = int(h_s), int(v_s), int(r_s)
+        if ((w, h) not in MAPPING_DIMENSIONS or rx.get("Interlace", "0") != "0"
+                or not 2390 <= rate100 <= 3005
+                or (rx.get("Color Space") and rx.get("Color Space") != "1-YUV422")):
+            return None
+        return w, h, rate100
+    ew, eh, er = (os.environ.get("NAC_FRAME_WIDTH", ""),
+                  os.environ.get("NAC_FRAME_HEIGHT", ""),
+                  os.environ.get("NAC_FRAME_RATE100", ""))
+    if ew.isdecimal() and eh.isdecimal() and er.isdecimal():
+        w, h, rate100 = int(ew), int(eh), int(er)
+        if (w, h) in MAPPING_DIMENSIONS and 2390 <= rate100 <= 3005:
+            return w, h, rate100
+    return 3840, 2160, 2400
+
 def run_film():
     import hashlib
-    from backend import CONFIG_DIR,_read_setting,downstream_edid,parse_sink_edid,sink_capabilities
+    from backend import CONFIG_DIR,_read_setting,downstream_edid,parse_sink_edid,resolve_output_dimensions,sink_capabilities
     from nac_output_format import negotiate_mapped_format,read_dc_cap
+    timing=_resolve_mapping_input()
+    if timing is None:
+        return 1
+    in_w,in_h,rate100=timing
     try:
         sink=downstream_edid()
         parsed=parse_sink_edid(sink)
         dc_cap=read_dc_cap()
         screen=CONFIG_DIR/"screens"/hashlib.sha256(sink).hexdigest()
         gamut_pref=_read_setting(screen,"sdr_gamut") or "auto"
-        mapped=negotiate_mapped_format(parsed,dc_cap,3840,2160,24.0,is_lldv=False,sdr_gamut_pref=gamut_pref)
+        out_w,out_h=resolve_output_dimensions(parsed,in_w,in_h)
+        hz=rate100/100.0
+        mapped=negotiate_mapped_format(parsed,dc_cap,out_w,out_h,hz,is_lldv=False,sdr_gamut_pref=gamut_pref)
         primaries=mapped.wire_primaries
         sdr_only="PQ" not in sink_capabilities(sink)
-        native_primaries=negotiate_mapped_format(parsed,dc_cap,3840,2160,24.0,is_lldv=False,sdr_gamut_pref="auto").wire_primaries
+        native_primaries=negotiate_mapped_format(parsed,dc_cap,out_w,out_h,hz,is_lldv=False,sdr_gamut_pref="auto").wire_primaries
     except (OSError,ValueError):
         return 1
     runner=str(BASE/"run-night-arc-burst.sh")
@@ -262,6 +290,11 @@ def run_film():
             "--property=RuntimeDirectory=night-arc-present",
             f"--property=ExecStopPost=/bin/sh {runner} {directory} restore mapping-display",
             "--setenv=NIGHT_ARC_FILM_ENTRY=1","--setenv=NIGHT_ARC_PLAYBACK=1",
+            "--setenv=NAC_FRAME_WIDTH="+str(in_w),
+            "--setenv=NAC_FRAME_HEIGHT="+str(in_h),
+            "--setenv=NAC_FRAME_RATE100="+str(rate100),
+            "--setenv=NAC_OUTPUT_WIDTH="+str(out_w),
+            "--setenv=NAC_OUTPUT_HEIGHT="+str(out_h),
             "--setenv=NAC_SDR_PRIMARIES="+primaries,
             "--setenv=NAC_SDR_GAMUT_MODE="+(mapped.gamut_mode or primaries),
             "--setenv=NAC_ACTIVE_COLORSPACE="+mapped.color_space,
@@ -279,8 +312,12 @@ def run_film():
 
 def run_ll422(player):
     import hashlib
-    from backend import CONFIG_DIR,_read_setting,downstream_edid,parse_sink_edid
+    from backend import CONFIG_DIR,_read_setting,downstream_edid,parse_sink_edid,resolve_output_dimensions
     from nac_output_format import negotiate_mapped_format,read_dc_cap
+    timing = _resolve_mapping_input()
+    if timing is None:
+        return 1
+    in_w, in_h, rate100 = timing
     request = Path("/run/night-arc-mapping-request")
     request.unlink(missing_ok=True)
     try:
@@ -295,10 +332,18 @@ def run_ll422(player):
             screen = CONFIG_DIR / "screens" / hashlib.sha256(sink).hexdigest()
             depth_pref = _read_setting(screen, "lldv_depth") or "auto"
             gamut_pref = _read_setting(screen, "sdr_gamut") or "auto"
+            out_w, out_h = resolve_output_dimensions(parsed, in_w, in_h)
+            scaling = (out_w, out_h) != (in_w, in_h)
+            eff_depth_pref = "10" if scaling else depth_pref
             mapped = negotiate_mapped_format(
-                parsed, read_dc_cap(), 3840, 2160, 24.0,
-                is_lldv=True, lldv_depth_pref=depth_pref, sdr_gamut_pref=gamut_pref,
+                parsed, read_dc_cap(), out_w, out_h, rate100 / 100.0,
+                is_lldv=True, lldv_depth_pref=eff_depth_pref, sdr_gamut_pref=gamut_pref,
             )
+            env["NAC_FRAME_WIDTH"] = str(in_w)
+            env["NAC_FRAME_HEIGHT"] = str(in_h)
+            env["NAC_FRAME_RATE100"] = str(rate100)
+            env["NAC_OUTPUT_WIDTH"] = str(out_w)
+            env["NAC_OUTPUT_HEIGHT"] = str(out_h)
             env["NAC_SDR_PRIMARIES"] = mapped.wire_primaries
             env["NAC_SDR_GAMUT_MODE"] = mapped.gamut_mode or mapped.wire_primaries
             env["NAC_ACTIVE_COLORSPACE"] = mapped.color_space
@@ -308,10 +353,11 @@ def run_ll422(player):
             env["NAC_OUTPUT_DEPTH"] = str(mapped.bit_depth)
             if not parsed["hdr"]["pq"]:
                 env["NAC_SINK_SDR_ONLY"] = "1"
-            if not env.get("NAC_LL422_AUDIT_DIR") or "NAC_LL422_WIRE12" not in env:
+            if scaling or not env.get("NAC_LL422_AUDIT_DIR") or "NAC_LL422_WIRE12" not in env:
                 depth = mapped.bit_depth
+                wire12 = False if scaling else mapped.wire12
                 env["NAC_LL422_OUTPUT_DEPTH"]=str(depth)
-                env["NAC_LL422_WIRE12"]="1" if mapped.wire12 else "0"
+                env["NAC_LL422_WIRE12"]="1" if wire12 else "0"
                 for flag in ("EQUAL_LOOKUP","TWO_PAIRS","CACHED_PANEL","FILM_TILES"):
                     env["NAC_LL422_"+flag]=env["NAC_LL422_WIRE12"]
                 for flag in ("STARTUP_OVERLAP","ARM_REAL_FRAME","STARTUP_READ_AHEAD",

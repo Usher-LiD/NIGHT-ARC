@@ -125,19 +125,27 @@ class Presentation:
 
 class PlaneCommit:
     """Borrow the display owner's DRM fd. Properties are discovered by that owner."""
-    def __init__(self,fd,plane,crtc,properties,framebuffers,zpos,menu=None,original_zpos=None):
+    def __init__(self,fd,plane,crtc,properties,framebuffers,zpos,menu=None,original_zpos=None,
+                 src_width=3840,src_height=2160,crtc_width=None,crtc_height=None):
         self.fd,self.plane,self.crtc=fd,plane,crtc
         self.props,self.fbs,self.zpos=properties,framebuffers,zpos
         self.menu=menu
         self.original_zpos=original_zpos
+        self.src_width=int(src_width)
+        self.src_height=int(src_height)
+        self.crtc_width=int(src_width if crtc_width is None else crtc_width)
+        self.crtc_height=int(src_height if crtc_height is None else crtc_height)
 
     @classmethod
-    def for_owner(cls,fd,crtc,crtc_index,menu_fb,framebuffers,modifier=0):
+    def for_owner(cls,fd,crtc,crtc_index,menu_fb,framebuffers,modifier=0,
+                  src_width=3840,src_height=2160,crtc_width=None,crtc_height=None):
         from plane_layout import read_planes,choose
         planes=read_planes(fd)
         plane,props,zpos,menu=choose(planes,crtc,crtc_index,menu_fb,modifier)
         original=next(p["props"]["zpos"][1] for p in planes if p["id"]==plane)
-        return cls(fd,plane,crtc,props,framebuffers,zpos,menu,original)
+        return cls(fd,plane,crtc,props,framebuffers,zpos,menu,original,
+                   src_width=src_width,src_height=src_height,
+                   crtc_width=crtc_width,crtc_height=crtc_height)
 
     def __call__(self,slot,token):
         self.commit(slot,token,0x201)  # NONBLOCK | PAGE_FLIP_EVENT
@@ -151,8 +159,8 @@ class PlaneCommit:
             values["zpos"]=self.original_zpos
         if slot is not None:
             values.update(CRTC_ID=self.crtc,FB_ID=self.fbs[slot],SRC_X=0,SRC_Y=0,
-                          SRC_W=3840<<16,SRC_H=2160<<16,CRTC_X=0,CRTC_Y=0,
-                          CRTC_W=3840,CRTC_H=2160,zpos=self.zpos)
+                          SRC_W=self.src_width<<16,SRC_H=self.src_height<<16,CRTC_X=0,CRTC_Y=0,
+                          CRTC_W=self.crtc_width,CRTC_H=self.crtc_height,zpos=self.zpos)
         objects=array.array("I",[self.plane])
         counts=array.array("I",[len(values)])
         ids=array.array("I",[self.props[k] for k in values])
@@ -180,11 +188,13 @@ def remove_framebuffer(fd, fb):
         raise DisplayFileCleanupError(exc.errno, f"Cannot remove framebuffer {fb}") from exc
 
 
-def register_output_pool(drm_fd,descriptors,modifier=0):
+def register_output_pool(drm_fd,descriptors,modifier=0,width=3840,height=2160):
     """Register newly received dedicated pool on owner's fd. No plane changes here.
 
     Caller retains dma-bufs and removes returned FB ids only after confirmed detach.
     """
+    width,height=int(width),int(height)
+    pitch=width*4
     drm=C.CDLL("libdrm.so.2",use_errno=True)
     i,u=C.c_int,C.c_uint32
     prime=drm.drmPrimeFDToHandle
@@ -193,9 +203,9 @@ def register_output_pool(drm_fd,descriptors,modifier=0):
     add.argtypes=[i,u,u,u,C.POINTER(u),C.POINTER(u),C.POINTER(u),C.POINTER(u),u]
     fbs=[]
     if modifier not in (0,AFBC_32X8_SPLIT_SPARSE): raise ValueError("Unknown AB30 layout")
-    size=3840*2160*4
+    size=pitch*height
     if modifier:
-        size+=((3840//32)*(2160//8)*16+1023)//1024*1024
+        size+=((width//32)*(height//8)*16+1023)//1024*1024
         add=drm.drmModeAddFB2WithModifiers
         add.argtypes=[i,u,u,u,C.POINTER(u),C.POINTER(u),C.POINTER(u),C.POINTER(C.c_uint64),C.POINTER(u),u]
     with ExitStack() as rollback:
@@ -207,8 +217,8 @@ def register_output_pool(drm_fd,descriptors,modifier=0):
             try:
                 fb=u()
                 layout=((C.c_uint64*4)(modifier),) if modifier else ()
-                if add(drm_fd,3840,2160,int.from_bytes(b"AB30","little"),(u*4)(handle.value),
-                       (u*4)(15360),(u*4)(),*layout,C.byref(fb),2 if modifier else 0):
+                if add(drm_fd,width,height,int.from_bytes(b"AB30","little"),(u*4)(handle.value),
+                       (u*4)(pitch),(u*4)(),*layout,C.byref(fb),2 if modifier else 0):
                     raise OSError(C.get_errno(),"AB30 framebuffer registration failed")
                 rollback.callback(remove_framebuffer, drm_fd, fb.value)
                 fbs.append(fb.value)

@@ -3,25 +3,28 @@ import ctypes as C
 import fcntl
 import hashlib
 import mmap
+import os
 import struct
 
 import numpy as np
 
 
-W, H = 3840, 2160
+W = int(os.environ.get("NAC_FRAME_WIDTH", "3840") or "3840")
+H = int(os.environ.get("NAC_FRAME_HEIGHT", "2160") or "2160")
+PAIRS = W // 2
 I, U, P = C.c_int, C.c_uint, C.c_void_p
-FRAGMENT = """#version 300 es
+FRAGMENT = f"""#version 300 es
 precision highp float;
 precision highp int;
 uniform highp sampler2D mapped;
 uniform int pattern;
 out vec4 result;
-uvec4 codes(ivec2 pair){
-    if(pattern!=0){
-        uint k=uint(pair.y*1920+pair.x), h=(k>>8u)&1023u;
+uvec4 codes(ivec2 pair){{
+    if(pattern!=0){{
+        uint k=uint(pair.y*{PAIRS}+pair.x), h=(k>>8u)&1023u;
         return (((h*uvec4(1,3,5,7)+uvec4(0,1,2,3))&1023u)<<2u) |
                ((uvec4(k)>>uvec4(0,2,4,6))&3u);
-    }
+    }}
     ivec2 p=ivec2(2*pair.x,pair.y);
     vec3 a=clamp(texelFetch(mapped,p,0).rgb,0.,1.);
     vec3 b=clamp(texelFetch(mapped,p+ivec2(1,0),0).rgb,0.,1.);
@@ -29,9 +32,9 @@ uvec4 codes(ivec2 pair){
     vec3 mid=(a+b)*.5; float y=(ya+yb)*.5;
     return uvec4(roundEven(vec4(2048.+3584.*(mid.b-y)/1.8814,256.+3504.*ya,
                                 2048.+3584.*(mid.r-y)/1.4746,256.+3504.*yb)));
-}
-uvec3 triplet(uint a,uint b){return uvec3(a&255u, (a>>8u)|((b&15u)<<4u), b>>4u);}
-void main(){
+}}
+uvec3 triplet(uint a,uint b){{return uvec3(a&255u, (a>>8u)|((b&15u)<<4u), b>>4u);}}
+void main(){{
     ivec2 p=ivec2(gl_FragCoord.xy);
     int slot=p.x%3;
     ivec2 pair=ivec2(2*(p.x/3),p.y);
@@ -39,12 +42,12 @@ void main(){
     uvec3 lo=triplet(a.x,a.y), hi=triplet(a.z,a.w);
     uvec4 bytes;
     if(slot==0) bytes=uvec4(lo,hi.x);
-    else if(slot==1){
+    else if(slot==1){{
         uvec4 b=codes(pair+ivec2(1,0));
         bytes=uvec4(hi.yz,triplet(b.x,b.y).xy);
-    } else bytes=uvec4(lo.z,hi);
+    }} else bytes=uvec4(lo.z,hi);
     result=vec4(bytes)/255.;
-}
+}}
 """
 
 
