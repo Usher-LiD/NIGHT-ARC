@@ -3,6 +3,7 @@
   "显示电视 OSD": "Show TV OSD",
   "画面处理": "Picture",
   "音画同步（CEC）": "AV Sync (CEC)",
+  "音画同步（CEC+EDID）": "AV Sync (CEC+EDID)",
   "仅跟踪 Cube": "Tracking Cube",
   "末端未提供延迟": "No Display Latency",
   "已报告延迟": "Reported Delay",

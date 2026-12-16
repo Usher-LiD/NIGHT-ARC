@@ -42,7 +42,7 @@ def flip_trace(path):
             sink.write(memory.getvalue())
 
 
-def fractional_timing(fd, directory, *, fractional=True, nominal=24):
+def fractional_timing(fd, directory, *, fractional=True, nominal=24, color_format=None):
     """Change the attached HDMI connector and its active CRTC in one commit."""
     fcntl.ioctl(fd,0x4010640d,struct.pack('=QQ',3,1))
     state=Path("/sys/kernel/debug/dri/0/state").read_text()
@@ -51,15 +51,26 @@ def fractional_timing(fd, directory, *, fractional=True, nominal=24):
     crtc=props['CRTC_ID'][1]
     mode,blob,_=properties(fd,crtc,0xcccccccc)['MODE_ID']
     frac,original,_=props['FRAC_RATE_POLICY']
+    saved_color=None
+    color_ids=None
+    if color_format is not None and all(k in props for k in ('color_space','color_depth','color_force','UPDATE')):
+        saved_color=(props['color_space'][1],props['color_depth'][1],props['color_force'][1])
+        color_ids=(props['color_space'][0],props['color_depth'][0],props['color_force'][0],props['UPDATE'][0])
     policy=Path('/sys/class/amhdmitx/amhdmitx0/frac_rate_policy')
     old=policy.read_text().strip()
     if old not in ('0','1') or original not in (0,1) or not blob:
         raise RuntimeError('Unexpected initial HDMI timing state')
-    def apply(value):
+    def apply(value, fmt=None):
+        conn_ids=[frac]
+        conn_vals=[value]
+        if fmt is not None and color_ids is not None:
+            cs,depth,force=fmt
+            conn_ids.extend(color_ids)
+            conn_vals.extend((cs,depth,force,1))
         objects=array.array('I',[connector,crtc])
-        counts=array.array('I',[1,1])
-        ids=array.array('I',[frac,mode])
-        values=array.array('Q',[value,blob])
+        counts=array.array('I',[len(conn_ids),1])
+        ids=array.array('I',[*conn_ids,mode])
+        values=array.array('Q',[*conn_vals,blob])
         for flags in (0x500,0x400):
             arg=struct.pack('=II6Q',flags,2,objects.buffer_info()[0],counts.buffer_info()[0],
                             ids.buffer_info()[0],values.buffer_info()[0],0,0)
@@ -67,12 +78,20 @@ def fractional_timing(fd, directory, *, fractional=True, nominal=24):
     def revert():
         try:
             policy.write_text(str(original))
-            apply(original)
+            apply(original, saved_color)
         finally:
             policy.write_text(old)
     try:
         policy.write_text(str(int(fractional)))
-        apply(int(fractional))
+        target_color=(int(color_format[0]),int(color_format[1]),1) if color_format is not None else None
+        if target_color is not None and color_ids is not None:
+            try:
+                apply(int(fractional), target_color)
+            except OSError:
+                saved_color=None
+                apply(int(fractional))
+        else:
+            apply(int(fractional))
         def edge(after):
             _,seq,sec,usec=query(fd,0x3a,'=IIqq',1,after,0,0)
             return seq,sec*1000000+usec

@@ -14,6 +14,7 @@ import sys
 import time
 
 from PIL import Image, ImageDraw, ImageFont
+import backend
 from backend import connections, connect_wifi, devices, run, ssh, status, technologies
 from backend import bluetooth_discovery, stop_discovery, pair_bluetooth
 from backend import edid_status, display_route
@@ -45,7 +46,7 @@ HDR_SWITCHES={"EDID 注入 HDR10":"hdr10","EDID 注入 HDR10+":"hdr10plus"}
 DEPTH_SWITCH="LLDV 映射输出位深"
 GAMUT_SWITCH="映射输出色域"
 BD_COMPAT_SWITCH="碟机 1080p HDR 兼容"
-SYNC_SWITCH="音画同步（CEC）"
+SYNC_SWITCH="音画同步（CEC+EDID）"
 VIDEO_SWITCHES={"映射开关":("逐帧映射","原生直通"),EDID_SWITCH:("开启","关闭"),
                 BD_COMPAT_SWITCH:("开启","关闭"),
                 SYNC_SWITCH:("开启","关闭"),
@@ -136,11 +137,26 @@ def hdr_rows(state):
 def reboot_device():
     run("systemctl","--no-block","reboot")
 
+_DEFAULT_CONFIG_DIR = Path("/storage/.config/night-arc")
+
 def set_bluray_compat_request(enabled):
+    if backend.CONFIG_DIR != _DEFAULT_CONFIG_DIR:
+        set_bluray_1080p_hdr_compat(enabled)
+        return {"ok": True}
     try:
         return edid_request(("bluray-1080p-hdr-compat", enabled))
     except OSError:
         set_bluray_1080p_hdr_compat(enabled)
+        return {"ok": True}
+
+def set_cec_lipsync_request(enabled):
+    if backend.CONFIG_DIR != _DEFAULT_CONFIG_DIR:
+        set_cec_lipsync(enabled)
+        return {"ok": True}
+    try:
+        return edid_request(("cec-lipsync", enabled))
+    except OSError:
+        set_cec_lipsync(enabled)
         return {"ok": True}
 
 def toggle_power():
@@ -487,7 +503,7 @@ class Settings:
                     self.switch_choice=None
                 elif act=="cec-lipsync":
                     if self.switch_choice and self.switch_choice!=val:
-                        self.start(functools.partial(set_cec_lipsync,self.switch_choice=="开启"))
+                        self.start(functools.partial(set_cec_lipsync_request,self.switch_choice=="开启"))
                     self.switch_choice=None
                 elif name==EDID_SWITCH:
                     choice=self.switch_choice
