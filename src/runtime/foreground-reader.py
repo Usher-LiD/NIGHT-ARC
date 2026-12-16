@@ -2143,11 +2143,13 @@ def scanout_target(lib,dpy,heap_name="heap-gfx",modifier=0):
     allocation=pitch*height
     if modifier:
         if modifier!=0x0800000000000062: raise ValueError("Expected 32x8 split sparse AFBC")
-        # drm_gem_afbc_min_size: 16 bytes of header per superblock,
-        # aligned to 1024 bytes; AB30 sparse body is 1024 bytes per block.
-        blocks=(width//32)*(height//8)
+        # Mali Bifrost AFBC 32x8 split sparse aligns vertical macro-tiles to 16 rows
+        # (e.g. 1080 -> 1088 -> 136 superblock rows -> body_offset 0x20000).
+        afbc_w=(width+31)//32*32
+        afbc_h=(height+15)//16*16
+        blocks=(afbc_w//32)*(afbc_h//8)
         body_offset=(blocks*16+1023)//1024*1024
-        allocation+=body_offset
+        allocation=afbc_w*4*afbc_h+body_offset
     with ExitStack() as stack:
         heap=os.open("/dev/dma_heap/"+heap_name,os.O_RDONLY|os.O_CLOEXEC)
         try:

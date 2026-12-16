@@ -35,6 +35,7 @@ READER_HASHES = {
     'ee9fe3df1d5107fdeea0c09890347d1c0ed3518ec296d998dc0ca091d3d62d4b',  # archived reference
     '6819e8d4456574e1393e35bc658cb7207b79d935bc80fc61fc1dd911e7dc1a98',  # step3 gamut + 8-bit dither
     'b9d90ffee293c32aea13f3f2ee6524aeb48aa4d9c998c41fc87f0b5bc6824573',  # step4b multires dynamic W/H
+    '084f9da8d1cda0e677df1f4e02ddda5c973ab0c4763de8515683829736bc21ea',  # 1080p AFBC 16-row macro-tile alignment
 }
 LIB_SHA = 'fd1c47e6cf77595d14b02eaf0e2716e78b37b476ec29bd9a5e2d32b434ec8fc7'
 CLOCK = Path('/sys/kernel/debug/clk/mali/clk_rate')
