@@ -67,7 +67,7 @@ def display(targets, directory, info):
     if (out_w,out_h)==(width,height):
         try:
             from backend import downstream_edid,resolve_output_dimensions
-            out_w,out_h = resolve_output_dimensions(downstream_edid(),width,height)
+            out_w,out_h = resolve_output_dimensions(downstream_edid(),width,height,hz=refresh)
         except (OSError,ValueError,ImportError):
             out_w,out_h = width,height
     if (out_w,out_h)!=(width,height) and args.wire12:
@@ -964,10 +964,10 @@ if __name__=="__main__":
         if not args.preflight:
             try:
                 from backend import downstream_edid,resolve_output_dimensions
-                OUT_W,OUT_H=resolve_output_dimensions(downstream_edid(),W,H)
+                OUT_W,OUT_H=resolve_output_dimensions(downstream_edid(),W,H,hz=HZ_TAG)
             except (OSError,ValueError,ImportError):
                 pass
-    if (OUT_W,OUT_H)!=(W,H) and not ((W,H)==(3840,2160) and (OUT_W,OUT_H)==(1920,1080)):
+    if (OUT_W,OUT_H) not in ((3840,2160),(2560,1440),(1920,1080)):
         raise ValueError(f"Unsupported LLDV output geometry {W}x{H} -> {OUT_W}x{OUT_H}")
     os.environ["NAC_OUTPUT_WIDTH"]=str(OUT_W)
     os.environ["NAC_OUTPUT_HEIGHT"]=str(OUT_H)

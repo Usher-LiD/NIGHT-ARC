@@ -330,12 +330,12 @@ def serve(drm_fd,menu_fb,path):
                     env_ow,env_oh=os.environ.get("NAC_OUTPUT_WIDTH",""),os.environ.get("NAC_OUTPUT_HEIGHT","")
                     if env_ow.isdecimal() and env_oh.isdecimal():
                         cw,ch=int(env_ow),int(env_oh)
-                        if (cw,ch)==(in_w,in_h) or ((in_w,in_h)==(3840,2160) and (cw,ch)==(1920,1080)):
+                        if (cw,ch) in ((3840,2160),(2560,1440),(1920,1080)):
                             out_w,out_h=cw,ch
                     else:
                         try:
                             from backend import downstream_edid
-                            out_w,out_h=resolve_output_dimensions(downstream_edid(),in_w,in_h)
+                            out_w,out_h=resolve_output_dimensions(downstream_edid(),in_w,in_h,hz=rate100/100.0)
                         except (OSError,ValueError,ImportError):
                             pass
                     channel.settimeout(1)
