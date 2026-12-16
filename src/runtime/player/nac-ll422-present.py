@@ -74,9 +74,15 @@ def display(targets, directory, info):
         raise ValueError("12-bit carrier output cannot scale across mismatched CRTC dimensions")
     tx_cs = os.environ.pop("NAC_TX_COLORSPACE", None)
     tx_cd = os.environ.pop("NAC_TX_COLORDEPTH", None)
+    old_dc = os.environ.get("NAC_DC_CAP_PATH")
+    os.environ["NAC_DC_CAP_PATH"] = "/dev/null"
     try:
         fd = lib.nac_open_film_panel(out_w,out_h,refresh,C.byref(primary),geometry,C.byref(offset))
     finally:
+        if old_dc is None:
+            os.environ.pop("NAC_DC_CAP_PATH", None)
+        else:
+            os.environ["NAC_DC_CAP_PATH"] = old_dc
         if tx_cs is not None:
             os.environ["NAC_TX_COLORSPACE"] = tx_cs
         if tx_cd is not None:

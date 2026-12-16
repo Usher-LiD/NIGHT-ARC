@@ -57,24 +57,44 @@ def fractional_timing(fd, directory, *, fractional=True, nominal=24, color_forma
         saved_color=(props['color_space'][1],props['color_depth'][1],props['color_force'][1])
         color_ids=(props['color_space'][0],props['color_depth'][0],props['color_force'][0],props['UPDATE'][0])
     policy=Path('/sys/class/amhdmitx/amhdmitx0/frac_rate_policy')
+    aml_params=Path('/sys/module/aml_media/parameters')
+    hdr_pol_path=aml_params/'hdr_policy'
+    force_out_path=aml_params/'force_output'
     old=policy.read_text().strip()
     if old not in ('0','1') or original not in (0,1) or not blob:
         raise RuntimeError('Unexpected initial HDMI timing state')
     def apply(value, fmt=None):
-        conn_ids=[frac]
-        conn_vals=[value]
+        pairs=[(frac,value)]
+        stage_hdr=False
+        old_hdr_pol=old_force_out=None
         if fmt is not None and color_ids is not None:
             cs,depth,force=fmt
-            conn_ids.extend(color_ids)
-            conn_vals.extend((cs,depth,force,1))
+            pairs.extend(zip(color_ids,(cs,depth,force,1)))
+            pairs.sort(key=lambda item:item[0])
+            if force and hdr_pol_path.exists() and force_out_path.exists():
+                old_hdr_pol=hdr_pol_path.read_text().strip()
+                old_force_out=force_out_path.read_text().strip()
+                stage_hdr=(old_hdr_pol=='1')
+        conn_ids=[p for p,_ in pairs]
+        conn_vals=[v for _,v in pairs]
         objects=array.array('I',[connector,crtc])
         counts=array.array('I',[len(conn_ids),1])
         ids=array.array('I',[*conn_ids,mode])
         values=array.array('Q',[*conn_vals,blob])
-        for flags in (0x500,0x400):
-            arg=struct.pack('=II6Q',flags,2,objects.buffer_info()[0],counts.buffer_info()[0],
-                            ids.buffer_info()[0],values.buffer_info()[0],0,0)
-            fcntl.ioctl(fd,0xc03864bc,arg)
+        if stage_hdr:
+            force_out_path.write_text('1')
+            hdr_pol_path.write_text('2')
+        try:
+            for flags in (0x500,0x400):
+                arg=struct.pack('=II6Q',flags,2,objects.buffer_info()[0],counts.buffer_info()[0],
+                                ids.buffer_info()[0],values.buffer_info()[0],0,0)
+                fcntl.ioctl(fd,0xc03864bc,arg)
+        finally:
+            if stage_hdr:
+                try:
+                    hdr_pol_path.write_text(old_hdr_pol)
+                finally:
+                    force_out_path.write_text(old_force_out)
     def revert():
         try:
             policy.write_text(str(original))
