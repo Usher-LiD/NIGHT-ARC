@@ -269,8 +269,8 @@ def run_film():
         dc_cap=read_dc_cap()
         screen=CONFIG_DIR/"screens"/hashlib.sha256(sink).hexdigest()
         gamut_pref=_read_setting(screen,"sdr_gamut") or "auto"
-        out_w,out_h=resolve_output_dimensions(parsed,in_w,in_h)
         hz=rate100/100.0
+        out_w,out_h=resolve_output_dimensions(parsed,in_w,in_h,hz=hz)
         mapped=negotiate_mapped_format(parsed,dc_cap,out_w,out_h,hz,is_lldv=False,sdr_gamut_pref=gamut_pref)
         primaries=mapped.wire_primaries
         sdr_only="PQ" not in sink_capabilities(sink)
@@ -332,7 +332,7 @@ def run_ll422(player):
             screen = CONFIG_DIR / "screens" / hashlib.sha256(sink).hexdigest()
             depth_pref = _read_setting(screen, "lldv_depth") or "auto"
             gamut_pref = _read_setting(screen, "sdr_gamut") or "auto"
-            out_w, out_h = resolve_output_dimensions(parsed, in_w, in_h)
+            out_w, out_h = resolve_output_dimensions(parsed, in_w, in_h, hz=rate100 / 100.0)
             scaling = (out_w, out_h) != (in_w, in_h)
             eff_depth_pref = "10" if scaling else depth_pref
             mapped = negotiate_mapped_format(

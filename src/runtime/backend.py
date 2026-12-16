@@ -756,22 +756,38 @@ def locked_input():
 
 MAPPING_DIMENSIONS = frozenset({(3840, 2160), (2560, 1440), (1920, 1080)})
 
-def resolve_output_dimensions(sink, in_w, in_h, *, bluray_compat=None):
-    """Resolve (out_w, out_h) for a mapping input, honoring 4K->1080p BD compat."""
+def resolve_output_dimensions(sink, in_w, in_h, *, hz=None, bluray_compat=None):
+    """Resolve (out_w, out_h) for a mapping input, honoring 4K->1080p BD compat
+    and falling back to 3840x2160 when a 4K sink omits the exact sub-4K movie cadence."""
     if bluray_compat is None:
         bluray_compat = (
             os.environ.get("NAC_BLURAY_1080P_HDR_COMPAT") == "1"
             or bluray_1080p_hdr_compat_enabled()
         )
+    parsed = parse_sink_edid(sink) if isinstance(sink, (bytes, bytearray, memoryview)) else sink
+    resolutions = (parsed.get("resolutions") or ()) if isinstance(parsed, dict) else ()
     if (in_w, in_h) == (3840, 2160) and bluray_compat:
-        parsed = parse_sink_edid(sink) if isinstance(sink, (bytes, bytearray, memoryview)) else sink
         if isinstance(parsed, dict) and not parsed.get("supports_4k"):
             has_1080 = any(
                 r.get("width") == 1920 and r.get("height") == 1080 and not r.get("interlaced")
-                for r in (parsed.get("resolutions") or ())
+                for r in resolutions
             )
             if has_1080:
                 return 1920, 1080
+    if hz is not None and (in_w, in_h) != (3840, 2160) and resolutions:
+        has_exact = any(
+            r.get("width") == in_w and r.get("height") == in_h and not r.get("interlaced")
+            and abs(float(r.get("refresh_hz", 0.0)) - float(hz)) <= 1.2
+            for r in resolutions
+        )
+        if not has_exact:
+            has_4k_hz = any(
+                r.get("width") == 3840 and r.get("height") == 2160 and not r.get("interlaced")
+                and abs(float(r.get("refresh_hz", 0.0)) - float(hz)) <= 1.2
+                for r in resolutions
+            )
+            if has_4k_hz:
+                return 3840, 2160
     return in_w, in_h
 
 def mapping_timing_422(rx):

@@ -40,8 +40,8 @@ if [[ ${1:-} == --hdr10plus-controller ]]; then output=nac-hdr10plus-controller;
 aarch64-linux-gnu-gcc -static "${args[@]}" -o "$here/$output"
 case "$output" in
     native) expected=efd6d8c82477719cd6ef11536a30f3ba26042d3b77a7ca6417c4be22aaaf4b36 ;;
-    native-ll422-candidate) expected=d3940ef605a565ad4a6e292fbef2bf74efe5f709feb17bc00c09ed3fbb36b2e2 ;;
-    *) expected=610f41deeebf6eaf0eb45e32f49758130481c5ffca914553a929c5ef6602e93f ;;
+    native-ll422-candidate) expected=c38401fdea196992fac9329ea4853b076c15828d2185e2b927b58ce99bcf1a63 ;;
+    *) expected=60988181ee1c344e7c55814820e2de5693b7542121ef9173cdd6dc321a5e6354 ;;
 esac
 echo "$expected  $here/$output" | sha256sum -c -
 if [[ $target == native-capture-trial ]]; then exit 0; fi

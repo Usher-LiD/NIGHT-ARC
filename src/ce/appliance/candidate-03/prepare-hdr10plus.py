@@ -100,7 +100,8 @@ static bool select_film_owner(const rx_info *r)
 {
     if (!appliance || capture_current || !getenv("NIGHT_ARC_SELECT_FILM") ||
         getenv("NIGHT_ARC_SKIP_INITIAL_FILM") ||
-        r->h != 3840 || r->v != 2160 || !r->rx_yuv422 || r->rate100 < 2390 || r->rate100 > 2409)
+        !((r->h == 3840 && r->v == 2160) || (r->h == 2560 && r->v == 1440) || (r->h == 1920 && r->v == 1080)) ||
+        !r->rx_yuv422 || r->rate100 < 2390 || r->rate100 > 3005)
         return false;
     FILE *f = fopen("/sys/class/hdmirx/hdmirx0/hdmi_hdr_status", "r");
     if (!f) return false;
@@ -108,7 +109,7 @@ static bool select_film_owner(const rx_info *r)
     bool valid = fscanf(f, "%63s", hdr) == 1;
     fclose(f);
     film_kind = 0;
-    if (valid && v13c1_profile(r)==2 && (!strcmp(hdr, "HDR10-GAMMA_ST2084") ||
+    if (valid && (v13c1_profile(r)==2 || v13c1_profile(r)==4) && (!strcmp(hdr, "HDR10-GAMMA_ST2084") ||
         (getenv("NAC_HDR10PLUS_QUEUE") && !strcmp(hdr, "HDR10Plus"))))
         film_kind = 78;
     if (valid && getenv("NIGHT_ARC_LL422_PLAYER") && !strcmp(hdr, "DolbyVision-Lowlatency"))
