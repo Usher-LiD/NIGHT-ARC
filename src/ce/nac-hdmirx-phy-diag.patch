@@ -1,0 +1,226 @@
+--- a/common_drivers/drivers/media/vin/tvin/hdmirx/hdmi_rx_hw_t7.c
++++ b/common_drivers/drivers/media/vin/tvin/hdmirx/hdmi_rx_hw_t7.c
+@@ -807,6 +807,88 @@
+ 	rx_pr("eq:%d-%d-%d\n", eq_boost0, eq_boost1, eq_boost2);
+ }
+ 
++struct nac_t7_unlock_snap {
++	u64 mono_ms;
++	u32 cable_clk;
++	u32 tmds_clk;
++	u32 phy_bw;
++	u32 scdc_rate;
++	u32 fsm_state;
++	u32 misc_stat0;
++	u32 align_raw;
++	u32 dcha_cntl0;
++	u32 dchd_stat;
++	u8 sqofclk;
++	u8 tmdsclk_valid;
++	u8 tmds_align;
++};
++
++static struct {
++	int bw4_eq_enable;
++	u32 eq_runs;
++	u32 last_phy_bw;
++	u32 last_scdc_rate;
++	u32 last_cable_clk;
++	u32 last_eq[3];
++	u32 last_tap0[3];
++	bool last_eq_err_raw;
++	bool last_eq_tuned;
++	bool prev_tmds_valid;
++	u32 unlock_count;
++	struct nac_t7_unlock_snap ring[8];
++} nac_t7_diag;
++
++int nac_hdmirx_t7_get_bw4_eq(void)
++{
++	return READ_ONCE(nac_t7_diag.bw4_eq_enable);
++}
++
++void nac_hdmirx_t7_set_bw4_eq(int enable)
++{
++	WRITE_ONCE(nac_t7_diag.bw4_eq_enable, enable ? 1 : 0);
++}
++
++ssize_t nac_hdmirx_t7_phy_diag_show(char *buf)
++{
++	u8 port = rx_info.main_port;
++	u32 misc0 = hdmirx_rd_top(TOP_MISC_STAT0, port);
++	u32 align = hdmirx_rd_top(TOP_TMDS_ALIGN_STAT, port);
++	u32 scdc = rx_get_scdc_clkrate_sts(port);
++	u32 dcha0 = hdmirx_rd_amlphy(T7_HHI_RX_PHY_DCHA_CNTL0);
++	u32 dchd = hdmirx_rd_amlphy(T7_HHI_RX_PHY_DCHD_STAT);
++	u32 drops = READ_ONCE(nac_t7_diag.unlock_count);
++	u32 count = drops < 8U ? drops : 8U;
++	u32 i;
++	ssize_t pos = 0;
++
++	pos += scnprintf(buf + pos, PAGE_SIZE - pos,
++		"port=%u state=%u cable_clk=%u tmds_clk=%u phy_bw=%u scdc_1to40=%u bw4_eq_enable=%d\n"
++		"live: sqofclk=%u tmdsclk_stable=%u tmds_align=%u misc_stat0=0x%x align_stat=0x%x dcha_cntl0=0x%x dchd_stat=0x%x\n"
++		"last_eq: runs=%u bw=%u scdc=%u cable_clk=%u eq=%u-%u-%u tap0=%u-%u-%u err_raw=%d tuned=%d\n"
++		"unlock_edges=%u\n",
++		port, rx[port].state, rx[port].clk.cable_clk, rx[port].clk.tmds_clk,
++		rx[port].phy.phy_bw, scdc, READ_ONCE(nac_t7_diag.bw4_eq_enable),
++		misc0 & 0x1, is_tmds_clk_stable(port) ? 1U : 0U, align & 0x1,
++		misc0, align, dcha0, dchd,
++		nac_t7_diag.eq_runs, nac_t7_diag.last_phy_bw, nac_t7_diag.last_scdc_rate,
++		nac_t7_diag.last_cable_clk,
++		nac_t7_diag.last_eq[0], nac_t7_diag.last_eq[1], nac_t7_diag.last_eq[2],
++		nac_t7_diag.last_tap0[0], nac_t7_diag.last_tap0[1], nac_t7_diag.last_tap0[2],
++		nac_t7_diag.last_eq_err_raw ? 1 : 0, nac_t7_diag.last_eq_tuned ? 1 : 0,
++		drops);
++	for (i = 0; i < count && pos < PAGE_SIZE - 128; i++) {
++		u32 idx = (drops - 1U - i) & 7U;
++		const struct nac_t7_unlock_snap *s = &nac_t7_diag.ring[idx];
++
++		pos += scnprintf(buf + pos, PAGE_SIZE - pos,
++			"drop[%u]: ms=%llu state=%u bw=%u scdc=%u cable=%u tmds=%u sqo=%u clk_ok=%u align=%u misc0=0x%x align_raw=0x%x dcha0=0x%x dchd=0x%x\n",
++			i, s->mono_ms, s->fsm_state, s->phy_bw, s->scdc_rate,
++			s->cable_clk, s->tmds_clk, s->sqofclk, s->tmdsclk_valid,
++			s->tmds_align, s->misc_stat0, s->align_raw, s->dcha_cntl0, s->dchd_stat);
++	}
++	return pos;
++}
++
+ /* check eq_boost1 & tap0 status */
+ bool is_eq1_tap0_err(void)
+ {
+@@ -816,8 +898,9 @@
+ 	u32 eq_avr, tap0_avr;
+ 	bool ret = false;
+ 	u8 port = rx_info.main_port;
++	u32 min_apply_bw = READ_ONCE(nac_t7_diag.bw4_eq_enable) ? PHY_BW_4 : PHY_BW_5;
+ 
+-	if (rx[port].phy.phy_bw < PHY_BW_5)
++	if (rx[port].phy.phy_bw < PHY_BW_4)
+ 		return ret;
+ 	/* get eq_boost1 val */
+ 	hdmirx_wr_bits_amlphy(T7_HHI_RX_PHY_DCHD_CNTL4, T7_EYE_STATUS_EN, 0x0);
+@@ -845,8 +928,20 @@
+ 	if (log_level & EQ_LOG)
+ 		rx_pr("tap0=0x%x, tap1=0x%x, tap2=0x%x avr=0x%x\n",
+ 			tap0, tap1, tap2, tap0_avr);
+-	if (eq_avr >= 21 && tap0_avr >= 40)
++	nac_t7_diag.eq_runs++;
++	nac_t7_diag.last_phy_bw = rx[port].phy.phy_bw;
++	nac_t7_diag.last_scdc_rate = rx_get_scdc_clkrate_sts(port);
++	nac_t7_diag.last_cable_clk = rx[port].clk.cable_clk;
++	nac_t7_diag.last_eq[0] = eq0;
++	nac_t7_diag.last_eq[1] = eq1;
++	nac_t7_diag.last_eq[2] = eq2;
++	nac_t7_diag.last_tap0[0] = tap0;
++	nac_t7_diag.last_tap0[1] = tap1;
++	nac_t7_diag.last_tap0[2] = tap2;
++	nac_t7_diag.last_eq_err_raw = (eq_avr >= 21 && tap0_avr >= 40);
++	if (nac_t7_diag.last_eq_err_raw && rx[port].phy.phy_bw >= min_apply_bw)
+ 		ret = true;
++	nac_t7_diag.last_eq_tuned = ret;
+ 
+ 	return ret;
+ }
+@@ -1883,10 +1978,35 @@
+ 	/* digital tmds valid depends on PLL lock from analog phy. */
+ 	/* it is not necessary and T7 has not it */
+ 	/* tmds_valid = hdmirx_rd_dwc(DWC_HDMI_PLL_LCK_STS) & 0x01; */
+-	sqofclk = hdmirx_rd_top(TOP_MISC_STAT0, port) & 0x1;
+-	tmdsclk_valid = is_tmds_clk_stable(port);
+-	/* modified in T7, 0x2b bit'0 tmds_align status */
+-	tmds_align = hdmirx_rd_top(TOP_TMDS_ALIGN_STAT, port) & 0x01;
++	{
++		u32 misc_raw = hdmirx_rd_top(TOP_MISC_STAT0, port);
++		u32 align_raw = hdmirx_rd_top(TOP_TMDS_ALIGN_STAT, port);
++
++		sqofclk = misc_raw & 0x1;
++		tmdsclk_valid = is_tmds_clk_stable(port);
++		/* modified in T7, 0x2b bit'0 tmds_align status */
++		tmds_align = align_raw & 0x01;
++		if (!(sqofclk && tmdsclk_valid && tmds_align) && nac_t7_diag.prev_tmds_valid) {
++			u32 slot = nac_t7_diag.unlock_count & 7U;
++			struct nac_t7_unlock_snap *s = &nac_t7_diag.ring[slot];
++
++			s->mono_ms = div_u64(ktime_get_boottime_ns(), 1000000U);
++			s->cable_clk = rx[port].clk.cable_clk;
++			s->tmds_clk = rx[port].clk.tmds_clk;
++			s->phy_bw = rx[port].phy.phy_bw;
++			s->scdc_rate = rx_get_scdc_clkrate_sts(port);
++			s->fsm_state = rx[port].state;
++			s->misc_stat0 = misc_raw;
++			s->align_raw = align_raw;
++			s->dcha_cntl0 = hdmirx_rd_amlphy(T7_HHI_RX_PHY_DCHA_CNTL0);
++			s->dchd_stat = hdmirx_rd_amlphy(T7_HHI_RX_PHY_DCHD_STAT);
++			s->sqofclk = (u8)sqofclk;
++			s->tmdsclk_valid = (u8)(tmdsclk_valid ? 1 : 0);
++			s->tmds_align = (u8)tmds_align;
++			WRITE_ONCE(nac_t7_diag.unlock_count, nac_t7_diag.unlock_count + 1U);
++		}
++		nac_t7_diag.prev_tmds_valid = (sqofclk && tmdsclk_valid && tmds_align);
++	}
+ 	if (sqofclk && tmdsclk_valid && tmds_align) {
+ 		ret = 1;
+ 	} else {
+--- a/common_drivers/drivers/media/vin/tvin/hdmirx/hdmi_rx_drv.c
++++ b/common_drivers/drivers/media/vin/tvin/hdmirx/hdmi_rx_drv.c
+@@ -2995,6 +2995,39 @@
+ static DEVICE_ATTR_RO(hdmi_hdr_status);
+ static DEVICE_ATTR_RO(hdcp_auth_sts);
+ 
++extern ssize_t nac_hdmirx_t7_phy_diag_show(char *buf);
++extern int nac_hdmirx_t7_get_bw4_eq(void);
++extern void nac_hdmirx_t7_set_bw4_eq(int enable);
++
++static ssize_t nac_phy_diag_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	if (rx_info.chip_id != CHIP_ID_T7)
++		return scnprintf(buf, PAGE_SIZE, "unsupported_chip=%d\n", rx_info.chip_id);
++	return nac_hdmirx_t7_phy_diag_show(buf);
++}
++
++static ssize_t nac_phy_bw4_eq_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	return scnprintf(buf, PAGE_SIZE, "%d\n", nac_hdmirx_t7_get_bw4_eq());
++}
++
++static ssize_t nac_phy_bw4_eq_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	int val = 0;
++
++	if (kstrtoint(buf, 0, &val))
++		return -EINVAL;
++	nac_hdmirx_t7_set_bw4_eq(val);
++	return count;
++}
++
++static DEVICE_ATTR_RO(nac_phy_diag);
++static DEVICE_ATTR_RW(nac_phy_bw4_eq);
++
+ static int hdmirx_add_cdev(struct cdev *cdevp,
+ 			   const struct file_operations *fops,
+ 			   int minor)
+@@ -3694,6 +3727,10 @@
+ 		rx_pr("hdmirx: fail to create hdcp_auth_sts file\n");
+ 		goto fail_create_hdcp_auth_sts;
+ 	}
++	if (device_create_file(hdevp->dev, &dev_attr_nac_phy_diag) < 0)
++		rx_pr("hdmirx: fail to create nac_phy_diag file\n");
++	if (device_create_file(hdevp->dev, &dev_attr_nac_phy_bw4_eq) < 0)
++		rx_pr("hdmirx: fail to create nac_phy_bw4_eq file\n");
+ 
+ 	if (rx_init_irq(pdev, hdevp))
+ 		goto fail_get_resource_irq;
+@@ -4199,6 +4236,8 @@
+ 	unregister_early_suspend(&hdmirx_early_suspend_handler);
+ #endif
+ 	mutex_destroy(&hdevp->rx_lock);
++	device_remove_file(hdevp->dev, &dev_attr_nac_phy_bw4_eq);
++	device_remove_file(hdevp->dev, &dev_attr_nac_phy_diag);
+ 	device_remove_file(hdevp->dev, &dev_attr_hdcp_auth_sts);
+ 	device_remove_file(hdevp->dev, &dev_attr_hdmi_hdr_status);
+ 	device_remove_file(hdevp->dev, &dev_attr_frac_mode);

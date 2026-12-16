@@ -407,6 +407,8 @@ def main():
                 skip_initial=run_film()!=0
             else:
                 skip_initial=False
+                if code == 3:
+                    prepare_video_owner(recover_idle=True)
                 if code: failed=profile
 
 

@@ -141,6 +141,7 @@ if $ll422_queue; then
         patch --fuzz=0 -p1 < "$here/nac-meson-hdmi-format.patch"
         patch --fuzz=0 -p1 < "$here/nac-2k-timing.patch"
         patch --fuzz=0 -p1 < "$here/nac-vdin-multires.patch"
+        patch --fuzz=0 -p1 < "$here/nac-hdmirx-phy-diag.patch"
         python3 "$here/test-receiver-stop.py" "$unit.c" "$owner.c" --ll422
         python3 "$here/test-file-owner.py" "$unit.c" "$owner.c"
     fi

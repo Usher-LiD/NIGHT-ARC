@@ -122,7 +122,10 @@ def archive():
                        release=Path(__file__).resolve().parent.name, recording=recording(),
                        order="Highest numbered file is oldest; unnumbered is newest. mono_ms is per boot.")))
             for f, name, length in opened:
-                z.writestr(name, f.read(length))
+                raw_bytes = f.read(length)
+                if b"\x00" in raw_bytes:
+                    raw_bytes = raw_bytes.replace(b"\x00", b"")
+                z.writestr(name, raw_bytes)
         return output.getvalue()
     finally:
         for f, _, _ in opened:
@@ -191,6 +194,7 @@ def context():
                                   "AVI.extended_colorimetry:", "AVI.quantization_range:", "DRM.eotf:",
                                   "GCP.set_avmute:", "VSIF.", "DV."))][:32],
                 video_layer1=read(VIDEO / "video_layer1_state"), rx_hw=read(RX / "hw_info"),
+                rx_phy_diag=read(RX / "nac_phy_diag", 4096), rx_phy_bw4_eq=read(RX / "nac_phy_bw4_eq"),
                 dma_buf=dict(objects=int(totals[1]), bytes=int(totals[2])) if totals else None,
                 cec_physical_address=read("/sys/class/aocec/physical_addr"))
 
