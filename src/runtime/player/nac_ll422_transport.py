@@ -204,7 +204,6 @@ def ten_bit_output(drm,switch,report=None,current_wire=None,out_w=None,out_h=Non
 def transport(drm, switch, report, current_wire=None, out_w=None, out_h=None, hz_tag=None):
     from plane_layout import properties
     req_w,req_h,req_hz=out_w,out_h,hz_tag
-    w,h,hz=_transport_mode(out_w,out_h,hz_tag)
     times={}
     def mark(name):
         times[name]=time.monotonic_ns()
@@ -218,6 +217,7 @@ def transport(drm, switch, report, current_wire=None, out_w=None, out_h=None, hz
         raise RuntimeError("Unexpected T7 display register layout")
     with ExitStack() as stack:
         mark("discovered")
+        lines,avi=stack.enter_context(connector_signal(drm,saved,set_connector,switch,mark,current_wire=current_wire,out_w=req_w,out_h=req_h,hz_tag=req_hz))
         dev=stack.enter_context(open("/dev/mem","rb",buffering=0))
         bus=stack.enter_context(mmap.mmap(dev.fileno(),0x40000,flags=mmap.MAP_SHARED,
                                          prot=mmap.PROT_READ,offset=0xff000000))
@@ -230,47 +230,15 @@ def transport(drm, switch, report, current_wire=None, out_w=None, out_h=None, hz
             for a,n in ((r,v&255),(r+1,v>>8)):
                 (TX/"debug").write_text(f"wh{a:x} {n:x}\n")
         def write(r,v): REG.write_text(f"wv {r:x} {v:x}")
-        def sample_hw():
-            return [read(0x2743),read(0x38db),(read(0x271b)>>5)&7,
-                    *(tx(r) for r in (0xb16,0xb17,0xb18,0xb46)),selector(0xb44)]
-        expected_hw=[0x800009,1,0,0x40,4,0,0x2a,0x500]
-        reused=False
-        lines,avi=None,None
-        current=(TX/"config").read_text().splitlines()
-        current_fields=dict(line.split(": ",1) for line in current if ": " in line)
-        if (_vic_matches(current_fields.get("VIC",""),w,h,hz)
-                and current_fields.get("Colour depth")=="12-bit"
-                and current_fields.get("Colourspace")=="YUV422"):
-            with ExitStack() as reuse_scope:
-                reuse_scope.callback(switch,False)
-                switch()
-                wire=_resolve_wire(current_wire)
-                mark("sdr709_requested" if target_gamut(wire)=="BT.709" else "sdr2020_requested")
-                deadline=time.monotonic()+5*1001/((hz or 24)*1000)
-                while True:
-                    valid,cand_lines,cand_avi=_check_signal_for_mode(12,"422",wire,req_w,req_h,req_hz)
-                    if valid:
-                        before=sample_hw()
-                        if before==expected_hw:
-                            lines,avi=cand_lines,cand_avi
-                            reused=True
-                            mark("avi_confirmed")
-                            stack.push(reuse_scope.pop_all())
-                        break
-                    if time.monotonic()>=deadline:
-                        break
-                    time.sleep(.005)
-        if not reused:
-            lines,avi=stack.enter_context(connector_signal(drm,saved,set_connector,switch,mark,current_wire=current_wire,out_w=req_w,out_h=req_h,hz_tag=req_hz))
-            before=sample_hw()
-            if before!=expected_hw:
-                raise RuntimeError(f"HDMI or VPP differs from loopback: {list(map(hex,before))}")
+        before=[read(0x2743),read(0x38db),(read(0x271b)>>5)&7,
+                *(tx(r) for r in (0xb16,0xb17,0xb18,0xb46)),selector(0xb44)]
+        if before!=[0x800009,1,0,0x40,4,0,0x2a,0x500]:
+            raise RuntimeError(f"HDMI or VPP differs from loopback: {list(map(hex,before))}")
         with ExitStack() as regs:
             for get,put,r,v in ((read,write,0x38db,0),(read,write,0x2743,0x800008),
                                 (selector,write_selector,0xb44,0x88)):
                 regs.enter_context(tools["override"](get,put,r,v))
-            route=dict(config=lines,avi=avi,path="reuse" if reused else "modeset",
-                       selector=selector(0xb44),matrix=read(0x38db),fmt=read(0x2743))
+            route=dict(config=lines,avi=avi,selector=selector(0xb44),matrix=read(0x38db),fmt=read(0x2743))
             mark("registers_confirmed")
             route["setup_ns"]=times
             report.append(route)

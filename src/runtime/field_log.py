@@ -230,7 +230,7 @@ def session_summaries(seen):
                     continue
                 data = select(info, ("epoch", "end", "delivered", "presented", "toggles", "mode", "input",
                                      "output", "prewarm_ms", "retired_claim"))
-                data["transport12"] = [select(item, ("config", "avi", "path", "first_flip_verified", "setup_ns"))
+                data["transport12"] = [select(item, ("config", "avi", "first_flip_verified", "setup_ns"))
                                        for item in (info.get("transport12") or [])[-2:]]
         else:
             data = {"summary": read(path, 64 * 1024)}

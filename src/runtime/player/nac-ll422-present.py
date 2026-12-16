@@ -72,30 +72,13 @@ def display(targets, directory, info):
             out_w,out_h = width,height
     if (out_w,out_h)!=(width,height) and args.wire12:
         raise ValueError("12-bit carrier output cannot scale across mismatched CRTC dimensions")
-    tx_cs = os.environ.pop("NAC_TX_COLORSPACE", None)
-    tx_cd = os.environ.pop("NAC_TX_COLORDEPTH", None)
-    old_dc = os.environ.get("NAC_DC_CAP_PATH")
-    os.environ["NAC_DC_CAP_PATH"] = "/dev/null"
-    try:
-        fd = lib.nac_open_film_panel(out_w,out_h,refresh,C.byref(primary),geometry,C.byref(offset))
-    finally:
-        if old_dc is None:
-            os.environ.pop("NAC_DC_CAP_PATH", None)
-        else:
-            os.environ["NAC_DC_CAP_PATH"] = old_dc
-        if tx_cs is not None:
-            os.environ["NAC_TX_COLORSPACE"] = tx_cs
-        if tx_cd is not None:
-            os.environ["NAC_TX_COLORDEPTH"] = tx_cd
+    fd = lib.nac_open_film_panel(out_w,out_h,refresh,C.byref(primary),geometry,C.byref(offset))
     if fd < 0:
         error = C.get_errno()
         raise OSError(error, f"{out_w}x{out_h}p{refresh} DRM primary: {os.strerror(error)}")
-    init_color = (1, 12) if args.wire12 else (
-        (int(tx_cs), int(tx_cd)) if (tx_cs and tx_cs.isdecimal() and tx_cd and tx_cd.isdecimal()) else None
-    )
     with ExitStack() as stack:
         stack.callback(os.close, fd)
-        stack.callback(fractional_timing(fd, directory, fractional=fractional, nominal=refresh, color_format=init_color))
+        stack.callback(fractional_timing(fd, directory, fractional=fractional, nominal=refresh))
         fbs = register_output_pool(fd, tuple(t[1] for t in targets), MOD, width=width, height=height)
         queue = None
         try:
