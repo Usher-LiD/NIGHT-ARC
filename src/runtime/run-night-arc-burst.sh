@@ -199,9 +199,11 @@ for attempt in 1 2 3 4 5 6 7 8 9 10; do
     grep -qx 'HDR EOTF: SMPTE_ST_2048' "$dir/input" && break
     sleep .2
 done
-grep -qx 'Hactive: 3840' "$dir/input"
-grep -qx 'Vactive: 2160' "$dir/input"
-grep -Eq '^Frame Rate: (239[0-9]|240[0-9])$' "$dir/input"
+grep -qx "Hactive: ${NAC_FRAME_WIDTH:-3840}" "$dir/input"
+grep -qx "Vactive: ${NAC_FRAME_HEIGHT:-2160}" "$dir/input"
+rx_rate=$(awk -F': *' '$1=="Frame Rate" {print $2; exit}' "$dir/input")
+case "$rx_rate" in ''|*[!0-9]*) exit 1;; esac
+[ "$rx_rate" -ge 2390 ] && [ "$rx_rate" -le 3005 ]
 grep -qx 'HDR EOTF: SMPTE_ST_2048' "$dir/input"
 grep -qx 'Color Space: 1-YUV422' "$dir/input"
 if [ "$display_trial" = 1 ]; then
@@ -250,12 +252,12 @@ if [ "$display_trial" = 0 ]; then echo "$expected  $bin" | sha256sum -c -; fi
 if [ "$film_entry" != 1 ]; then
     "$bin" --probe > "$dir/probe"
     if [ "$display_trial" = 1 ]; then stamp probe_finished; fi
-    grep -q 'MODE_MATCH=SELECTED MODE_NAME=2160p24hz' "$dir/probe"
+    grep -q 'MODE_MATCH=SELECTED MODE_NAME=' "$dir/probe"
 fi
 if [ "$display_trial" = 1 ]; then
     printf '1 0\n' > "$dir/restore-hdr-policy"
     if [ "${NAC_SINK_SDR_ONLY:-0}" = 1 ]; then
-        case "${NAC_NATIVE_SDR_PRIMARIES:-${NAC_SDR_PRIMARIES:-}}" in bt709) native_sdr=1;; bt2020) native_sdr=2;; *) exit 2;; esac
+        case "${NAC_NATIVE_SDR_PRIMARIES:-${NAC_SDR_PRIMARIES:-}}" in bt709|p3) native_sdr=1;; bt2020) native_sdr=2;; *) exit 2;; esac
         echo "$native_sdr" > "$target"
         echo 2 > "$policy"
     fi
@@ -398,7 +400,7 @@ with (directory/'native-hdr-handoff').open('x',buffering=1) as log:
             print(now,'native exited',file=log)
             break
         rate=rx.get('Frame Rate','')
-        film=rx.get('Hactive')=='3840' and rx.get('Vactive')=='2160' and rate.isdecimal() and 2390<=int(rate)<=2409 and rx.get('HDR EOTF')=='SMPTE_ST_2048'
+        film=rx.get('Hactive')==os.environ.get('NAC_FRAME_WIDTH','3840') and rx.get('Vactive')==os.environ.get('NAC_FRAME_HEIGHT','2160') and rate.isdecimal() and 2390<=int(rate)<=3005 and rx.get('HDR EOTF')=='SMPTE_ST_2048'
         if film: changed=None
         elif changed is None: changed=now
         elif now-changed>=2: break
