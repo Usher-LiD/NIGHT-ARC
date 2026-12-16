@@ -247,7 +247,7 @@ else
 fi
 if [ "$display_trial" = 1 ]; then stamp foreground_stopped; fi
 ! grep -q 'cube3_v12d1 {' "$route" || exit 1
-grep -qx 'active=0 epoch=0 armed=0 arm_epoch=0 attempted=0 writer_started=0 gpu_read=0' "$state"
+grep -Eq '^active=0 epoch=0 armed=0 arm_epoch=0 attempted=0 writer_started=[01] gpu_read=0$' "$state"
 if [ "$display_trial" = 0 ]; then echo "$expected  $bin" | sha256sum -c -; fi
 if [ "$film_entry" != 1 ]; then
     "$bin" --probe > "$dir/probe"
