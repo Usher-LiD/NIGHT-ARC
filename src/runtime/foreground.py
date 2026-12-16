@@ -234,18 +234,23 @@ def run_native(native, env, sink):
                     return 0
 
 def _resolve_mapping_input():
-    from backend import MAPPING_DIMENSIONS
-    rx = locked_input()
-    if rx:
-        h_s, v_s, r_s = rx.get("Hactive", ""), rx.get("Vactive", ""), rx.get("Frame Rate", "")
-        if not (h_s.isdecimal() and v_s.isdecimal() and r_s.isdecimal()):
-            return None
-        w, h, rate100 = int(h_s), int(v_s), int(r_s)
-        if ((w, h) not in MAPPING_DIMENSIONS or rx.get("Interlace", "0") != "0"
-                or not 2390 <= rate100 <= 3005
-                or (rx.get("Color Space") and rx.get("Color Space") != "1-YUV422")):
-            return None
-        return w, h, rate100
+    from backend import MAPPING_DIMENSIONS, fields
+    rx_info_path = Path("/sys/class/hdmirx/hdmirx0/info")
+    attempts = 12 if rx_info_path.exists() and not os.environ.get("NAC_FRAME_WIDTH") else 1
+    for attempt in range(attempts):
+        rx = locked_input() or (fields(str(rx_info_path)) if attempt >= 4 and rx_info_path.exists() else {})
+        if rx:
+            h_s, v_s, r_s = rx.get("Hactive", ""), rx.get("Vactive", ""), rx.get("Frame Rate", "")
+            if h_s.isdecimal() and v_s.isdecimal() and r_s.isdecimal():
+                w, h, rate100 = int(h_s), int(v_s), int(r_s)
+                if ((w, h) in MAPPING_DIMENSIONS and rx.get("Interlace", "0") == "0"
+                        and 2390 <= rate100 <= 3005
+                        and (not rx.get("Color Space") or rx.get("Color Space") == "1-YUV422")):
+                    return w, h, rate100
+                if attempt >= attempts - 1:
+                    return None
+        if attempt + 1 < attempts:
+            time.sleep(0.1)
     ew, eh, er = (os.environ.get("NAC_FRAME_WIDTH", ""),
                   os.environ.get("NAC_FRAME_HEIGHT", ""),
                   os.environ.get("NAC_FRAME_RATE100", ""))
