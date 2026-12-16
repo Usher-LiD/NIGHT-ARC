@@ -427,7 +427,7 @@
      }
      out->epoch = held->epoch;
      out->allocation_id = held->allocation_id;
-@@ -2522,15 +2537,22 @@
+@@ -2522,18 +2537,26 @@
  	 * A failed check leaves the owner quarantined until reboot as before.
  	 */
  	if (nac_e4l_start) {
@@ -453,8 +453,13 @@
 +		    (ll422 ?
  		     !nac_ll422_signal(devp) :
  		     (devp->format_convert != VDIN_FORMAT_CONVERT_YUV_YUV422 ||
- 		      devp->full_pack != VDIN_422_FULL_PK_EN || !devp->afbce_valid)) ||
-@@ -3114,12 +3136,14 @@
+-		      devp->full_pack != VDIN_422_FULL_PK_EN || !devp->afbce_valid)) ||
++		      devp->full_pack != VDIN_422_FULL_PK_EN ||
++		      !(devp->afbce_flag & VDIN_AFBCE_EN) || (expected_width > 1920U && !devp->afbce_valid))) ||
+ 		    devp->cma_mem_alloc) {
+ 			pr_err("NAC_A132_E4L_MIF_HOLD: historical format/owner gate failed; backing pinned until reboot\n");
+ 			return -EOPNOTSUPP;
+@@ -3114,12 +3137,14 @@
      /* After hardware close, fe_lock excludes new fd claims. Only cancel
       * notifications that never granted a GPU read; exported frames still
       * require their successful input fence. Preserve the display reference. */
