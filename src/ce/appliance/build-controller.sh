@@ -41,7 +41,7 @@ aarch64-linux-gnu-gcc -static "${args[@]}" -o "$here/$output"
 case "$output" in
     native) expected=a0e12559b9bb3ffe67b9e915c1c5fbed274f91b59aa1ba9f55d4ce03dcb71bb1 ;;
     native-ll422-candidate) expected=021fe4f3c635ea877ccf7f667c61806b5139d71ba6db73e63260a2da492c17cb ;;
-    *) expected=9571159f64181518ce4e9599006f843545c428d4012a278ec061cdee02dbeac8 ;;
+    *) expected=dfcb7f7c30393827b90f9d4643b15fb69dd20d86801c09e9af52416e0edf0e3c ;;
 esac
 echo "$expected  $here/$output" | sha256sum -c -
 if [[ $target == native-capture-trial ]]; then exit 0; fi

@@ -34,6 +34,28 @@ class RetiredInputNotice(OSError):
     """The VDIN epoch ended before a DMA-BUF was claimed."""
 
 
+def _read_rx_session_marker():
+    edges = None
+    eq_runs = None
+    edid_rev = None
+    try:
+        for line in (live["RX"] / "nac_phy_diag").read_text().splitlines():
+            if line.startswith("unlock_edges="):
+                edges = line.strip()
+            elif line.startswith("last_eq:"):
+                for token in line.split():
+                    if token.startswith("runs="):
+                        eq_runs = token
+                        break
+    except OSError:
+        pass
+    try:
+        edid_rev = os.stat("/run/night-arc-dv-edid.json").st_mtime_ns
+    except OSError:
+        pass
+    return (edges, eq_runs, edid_rev)
+
+
 def film_timing():
     from backend import fields, mapping_timing_422
     samples = []
@@ -443,6 +465,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             if parameter.read_text().strip() != "Y":
                 raise RuntimeError("Continuous VDIN delivery unavailable")
         ctl=stack.enter_context(live["writer"](epoch,preimport))
+        session_rx_marker=_read_rx_session_marker()
         image_refs=stack.enter_context(ExitStack())
         poll=select.poll()
         poll.register(ctl,select.POLLIN)
@@ -628,6 +651,16 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                     time.sleep(.02)
                 report["retired_claim"]={"reason":reason,"elapsed_ms":round(1000*(time.monotonic()-start),3)}
                 return reason is not None
+            def classify_input_interruption(*, from_retired_claim=False):
+                if from_retired_claim and confirm_input_retirement():
+                    return "input ended before claim"
+                if not live["chart_signal"](W, H):
+                    return "input ended"
+                if _read_rx_session_marker() != session_rx_marker:
+                    return "input rehandshook"
+                if not from_retired_claim and confirm_input_retirement():
+                    return "input ended before claim"
+                return None
             def show_native():
                 nonlocal last_status, active_reassert_carrier
                 active_reassert_carrier = None
@@ -663,7 +696,14 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         # buffer so the first flip wait cannot stall its render.
                         minimum_ready=1 if args.wire12 else 2
                         while (not task.done() or len(buffered)<minimum_ready) and queue.free and mapping_requested():
-                            item=import_frame(report["delivered"])
+                            try:
+                                item=import_frame(report["delivered"])
+                            except (RetiredInputNotice, OSError, TimeoutError) as exc:
+                                reason=classify_input_interruption(from_retired_claim=isinstance(exc, RetiredInputNotice))
+                                if not reason:
+                                    raise
+                                report["end"]=reason
+                                return []
                             report["delivered"]+=1
                             slot=queue.acquire()
                             signal,seen=render(slot,item)
@@ -673,7 +713,14 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         # The fourth input can reside in the existing private
                         # texture until a confirmed flip frees an output slot.
                         if not task.done() and mapping_requested():
-                            prefetched=import_frame(report["delivered"])
+                            try:
+                                prefetched=import_frame(report["delivered"])
+                            except (RetiredInputNotice, OSError, TimeoutError) as exc:
+                                reason=classify_input_interruption(from_retired_claim=isinstance(exc, RetiredInputNotice))
+                                if not reason:
+                                    raise
+                                report["end"]=reason
+                                return []
                             report["delivered"]+=1
                             if start_flush is not None:
                                 # The next EGL operation may wait on the connector for several refreshes.
@@ -725,14 +772,16 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                             if not selected and m.peak_pending:
                                 m.finish_frame_stats()
                     except RetiredInputNotice:
-                        if not confirm_input_retirement():
+                        reason = classify_input_interruption(from_retired_claim=True)
+                        if not reason:
                             raise
-                        report["end"]="input ended before claim"
+                        report["end"] = reason
                         break
                     except (OSError, TimeoutError):
-                        if live["chart_signal"](W, H):
+                        reason = classify_input_interruption(from_retired_claim=False)
+                        if not reason:
                             raise
-                        report["end"] = "input ended"
+                        report["end"] = reason
                         break
                     if arm:
                         # Prepare one real picture before advertising a switch. It remains
@@ -771,13 +820,14 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                             # Unpack one already waiting notice before waiting for the prior flip.
                             try:
                                 prefetched=import_frame(report["delivered"])
-                            except RetiredInputNotice:
-                                if not confirm_input_retirement():
+                            except (RetiredInputNotice, OSError, TimeoutError) as exc:
+                                reason=classify_input_interruption(from_retired_claim=isinstance(exc, RetiredInputNotice))
+                                if not reason:
                                     raise
                                 # This completed output has never been handed to KMS.
                                 queue.rendering.remove(out)
                                 queue.free.add(out)
-                                report["end"]="input ended before next claim"
+                                report["end"]=reason
                                 break
                             report["delivered"]+=1
                             row["next_input_released_ns"]=clock()
@@ -797,8 +847,8 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                             buffered=prepare_startup(out,row,setup)
                             if queue.current!=out:
                                 output_route.close()
-                                if not source_valid():
-                                    report["end"]="input changed during HDMI setup"
+                                if "end" in report or not source_valid():
+                                    report.setdefault("end","input changed during HDMI setup")
                                     break
                                 continue
                         elif not mapped and args.wire12:

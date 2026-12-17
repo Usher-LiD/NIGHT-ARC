@@ -54,6 +54,31 @@ def set_cec_lipsync(enabled):
         flag.touch()
 
 MAPPING_REQUEST = Path("/run/night-arc-mapping-request")
+PRESERVE_MAPPING_UNTIL = Path("/run/nac-preserve-mapping.until")
+
+
+def preserve_mapping_across_rehandshake(ttl_sec=25.0):
+    if mapping_requested():
+        tmp = PRESERVE_MAPPING_UNTIL.with_suffix(".tmp")
+        tmp.write_text(f"{time.monotonic() + float(ttl_sec):.3f}\n")
+        tmp.replace(PRESERVE_MAPPING_UNTIL)
+        return True
+    PRESERVE_MAPPING_UNTIL.unlink(missing_ok=True)
+    return False
+
+
+def clear_preserved_mapping():
+    PRESERVE_MAPPING_UNTIL.unlink(missing_ok=True)
+
+
+def consume_preserved_mapping():
+    try:
+        deadline = float(PRESERVE_MAPPING_UNTIL.read_text().strip())
+    except (OSError, ValueError):
+        PRESERVE_MAPPING_UNTIL.unlink(missing_ok=True)
+        return False
+    PRESERVE_MAPPING_UNTIL.unlink(missing_ok=True)
+    return time.monotonic() <= deadline
 TONE_CURVES = {"spline":"Spline", "bt2390":"BT.2390", "mobius":"Möbius",
                "bt2446a":"BT.2446 A", "st2094-40":"ST 2094-40", "st2094-10":"ST 2094-10",
                "reinhard":"Reinhard", "hable":"Hable", "gamma":"Gamma", "linear":"Linear (PQ)",

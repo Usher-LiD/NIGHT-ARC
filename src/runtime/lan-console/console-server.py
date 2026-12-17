@@ -249,6 +249,8 @@ def rehandshake():
     state = dv_edid.read_state()
     if state and state.get("phase") != "on":
         raise ValueError("请先恢复测试前 EDID")
+    if hasattr(backend, "preserve_mapping_across_rehandshake"):
+        backend.preserve_mapping_across_rehandshake()
     message = "等待显示设备 EDID，前台将自动重试"
     try:
         # The bound film service drains its buffers as part of the same stop.
@@ -297,19 +299,27 @@ def apply(data):
     if name=="language":
         ui_language.set_language(value)
     elif name=="cec-lipsync":
+        if hasattr(backend,"preserve_mapping_across_rehandshake"):
+            backend.preserve_mapping_across_rehandshake()
         previous=backend.cec_lipsync_enabled()
         backend.set_cec_lipsync(value)
         try:
             _refresh_upstream_edid()
         except Exception:
+            if hasattr(backend,"clear_preserved_mapping"):
+                backend.clear_preserved_mapping()
             backend.set_cec_lipsync(previous)
             raise
     elif name=="bluray-1080p-hdr-compat":
+        if hasattr(backend,"preserve_mapping_across_rehandshake"):
+            backend.preserve_mapping_across_rehandshake()
         previous=backend.bluray_1080p_hdr_compat_enabled()
         backend.set_bluray_1080p_hdr_compat(value)
         try:
             _refresh_upstream_edid()
         except Exception:
+            if hasattr(backend,"clear_preserved_mapping"):
+                backend.clear_preserved_mapping()
             backend.set_bluray_1080p_hdr_compat(previous)
             raise
     elif name=="panel-visible":
@@ -317,6 +327,8 @@ def apply(data):
         ui_status.set_panel_visible(value)
     elif name in ("dv-edid-test","hdr10","hdr10plus","restore-edid"):
         # Older cached consoles post a boolean for the original 4:2:2 switch.
+        if hasattr(backend,"preserve_mapping_across_rehandshake"):
+            backend.preserve_mapping_across_rehandshake()
         try:
             if name=="restore-edid":
                 if value is not True: raise ValueError("无效开关")

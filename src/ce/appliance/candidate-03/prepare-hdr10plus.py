@@ -135,19 +135,74 @@ replace(follow, anchor, "    unsigned film_samples=0;\n" + anchor)
 # SDR menus and HDR movies can have the same geometry and cadence. The
 # hardware switches its output EOTF without reopening VDIN in that case.
 # Qualify unmuting against consecutive samples of the live native profile.
+anchor = "static int v13d1_tx_ready("
+replace(follow, anchor, '''static unsigned long long v13d1_read_vpts(void);
+static int nac_hdr_policy_forced_sdr(void)
+{
+    const char *p = getenv("NAC_HDR_POLICY_PATH");
+    FILE *fp = fopen(p && *p ? p : "/sys/module/aml_media/parameters/hdr_policy", "r");
+    if (!fp) return 0;
+    char buf[16] = {0};
+    int ok = fscanf(fp, "%15s", buf) == 1 && !strcmp(buf, "2");
+    fclose(fp);
+    return ok;
+}
+static uint64_t nac_pool_progress_hash(void)
+{
+    const char *p = getenv("NAC_POOL_SLOTS_PATH");
+    FILE *fp = fopen(p && *p ? p : "/sys/class/vdin/vdin0/nac_pool_slots", "r");
+    uint64_t h = 1469598103934665603ULL;
+    if (fp) {
+        unsigned char buf[512];
+        size_t n = fread(buf, 1, sizeof(buf), fp);
+        fclose(fp);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= (uint64_t)buf[i];
+            h *= 1099511628211ULL;
+        }
+    }
+    h ^= (uint64_t)v13d1_read_vpts();
+    return h;
+}
+''' + anchor)
+replace(
+    follow,
+    'int allow_sdr=((profile==2 || profile==4) && sdr_sink && !strcmp(sdr_sink,"1")) || lldv;',
+    'int allow_sdr=((profile==2 || profile==4) && ((sdr_sink && !strcmp(sdr_sink,"1")) || (appliance && nac_hdr_policy_forced_sdr()))) || lldv;',
+)
 anchor = "    unsigned film_samples=0;"
-replace(follow, anchor, "    int recovery_profile=0;\n" + anchor)
+replace(follow, anchor, "    int recovery_profile=0;\n    uint64_t mute_progress_ref=0;\n    int mute_tracked=0;\n    unsigned stalled_keep=0;\n" + anchor)
+anchor = "        mute_owned=v13d1_mute_held();\n        v13b_timing timing=as_timing(&sample);"
+replace(follow, anchor, '''        mute_owned=v13d1_mute_held();
+        if(appliance && capture_current){
+            if(!mute_owned){mute_tracked=0;stalled_keep=0;}
+            else if(!mute_tracked){mute_progress_ref=nac_pool_progress_hash();mute_tracked=1;stalled_keep=0;}
+        }
+        v13b_timing timing=as_timing(&sample);''')
 anchor = "            if(mute_owned && prev_candidate){recovered=0;}"
 replace(follow, anchor, '''            int profile=v13c1_profile(&session.baseline);
             if(appliance && !capture_current)profile=v13c1_profile(&sample);
             if(prev_candidate || profile!=recovery_profile)recovered=0;
-            recovery_profile=profile;''')
+            recovery_profile=profile;
+            if(appliance && capture_current && mute_owned){
+                if(!mute_tracked){mute_progress_ref=nac_pool_progress_hash();mute_tracked=1;stalled_keep=0;}
+                if(nac_pool_progress_hash()==mute_progress_ref){
+                    recovered=0;
+                    if(++stalled_keep>=6){
+                        act=V13B_LOSS_CONFIRMED;
+                        guard.invalid_count=stalled_keep;
+                    }
+                }else{
+                    stalled_keep=0;
+                }
+            }''')
 anchor = "if(mute_owned && ++recovered>=5 &&"
-replace(follow, anchor, "if(mute_owned && profile && ++recovered>=5 &&")
+replace(follow, anchor, "if(act==V13B_KEEP && mute_owned && profile && ++recovered>=5 &&")
 anchor = "v13c1_profile(&session.baseline)) &&\n               v13d1_rx_phy_ready()"
 replace(follow, anchor, "profile) &&\n               v13d1_rx_phy_ready()")
 anchor = '                printf("V13D1_RECOVERED_SAME_TIMING_NO_REARM=1'
-replace(follow, anchor, '''                if(appliance && !capture_current)
+replace(follow, anchor, '''                mute_tracked=0;stalled_keep=0;
+                if(appliance && !capture_current)
                     printf("NAC_NATIVE_UNMUTE input=%s profile=%d startup_profile=%d\\n",
                            sample.eotf,profile,v13c1_profile(&session.baseline));
 ''' + anchor)

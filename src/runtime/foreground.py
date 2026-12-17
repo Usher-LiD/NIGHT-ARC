@@ -269,7 +269,7 @@ def _resolve_mapping_input():
 
 def run_film():
     import hashlib
-    from backend import CONFIG_DIR,_read_setting,downstream_edid,parse_sink_edid,resolve_output_dimensions,sink_capabilities
+    from backend import CONFIG_DIR,_read_setting,consume_preserved_mapping,downstream_edid,parse_sink_edid,resolve_output_dimensions,sink_capabilities
     from nac_output_format import negotiate_mapped_format,read_dc_cap
     timing=_resolve_mapping_input()
     if timing is None:
@@ -294,7 +294,10 @@ def run_film():
     # A previous movie's button press must not turn the new native picture
     # into SDR before the viewer selects mapping for this session.
     request=Path("/run/night-arc-mapping-request")
-    request.unlink(missing_ok=True)
+    if consume_preserved_mapping():
+        request.touch()
+    else:
+        request.unlink(missing_ok=True)
     try:
         return subprocess.run([
             "systemd-run","--wait","--collect","--unit=night-arc-model-capture",
@@ -324,14 +327,17 @@ def run_film():
 
 def run_ll422(player):
     import hashlib
-    from backend import CONFIG_DIR,_read_setting,downstream_edid,parse_sink_edid,resolve_output_dimensions
+    from backend import CONFIG_DIR,_read_setting,consume_preserved_mapping,downstream_edid,parse_sink_edid,resolve_output_dimensions
     from nac_output_format import negotiate_mapped_format,read_dc_cap
     timing = _resolve_mapping_input()
     if timing is None:
         return 1
     in_w, in_h, rate100 = timing
     request = Path("/run/night-arc-mapping-request")
-    request.unlink(missing_ok=True)
+    if consume_preserved_mapping():
+        request.touch()
+    else:
+        request.unlink(missing_ok=True)
     try:
         with tempfile.TemporaryDirectory(prefix="nac-ll422-film-", dir="/run") as folder:
             result = Path(folder) / "session.json"
@@ -412,12 +418,16 @@ def main():
             if skip_initial: env["NIGHT_ARC_SKIP_INITIAL_FILM"]="1"
             native = (Path(player).with_name("native-ll422-candidate") if player and movie_owner
                       else BASE / ("native-capture-trial" if movie_owner else "native"))
+            native_started=time.monotonic()
             code=run_native(native,env,sink)
             if player and movie_owner and code == 79:
                 skip_initial = run_ll422(Path(player)) != 0
             elif movie_owner and code==78:
                 skip_initial=run_film()!=0
             else:
+                if time.monotonic()-native_started>=8.0:
+                    from backend import clear_preserved_mapping
+                    clear_preserved_mapping()
                 skip_initial=False
                 if code == 3:
                     prepare_video_owner(recover_idle=True)
