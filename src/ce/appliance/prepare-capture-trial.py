@@ -172,6 +172,8 @@ anchor = "static int v13d1_tx_ready("
 replace(follow, anchor, '#include "tv-led.inc"\nstatic struct tv_led_session tv_led;\n'+anchor)
 anchor = "    return mode && ((have_eotf && have_color)"
 replace(follow, anchor, "    if (tv_led.active) return mode && tv_led_wire_ready();\n" + anchor)
+anchor = "    if(nac_apply_tx_color(s->dfd,HDMI_CONN,&target))return -1;"
+replace(follow, anchor, "    if(!(appliance && !capture_current && tv_led_wanted(&r)) && nac_apply_tx_color(s->dfd,HDMI_CONN,&target))return -1;")
 anchor = "    s->started=1;"
 replace(follow, anchor, anchor+'''
     if (appliance && access(NAC_DV_DRAIN,F_OK)==0 && tv_led_drain()) return -1;

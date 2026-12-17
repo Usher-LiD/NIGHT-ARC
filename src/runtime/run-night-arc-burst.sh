@@ -194,10 +194,12 @@ for marker in /storage/v13*_remote_arm.flag /storage/v13*_owned_mute.flag; do
     [ ! -e "$marker" ] || { echo "Busy: $marker"; exit 1; }
 done
 rx=/sys/class/hdmirx/hdmirx0/info
-for attempt in 1 2 3 4 5 6 7 8 9 10; do
+attempt=0
+while [ "$attempt" -lt 40 ]; do
     cat "$rx" > "$dir/input"
     grep -qx 'HDR EOTF: SMPTE_ST_2048' "$dir/input" && break
-    sleep .2
+    attempt=$((attempt+1))
+    sleep 0.05
 done
 grep -qx "Hactive: ${NAC_FRAME_WIDTH:-3840}" "$dir/input"
 grep -qx "Vactive: ${NAC_FRAME_HEIGHT:-2160}" "$dir/input"
@@ -292,7 +294,7 @@ if [ "$mode" = stream ] || [ "$mode" = queue ]; then
     i=0
     until [ "$display_trial" = 1 ] || [ -f "$dir/reader-ready" ]; do
         kill -0 "$reader"
-        i=$((i+1)); [ "$i" -lt 100 ]; sleep .1
+        i=$((i+1)); [ "$i" -lt 200 ]; sleep 0.05
     done
 fi
 if [ "$display_trial" = 1 ]; then stamp before_native_start; fi
@@ -306,7 +308,7 @@ trap 'kill -TERM "$pid" 2>/dev/null || true' EXIT
 i=0
 until grep -q "NAC_OWNER_WRITER_STARTED epoch=$epoch" "$dir/native"; do
     kill -0 "$pid"
-    i=$((i+1)); [ "$i" -lt 200 ]; sleep .1
+    i=$((i+1)); [ "$i" -lt 400 ]; sleep 0.05
 done
 if [ "$display_trial" = 1 ]; then
     stamp writer_started

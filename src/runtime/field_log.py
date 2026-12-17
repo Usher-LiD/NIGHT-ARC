@@ -122,10 +122,17 @@ def archive():
                        release=Path(__file__).resolve().parent.name, recording=recording(),
                        order="Highest numbered file is oldest; unnumbered is newest. mono_ms is per boot.")))
             for f, name, length in opened:
-                raw_bytes = f.read(length)
-                if b"\x00" in raw_bytes:
-                    raw_bytes = raw_bytes.replace(b"\x00", b"")
-                z.writestr(name, raw_bytes)
+                remaining = length
+                with z.open(name, "w") as entry:
+                    while remaining > 0:
+                        chunk = f.read(min(262144, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        if b"\x00" in chunk:
+                            chunk = chunk.replace(b"\x00", b"")
+                        if chunk:
+                            entry.write(chunk)
         return output.getvalue()
     finally:
         for f, _, _ in opened:

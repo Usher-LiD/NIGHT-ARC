@@ -66,10 +66,10 @@ def sink_latency(edid, interlaced):
             if block[0] >> 5 != 3 or block[1:4] != bytes.fromhex("030c00"):
                 continue
             if len(block) < 11 or not block[8] & 0x80:
-                return None
+                continue
             index = 11 if interlaced and block[8] & 0x40 else 9
             if len(block) < index + 2 or not 1 <= block[index] <= 251:
-                return None
+                continue
             values.add((block[index] - 1) * 2)
     return values.pop() if len(values) == 1 else None
 
@@ -287,7 +287,7 @@ class CecBus:
                 self.fd = os.open("/dev/aocec", os.O_RDWR | os.O_NONBLOCK)
         if output != self.output:
             self.output, self.display_ms, self.requested = output, None, False
-        for _ in range(12):
+        for _ in range(64):
             if not select.select([self.fd], [], [], 0)[0]:
                 break
             msg = os.read(self.fd, 16)
@@ -443,6 +443,7 @@ def run_listener(calibrations, relative_test, reporter, window, latest, bus):
                                               relative_test=relative_test)), flush=True)
                         last_evidence = window.key, median
                 except (OSError, ValueError):
+                    bus.close()
                     window = StableWindow()
                     status("等待有效延迟")
                 finally:

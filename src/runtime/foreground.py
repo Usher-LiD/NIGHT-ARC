@@ -25,13 +25,13 @@ def reconcile_mute_owner(marker, generation, boot, proc_root=Path("/proc"), *,
         for proc in proc_root.glob("[0-9]*"):
             try:
                 handles = list((proc/"fd").iterdir())
-            except (FileNotFoundError, ProcessLookupError):
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
             for fd in handles:
                 try:
                     if os.readlink(fd) == "/dev/vdin0":
                         raise RuntimeError("VDIN is still owned during mute marker migration")
-                except (FileNotFoundError, ProcessLookupError):
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
                     continue
         if marker.is_symlink() or not marker.is_file():
             raise RuntimeError("Unrecognized native video mute marker")
@@ -142,6 +142,9 @@ def _apply_passthrough_env(env, sink, *, for_waiting=False):
             if fmt.tunnel is None or not parsed["hdr"]["dv"]:
                 env["NAC_TX_COLORSPACE"]=str(fmt.drm_color_space)
                 env["NAC_TX_COLORDEPTH"]=str(fmt.bit_depth)
+            else:
+                env.pop("NAC_TX_COLORSPACE",None)
+                env.pop("NAC_TX_COLORDEPTH",None)
         return True
     except (OSError,ValueError,ImportError):
         return False
@@ -176,12 +179,15 @@ def stop_waiting_ui(ui):
             ui.terminate()
         ui.wait()
 
+WAITING_UI_GRACE_SEC = 1.0
+
+
 def wait_for_input(failed_profile=None, released_player=None):
     with monitor_released_receiver(released_player):
         previous = ui = None
         last_sink = None
         start = time.monotonic()
-        next_ui, next_probe, backoff = start, start+2, 2
+        next_ui, next_probe, backoff = start + WAITING_UI_GRACE_SEC, start + 2, 2
         try:
             while True:
                 now = time.monotonic()
@@ -190,7 +196,7 @@ def wait_for_input(failed_profile=None, released_player=None):
                 if sink != last_sink:
                     stop_waiting_ui(ui)
                     ui = previous = None
-                    next_ui, next_probe, backoff = now, now+2, 2
+                    next_ui, next_probe, backoff = now + WAITING_UI_GRACE_SEC, now + 2, 2
                 elif sink:
                     if profile and profile == previous and (profile != failed_profile or now >= start+5):
                         return profile, sink
@@ -207,8 +213,9 @@ def wait_for_input(failed_profile=None, released_player=None):
                     except OSError as exc:
                         print(f"NAC_HDMI_RECOVERY output reprobe failed: {exc}", flush=True)
                     next_probe, backoff = now+backoff, min(backoff*2, 16)
+                fast_confirm = bool(sink and profile and (sink != last_sink or profile != previous))
                 previous, last_sink = profile, sink
-                time.sleep(.25)
+                time.sleep(.10 if fast_confirm else .25)
         finally:
             stop_waiting_ui(ui)
 
@@ -236,9 +243,9 @@ def run_native(native, env, sink):
 def _resolve_mapping_input():
     from backend import MAPPING_DIMENSIONS, fields
     rx_info_path = Path("/sys/class/hdmirx/hdmirx0/info")
-    attempts = 12 if rx_info_path.exists() and not os.environ.get("NAC_FRAME_WIDTH") else 1
+    attempts = 30 if rx_info_path.exists() and not os.environ.get("NAC_FRAME_WIDTH") else 1
     for attempt in range(attempts):
-        rx = locked_input() or (fields(str(rx_info_path)) if attempt >= 4 and rx_info_path.exists() else {})
+        rx = locked_input() or (fields(str(rx_info_path)) if attempt >= 5 and rx_info_path.exists() else {})
         if rx:
             h_s, v_s, r_s = rx.get("Hactive", ""), rx.get("Vactive", ""), rx.get("Frame Rate", "")
             if h_s.isdecimal() and v_s.isdecimal() and r_s.isdecimal():
@@ -250,7 +257,7 @@ def _resolve_mapping_input():
                 if attempt >= attempts - 1:
                     return None
         if attempt + 1 < attempts:
-            time.sleep(0.1)
+            time.sleep(0.04)
     ew, eh, er = (os.environ.get("NAC_FRAME_WIDTH", ""),
                   os.environ.get("NAC_FRAME_HEIGHT", ""),
                   os.environ.get("NAC_FRAME_RATE100", ""))

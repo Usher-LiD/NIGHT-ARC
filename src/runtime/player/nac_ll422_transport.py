@@ -77,6 +77,7 @@ def first_carrier_flip(output_route, route, queue, drm, slot):
     queue.ready(slot)
     queue.wait(drm,1)
     verify()
+    return verify
 
 
 def _check_signal_for_mode(depth, space, wire, req_w=None, req_h=None, req_hz=None):
@@ -242,10 +243,24 @@ def transport(drm, switch, report, current_wire=None, out_w=None, out_h=None, hz
             mark("registers_confirmed")
             route["setup_ns"]=times
             report.append(route)
+            def reassert_carrier():
+                drifted=[]
+                for label,get,put,r,v in (("matrix",read,write,0x38db,0),
+                                          ("fmt",read,write,0x2743,0x800008),
+                                          ("selector",selector,write_selector,0xb44,0x88)):
+                    cur=get(r)
+                    if cur!=v:
+                        put(r,v)
+                        drifted.append((label,hex(cur),hex(v)))
+                if drifted:
+                    route.setdefault("reasserts",[]).append(drifted)
+                    print("NAC_LL422_CARRIER_REASSERT",drifted,flush=True)
+                return drifted
             def verify_flip():
                 ok,config,packet=_check_signal_for_mode(12,"422",_resolve_wire(current_wire),req_w,req_h,req_hz)
                 if not ok or selector(0xb44)!=0x88 or read(0x38db)!=0 or read(0x2743)!=0x800008:
                     raise RuntimeError(f"Carrier route changed at first flip: {config}, {packet}")
                 route["first_flip_verified"]=True
                 mark("first_flip_verified")
+            verify_flip.reassert_carrier=reassert_carrier
             yield verify_flip

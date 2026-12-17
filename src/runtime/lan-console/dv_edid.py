@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 
@@ -1284,7 +1285,11 @@ def test_state():
         return {"phase": "off", "profile": None}
     if profile == "ll422" and not current_manual_profile(state):
         profile = "legacy-ll422"
-    return {"phase": phase, "profile": profile}
+    result = {"phase": phase, "profile": profile}
+    if state and state.get("rollback_failed"):
+        result["rollbackFailed"] = True
+        result["rollbackError"] = state.get("rollback_error", "")
+    return result
 
 
 def status():
@@ -1485,17 +1490,31 @@ def update_override(kind, value, read_sink, *, bluray_1080p_hdr_compat=None, lip
         if sink is not None and normalize_edid(read_sink()) != sink:
             raise ValueError("显示设备已更换，请刷新")
         state["phase"] = "on"
+        state.pop("rollback_failed", None)
+        state.pop("rollback_error", None)
+        state.pop("error", None)
         save(state)
-    except Exception:
-        if previous and "banks" in state:
-            rollback = dict(previous, profile=previous_mode)
-            if "dv_block" not in rollback and previous_mode == "ll422" and "dv_block" in state:
-                rollback["dv_block"] = state["dv_block"]
-            save(dict(previous, phase="recover"))
-            install(effective_banks(originals, rollback), initial)
-            save(previous)
-        else:
-            restore(state)
+    except Exception as orig_exc:
+        try:
+            if previous and "banks" in state:
+                rollback = dict(previous, profile=previous_mode)
+                if "dv_block" not in rollback and previous_mode == "ll422" and "dv_block" in state:
+                    rollback["dv_block"] = state["dv_block"]
+                save(dict(previous, phase="recover"))
+                install(effective_banks(originals, rollback), initial)
+                save(previous)
+            else:
+                restore(state)
+        except Exception as rb_exc:
+            failed_state = dict(previous or state, phase="recover", rollback_failed=True,
+                                error=str(orig_exc)[:180], rollback_error=str(rb_exc)[:180])
+            if "banks" in state and "banks" not in failed_state:
+                failed_state["banks"] = state["banks"]
+            try:
+                save(failed_state)
+            except OSError:
+                pass
+            print(f"DV_EDID rollback failed after {orig_exc!r}: {rb_exc!r}", file=sys.stderr, flush=True)
         raise
 
 

@@ -2121,7 +2121,7 @@ def foreground_output(lib,dpy,mapping,path):
         # Registration and TEST_ONLY checks precede the first grant. The
         # queue-ready marker may only be published after these have succeeded.
         first=ch.recv(8)
-        if first not in (b"\0",b"\1"): raise RuntimeError("Output pool rejected")
+        if len(first)!=1 or first[0]>=count: raise RuntimeError("Output pool rejected")
         original=mapping.fb[1]
         mapping.restore()
         def acquire():

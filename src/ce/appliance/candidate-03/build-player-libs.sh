@@ -29,7 +29,7 @@ fi
     -L "$pl/build/src" -lplacebo -Wl,-rpath,'$ORIGIN' -o "$work/chain.so"
 cd "$work"
 sha256sum -c <<'SUMS'
-f1fa24228707e77c54433680ba312eb9ef929d8c3a27ecbc4505f0b332618c97  display.so
+3554ab25f28db7e1c5961792ca00f685349ec85e35523f9bd02951ea1585f7b5  display.so
 ce426eed00d94faafdec7b9b973efd2fd8b26fca13b7f2d83a60edd9bcc6b419  nac-ll422-queue-tvin.so
 623ade11b641302b3f27eae8e8cd5aa3eef09b194685ad9d7d645fc08ed290af  chain.so
 SUMS

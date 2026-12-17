@@ -217,8 +217,195 @@ static int nac_apply_tx_color(int fd, uint32_t connector_id, const struct drm_mo
     return ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a);
 }
 
+static int nac_find_prop_id(int fd, uint32_t obj_id, uint32_t obj_type,
+                            const char *const *names, unsigned n_names,
+                            uint32_t *out_ids, uint64_t *out_vals)
+{
+    uint32_t ids[128] = {0};
+    uint64_t values[128] = {0};
+    struct drm_mode_obj_get_properties props = {
+        .obj_id = obj_id,
+        .obj_type = obj_type,
+        .count_props = 128,
+        .props_ptr = (uintptr_t)ids,
+        .prop_values_ptr = (uintptr_t)values
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) || props.count_props > 128)
+        return -1;
+    for (unsigned i = 0; i < props.count_props; ++i) {
+        struct drm_mode_get_property p = {.prop_id = ids[i]};
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &p))
+            return -1;
+        for (unsigned j = 0; j < n_names; ++j) {
+            if (!strcmp(names[j], p.name)) {
+                out_ids[j] = ids[i];
+                if (out_vals) out_vals[j] = values[i];
+            }
+        }
+    }
+    return 0;
+}
+
+static int nac_atomic_present_display(struct settings_surface *surface, int frac_want)
+{
+    int fd = surface->fd;
+    struct drm_set_client_cap cap_univ = {.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1};
+    struct drm_set_client_cap cap_atom = {.capability = DRM_CLIENT_CAP_ATOMIC, .value = 1};
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap_univ) ||
+        ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap_atom))
+        return -1;
+
+    static const char *const crtc_names[] = {"MODE_ID", "ACTIVE"};
+    uint32_t crtc_pids[2] = {0};
+    if (nac_find_prop_id(fd, surface->crtc.crtc_id, DRM_MODE_OBJECT_CRTC,
+                         crtc_names, 2, crtc_pids, NULL) ||
+        !crtc_pids[0] || !crtc_pids[1])
+        return -1;
+
+    static const char *const conn_names[] = {
+        "CRTC_ID", "FRAC_RATE_POLICY", "color_space", "color_depth", "color_force", "UPDATE"
+    };
+    uint32_t conn_pids[6] = {0};
+    if (nac_find_prop_id(fd, surface->connector, DRM_MODE_OBJECT_CONNECTOR,
+                         conn_names, 6, conn_pids, NULL) ||
+        !conn_pids[0] || !conn_pids[1])
+        return -1;
+
+    uint32_t plane_list[32] = {0};
+    struct drm_mode_get_plane_res pres = {
+        .count_planes = 32,
+        .plane_id_ptr = (uintptr_t)plane_list
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) ||
+        !pres.count_planes || pres.count_planes > 32)
+        return -1;
+
+    static const char *const plane_names[] = {
+        "type", "FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H",
+        "CRTC_X", "CRTC_Y", "CRTC_W", "CRTC_H", "alpha"
+    };
+    uint32_t primary_id = 0;
+    uint32_t primary_pids[12] = {0};
+    uint32_t clear_planes[8] = {0};
+    uint32_t clear_fb_pid[8] = {0};
+    uint32_t clear_crtc_pid[8] = {0};
+    unsigned n_clear = 0;
+
+    for (unsigned i = 0; i < pres.count_planes; ++i) {
+        struct drm_mode_get_plane pl = {.plane_id = plane_list[i]};
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl))
+            return -1;
+        uint32_t pids[12] = {0};
+        uint64_t pvals[12] = {0};
+        if (nac_find_prop_id(fd, plane_list[i], DRM_MODE_OBJECT_PLANE,
+                             plane_names, 12, pids, pvals))
+            return -1;
+        if (!primary_id && (pl.possible_crtcs & 1U) && pids[0] && pvals[0] == 1ULL) {
+            primary_id = plane_list[i];
+            memcpy(primary_pids, pids, sizeof(primary_pids));
+        } else if (pids[1] && pids[2] && pvals[2] == (uint64_t)surface->crtc.crtc_id && n_clear < 8) {
+            clear_planes[n_clear] = plane_list[i];
+            clear_fb_pid[n_clear] = pids[1];
+            clear_crtc_pid[n_clear] = pids[2];
+            n_clear++;
+        }
+    }
+    for (unsigned j = 1; j <= 10; ++j) {
+        if (!primary_id || !primary_pids[j])
+            return -1;
+    }
+
+    struct drm_mode_create_blob blob = {
+        .data = (uintptr_t)&surface->crtc.mode,
+        .length = sizeof(surface->crtc.mode)
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_CREATEPROPBLOB, &blob) || !blob.blob_id)
+        return -1;
+
+    int cs = -1, depth = -1;
+    int want_color = (nac_pick_tx_color(&surface->crtc.mode, &cs, &depth) == 0 &&
+                      conn_pids[2] && conn_pids[3]);
+
+    for (int try_color = want_color; try_color >= 0; --try_color) {
+        uint32_t objs[12] = {0};
+        uint32_t counts[12] = {0};
+        uint32_t prop_ids[48] = {0};
+        uint64_t prop_vals[48] = {0};
+        uint32_t n_objs = 0, n_props = 0;
+
+        objs[n_objs] = primary_id;
+        uint32_t p_start = n_props;
+        prop_ids[n_props] = primary_pids[1];  prop_vals[n_props++] = surface->crtc.fb_id;
+        prop_ids[n_props] = primary_pids[2];  prop_vals[n_props++] = surface->crtc.crtc_id;
+        prop_ids[n_props] = primary_pids[3];  prop_vals[n_props++] = 0;
+        prop_ids[n_props] = primary_pids[4];  prop_vals[n_props++] = 0;
+        prop_ids[n_props] = primary_pids[5];  prop_vals[n_props++] = ((uint64_t)surface->width) << 16;
+        prop_ids[n_props] = primary_pids[6];  prop_vals[n_props++] = ((uint64_t)surface->height) << 16;
+        prop_ids[n_props] = primary_pids[7];  prop_vals[n_props++] = 0;
+        prop_ids[n_props] = primary_pids[8];  prop_vals[n_props++] = 0;
+        prop_ids[n_props] = primary_pids[9];  prop_vals[n_props++] = surface->width;
+        prop_ids[n_props] = primary_pids[10]; prop_vals[n_props++] = surface->height;
+        if (primary_pids[11]) {
+            prop_ids[n_props] = primary_pids[11];
+            prop_vals[n_props++] = 65535ULL;
+        }
+        counts[n_objs++] = n_props - p_start;
+
+        for (unsigned k = 0; k < n_clear; ++k) {
+            objs[n_objs] = clear_planes[k];
+            prop_ids[n_props] = clear_fb_pid[k];   prop_vals[n_props++] = 0;
+            prop_ids[n_props] = clear_crtc_pid[k]; prop_vals[n_props++] = 0;
+            counts[n_objs++] = 2;
+        }
+
+        objs[n_objs] = surface->crtc.crtc_id;
+        prop_ids[n_props] = crtc_pids[0]; prop_vals[n_props++] = blob.blob_id;
+        prop_ids[n_props] = crtc_pids[1]; prop_vals[n_props++] = 1ULL;
+        counts[n_objs++] = 2;
+
+        objs[n_objs] = surface->connector;
+        uint32_t c_start = n_props;
+        prop_ids[n_props] = conn_pids[0]; prop_vals[n_props++] = surface->crtc.crtc_id;
+        prop_ids[n_props] = conn_pids[1]; prop_vals[n_props++] = (uint64_t)frac_want;
+        if (try_color) {
+            prop_ids[n_props] = conn_pids[2]; prop_vals[n_props++] = (uint64_t)cs;
+            prop_ids[n_props] = conn_pids[3]; prop_vals[n_props++] = (uint64_t)depth;
+            if (conn_pids[4]) { prop_ids[n_props] = conn_pids[4]; prop_vals[n_props++] = 1ULL; }
+            if (conn_pids[5]) { prop_ids[n_props] = conn_pids[5]; prop_vals[n_props++] = 1ULL; }
+        }
+        counts[n_objs++] = n_props - c_start;
+
+        struct drm_mode_atomic a = {
+            .count_objs = n_objs,
+            .objs_ptr = (uintptr_t)objs,
+            .count_props_ptr = (uintptr_t)counts,
+            .props_ptr = (uintptr_t)prop_ids,
+            .prop_values_ptr = (uintptr_t)prop_vals,
+            .flags = DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY
+        };
+        if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a) == 0) {
+            a.flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+            if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a) == 0) {
+                if (want_color && !try_color)
+                    return nac_apply_tx_color(fd, surface->connector, &surface->crtc.mode);
+                return 0;
+            }
+            break;
+        }
+    }
+
+    struct drm_mode_destroy_blob dblob = {.blob_id = blob.blob_id};
+    (void)ioctl(fd, DRM_IOCTL_MODE_DESTROYPROPBLOB, &dblob);
+    return -1;
+}
+
 int present_display(struct settings_surface *surface)
 {
+    int frac_want = -1;
+    if (nac_parse_env_int("NAC_FRAC_RATE_POLICY", 0, 1, &frac_want) == 0) {
+        if (nac_atomic_present_display(surface, frac_want) == 0)
+            return 0;
+    }
     if (ioctl(surface->fd, DRM_IOCTL_MODE_SETCRTC, &surface->crtc)) return -1;
     return nac_apply_tx_color(surface->fd, surface->connector, &surface->crtc.mode);
 }

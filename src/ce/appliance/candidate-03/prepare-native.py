@@ -110,6 +110,7 @@ for old,new in [
     ("if(elapsed>=duration)break;", "if(!appliance && elapsed>=duration)break;"),
     ("if(transitions>=V13D1_MAX_REARMS)", "if(!appliance && transitions>=V13D1_MAX_REARMS)"),
     ("if(transitions==V13D1_MAX_REARMS &&","if(!appliance && transitions==V13D1_MAX_REARMS &&"),
+    ("v13c1_init(&session,dfd);sleep_ms(400);","v13c1_init(&session,dfd);v13d1_wait_rearm_settle(appliance);"),
 ]:
     if s.count(old)!=1: raise ValueError(old)
     s=s.replace(old,new)
@@ -140,7 +141,18 @@ s=s.replace(anchor,'''        if(appliance && panel_pid>0 && s_panel_requested()
         }
 '''+anchor)
 anchor="static int v13c1_start("
-s=s.replace(anchor,'''static int s_panel_requested(void){
+s=s.replace(anchor,'''static void v13d1_wait_rearm_settle(int for_appliance){
+    if(!for_appliance){sleep_ms(400);return;}
+    int streak=0;
+    for(int step=0;step<20 && !stop_requested;step++){
+        rx_info probe={0};
+        if(read_rx_info(&probe,false)==0 && v13d1_rx_phy_ready()){
+            if(++streak>=2)return;
+        }else streak=0;
+        sleep_ms(20);
+    }
+}
+static int s_panel_requested(void){
     const char *path=getenv("NIGHT_ARC_PANEL_STATE");
     return path && access(path,F_OK)==0;
 }

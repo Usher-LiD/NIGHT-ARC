@@ -10,6 +10,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +43,15 @@ def flip_trace(path):
             sink.write(memory.getvalue())
 
 
+def _parse_vinfo_hz(info_text):
+    kv = dict(line.split(":", 1) for line in info_text.splitlines() if ":" in line)
+    num = kv.get("sync_duration_num", "").strip()
+    den = kv.get("sync_duration_den", "").strip()
+    if num.isdecimal() and den.isdecimal() and int(den) > 0:
+        return int(num) / int(den)
+    return None
+
+
 def fractional_timing(fd, directory, *, fractional=True, nominal=24):
     """Change the attached HDMI connector and its active CRTC in one commit."""
     fcntl.ioctl(fd,0x4010640d,struct.pack('=QQ',3,1))
@@ -55,6 +65,13 @@ def fractional_timing(fd, directory, *, fractional=True, nominal=24):
     old=policy.read_text().strip()
     if old not in ('0','1') or original not in (0,1) or not blob:
         raise RuntimeError('Unexpected initial HDMI timing state')
+    want=int(fractional)
+    target=nominal*1000/1001 if fractional else float(nominal)
+    vinfo_path=Path('/sys/class/display/vinfo')
+    out_file=Path(directory)/'fractional-vinfo'
+    stop_event=threading.Event()
+    audit_thread=None
+    applied_change=False
     def apply(value):
         objects=array.array('I',[connector,crtc])
         counts=array.array('I',[1,1])
@@ -64,27 +81,74 @@ def fractional_timing(fd, directory, *, fractional=True, nominal=24):
             arg=struct.pack('=II6Q',flags,2,objects.buffer_info()[0],counts.buffer_info()[0],
                             ids.buffer_info()[0],values.buffer_info()[0],0,0)
             fcntl.ioctl(fd,0xc03864bc,arg)
+    def write_vinfo_snapshot(header, info_text):
+        tmp=out_file.with_suffix('.tmp')
+        tmp.write_text(f'{header}\n{info_text}')
+        tmp.replace(out_file)
+    def edge(after):
+        _,seq,sec,usec=query(fd,0x3a,'=IIqq',1,after,0,0)
+        return seq,sec*1000000+usec
+    def measure_vblanks(*, strict=False):
+        a,t=edge(2)
+        b,u=a,t
+        for _ in range(11):
+            if stop_event.is_set():
+                return
+            b,u=edge(2)
+        if u<=t:
+            if strict:
+                raise RuntimeError('Invalid vblank timestamp interval')
+            return
+        hz=((b-a)&0xffffffff)*1000000/(u-t)
+        info=vinfo_path.read_text()
+        write_vinfo_snapshot(f'DRM measured Hz: {hz:.6f}',info)
+        if abs(hz-target)>.008:
+            if strict:
+                raise RuntimeError(f'Expected {target:.6f} Hz output, measured {hz:.6f} Hz')
+            print(f'NIGHT_ARC_FRAC_WARN expected={target:.6f} measured={hz:.6f}',flush=True)
+            return
+        print('NIGHT_ARC_FRAC',hz,flush=True)
     def revert():
+        stop_event.set()
+        if audit_thread is not None:
+            audit_thread.join(timeout=1.0)
+        if not applied_change:
+            return
         try:
             policy.write_text(str(original))
             apply(original)
         finally:
             policy.write_text(old)
     try:
-        policy.write_text(str(int(fractional)))
-        apply(int(fractional))
-        def edge(after):
-            _,seq,sec,usec=query(fd,0x3a,'=IIqq',1,after,0,0)
-            return seq,sec*1000000+usec
-        a,t=edge(2)
-        b,u=edge(24)
-        hz=((b-a)&0xffffffff)*1000000/(u-t)
-        info=Path('/sys/class/display/vinfo').read_text()
-        (directory/'fractional-vinfo').write_text(f'DRM measured Hz: {hz:.6f}\n'+info)
-        target=nominal*1000/1001 if fractional else nominal
-        if abs(hz-target)>.008:
-            raise RuntimeError(f'Expected {target:.6f} Hz output, measured {hz:.6f} Hz')
-        print('NIGHT_ARC_FRAC',hz,flush=True)
+        info=vinfo_path.read_text()
+        vinfo_hz=_parse_vinfo_hz(info)
+        if original==want and old==str(want) and vinfo_hz is not None and abs(vinfo_hz-target)<=.008:
+            applied_change=False
+        else:
+            applied_change=True
+            policy.write_text(str(want))
+            apply(want)
+            for _ in range(5):
+                info=vinfo_path.read_text()
+                vinfo_hz=_parse_vinfo_hz(info)
+                if vinfo_hz is not None and abs(vinfo_hz-target)<=.008:
+                    break
+                time.sleep(.01)
+        initial_hz=vinfo_hz if (vinfo_hz is not None and abs(vinfo_hz-target)<=.008) else target
+        write_vinfo_snapshot(f'DRM target Hz: {initial_hz:.6f}',info)
+        sync_audit=(os.environ.get('NIGHT_ARC_FRAC_TRIAL')=='1'
+                    or os.environ.get('NIGHT_ARC_SYNC_FRAC_AUDIT')=='1')
+        if sync_audit:
+            measure_vblanks(strict=True)
+        else:
+            def _bg():
+                try:
+                    measure_vblanks(strict=False)
+                except OSError as exc:
+                    if not stop_event.is_set():
+                        print(f'NIGHT_ARC_FRAC_WARN audit_io={exc}',flush=True)
+            audit_thread=threading.Thread(target=_bg,name='nac-frac-audit',daemon=True)
+            audit_thread.start()
     except BaseException:
         revert()
         raise
@@ -147,7 +211,7 @@ def wait_output(eotf, enabled, wire_primaries=None, out_w=None, out_h=None, hz_t
         matches=vic_matches_output(tx.get("VIC",""),out_w,out_h,hz_tag) and valid
         streak=streak+1 if matches else 0
         if streak>=3: return
-        time.sleep(.04)
+        time.sleep(.02)
     raise RuntimeError(f"{out_w}x{out_h}p{hz_tag or 24} {eotf} output did not stabilize")
 
 def prepare_sdr(enabled, get_wire=None, out_w=None, out_h=None, hz_tag=None):
@@ -349,13 +413,13 @@ def serve(drm_fd,menu_fb,path):
                     try:
                         if os.environ.get('NIGHT_ARC_FRAC_TRIAL')=='1':
                             rates=[]
-                            for _ in range(9):
+                            for _ in range(5):
                                 sample=fields("/sys/class/hdmirx/hdmirx0/info").get("Frame Rate","")
                                 if sample.isdecimal(): rates.append(int(sample))
-                                time.sleep(.04)
+                                time.sleep(.02)
                             median_rate=sorted(rates)[len(rates)//2] if rates else 0
                             frac_target=round(hz_tag*1000/1001*100)
-                            if len(rates)<5 or not (frac_target-5<=median_rate<=frac_target+3):
+                            if len(rates)<3 or not (frac_target-5<=median_rate<=frac_target+3):
                                 print("NIGHT_ARC_FRAC_RX",rates,flush=True)
                                 raise ValueError('Expected fractional input')
                             revert=fractional_timing(drm_fd,Path(os.environ["NIGHT_ARC_READER_READY"]).parent,nominal=hz_tag)
@@ -436,7 +500,10 @@ def serve(drm_fd,menu_fb,path):
                                     if "UPDATE" in old:
                                         old["UPDATE"]=1
                                     saved_connector=None
-                                    commit_connector_properties(drm_fd,old,connector_id=HDMI_CONNECTOR_ID,allow_modeset=True,test_only=True)
+                                    try:
+                                        commit_connector_properties(drm_fd,old,connector_id=HDMI_CONNECTOR_ID,allow_modeset=True,test_only=True)
+                                    except OSError as exc:
+                                        print(f"NIGHT_ARC_RESTORE_CONNECTOR_WARN {exc}",flush=True)
                             route.unlink(missing_ok=True)
                             requested_ns=None
                             stable=0

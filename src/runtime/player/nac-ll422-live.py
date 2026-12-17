@@ -59,11 +59,11 @@ def stable_format(call, fd):
     until = time.monotonic() + 12
     while time.monotonic() < until:
         fmt = call("format", fd) if chart_signal() else 0
-        if fmt and fmt == previous and time.monotonic() - first >= .35:
+        if fmt and fmt == previous and time.monotonic() - first >= .18:
             return fmt
         if fmt != previous:
             previous, first = fmt, time.monotonic()
-        time.sleep(.12)
+        time.sleep(.04)
     raise RuntimeError("no stable unprotected 4K24 LLDV 422 chart")
 
 

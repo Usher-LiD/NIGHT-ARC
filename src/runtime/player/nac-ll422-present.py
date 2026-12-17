@@ -42,14 +42,14 @@ def film_timing():
         rx = fields(live["RX"] / "info")
         if mapping_timing_422(rx) and rx.get("Dolby Vision") == "1":
             samples.append(int(rx["Frame Rate"]))
-            if len(samples) == 5:
-                rate = sorted(samples)[2] / 100
+            if len(samples) == 3:
+                rate = sorted(samples)[1] / 100
                 nominal = round(rate)
                 fractional = abs(rate - nominal * 1000 / 1001) < abs(rate - nominal)
                 return int(rx["Hactive"]), int(rx["Vactive"]), nominal, fractional
         else:
             samples.clear()
-        time.sleep(.025)
+        time.sleep(.015)
     raise RuntimeError("LLDV 4:2:2 film timing did not lock before display setup")
 
 
@@ -72,11 +72,39 @@ def display(targets, directory, info):
             out_w,out_h = width,height
     if (out_w,out_h)!=(width,height) and args.wire12:
         raise ValueError("12-bit carrier output cannot scale across mismatched CRTC dimensions")
-    fd = lib.nac_open_film_panel(out_w,out_h,refresh,C.byref(primary),geometry,C.byref(offset))
-    if fd < 0:
-        error = C.get_errno()
-        raise OSError(error, f"{out_w}x{out_h}p{refresh} DRM primary: {os.strerror(error)}")
+    frac_policy_path = Path("/sys/class/amhdmitx/amhdmitx0/frac_rate_policy")
+    saved_frac_policy = None
+    want_frac = str(int(fractional))
+    prev_frac_env = os.environ.get("NAC_FRAC_RATE_POLICY")
+    os.environ["NAC_FRAC_RATE_POLICY"] = want_frac
+    try:
+        if frac_policy_path.exists():
+            cur_frac = frac_policy_path.read_text().strip()
+            if cur_frac in ("0", "1") and cur_frac != want_frac:
+                saved_frac_policy = cur_frac
+                frac_policy_path.write_text(want_frac)
+        fd = lib.nac_open_film_panel(out_w,out_h,refresh,C.byref(primary),geometry,C.byref(offset))
+        if fd < 0:
+            error = C.get_errno()
+            if saved_frac_policy is not None:
+                try:
+                    frac_policy_path.write_text(saved_frac_policy)
+                except OSError:
+                    pass
+            raise OSError(error, f"{out_w}x{out_h}p{refresh} DRM primary: {os.strerror(error)}")
+    finally:
+        if prev_frac_env is None:
+            os.environ.pop("NAC_FRAC_RATE_POLICY", None)
+        else:
+            os.environ["NAC_FRAC_RATE_POLICY"] = prev_frac_env
     with ExitStack() as stack:
+        if saved_frac_policy is not None:
+            def _restore_frac_sysfs():
+                try:
+                    frac_policy_path.write_text(saved_frac_policy)
+                except OSError:
+                    pass
+            stack.callback(_restore_frac_sysfs)
         stack.callback(os.close, fd)
         stack.callback(fractional_timing(fd, directory, fractional=fractional, nominal=refresh))
         fbs = register_output_pool(fd, tuple(t[1] for t in targets), MOD, width=width, height=height)
@@ -508,9 +536,12 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             route = endpoint.with_suffix(".route")
             report.update(delivered=0, presented=0, toggles=0)
             mapped = False
+            active_reassert_carrier = None
             def on_gamut_wire_change(wire):
                 if mapped:
                     switch(True, gamut=1 if wire=="bt709" else 2)
+                    if active_reassert_carrier is not None:
+                        active_reassert_carrier()
             m.on_wire_primaries_change = on_gamut_wire_change
             output_route=ExitStack()
             pending_audit=None
@@ -598,16 +629,29 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                 report["retired_claim"]={"reason":reason,"elapsed_ms":round(1000*(time.monotonic()-start),3)}
                 return reason is not None
             def show_native():
-                nonlocal last_status
-                queue.wait(drm, 1)
-                queue.detach()
-                queue.wait(drm, 1)
-                output_route.close()
-                switch(False)
-                route.unlink(missing_ok=True)
-                last_status = None
+                nonlocal last_status, active_reassert_carrier
+                active_reassert_carrier = None
+                try:
+                    try:
+                        queue.wait(drm, 1)
+                    except TimeoutError:
+                        pass
+                    queue.detach()
+                    try:
+                        queue.wait(drm, 1)
+                    except TimeoutError:
+                        pass
+                finally:
+                    try:
+                        output_route.close()
+                    finally:
+                        try:
+                            switch(False)
+                        finally:
+                            route.unlink(missing_ok=True)
+                            last_status = None
             def prepare_startup(first_slot,first_row,setup=None):
-                nonlocal prefetched
+                nonlocal prefetched, active_reassert_carrier
                 buffered=[(first_slot,first_row)]
                 startup_slots.add(first_slot)
                 try:
@@ -644,6 +688,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                     buffered.pop(0)
                     queue.wait(drm,1)
                     verify()
+                    active_reassert_carrier=getattr(verify,"reassert_carrier",None)
                     result=buffered.copy()
                     buffered.clear()
                     return result
@@ -757,8 +802,9 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                                     break
                                 continue
                         elif not mapped and args.wire12:
-                            first_carrier_flip(output_route,transport(drm,live_switch,report["transport12"],live_wire,out_w=OUT_W,out_h=OUT_H,hz_tag=HZ_TAG),
-                                               queue,drm,out)
+                            verify=first_carrier_flip(output_route,transport(drm,live_switch,report["transport12"],live_wire,out_w=OUT_W,out_h=OUT_H,hz_tag=HZ_TAG),
+                                                      queue,drm,out)
+                            active_reassert_carrier=getattr(verify,"reassert_carrier",None)
                         else:
                             if not mapped:
                                 if os.environ.get("NAC_LL422_OUTPUT_DEPTH") in ("8","10"):

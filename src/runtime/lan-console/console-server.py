@@ -8,14 +8,26 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import dv_edid
+import importlib
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT.parent) not in sys.path and (ROOT.parent / "dv_edid.py").is_file():
+    sys.path.insert(0, str(ROOT.parent))
+import dv_edid
+
 PORT = 80
-LOCK = threading.Lock()
+STATE_LOCK = threading.Lock()
+LOCK = STATE_LOCK
+EDID_LOCK = threading.Lock()
+BT_LOCK = threading.Lock()
+USAGE_LOCK = threading.Lock()
 DOWNLOAD = threading.Lock()
 HDMI_RESET = threading.Lock()
 HANDSHAKE_PENDING = Path("/run/nac-hdmi-handshake.pending")
+EDID_ACTIONS = frozenset(("dv-edid-test", "hdr10", "hdr10plus", "restore-edid",
+                          "cec-lipsync", "bluray-1080p-hdr-compat"))
+BT_ACTIONS = frozenset(("scan-bt", "bt-info", "pair", "connect-bt",
+                        "disconnect-bt", "remove-bt", "bluetooth"))
 SESSION_KEYS = ("NIGHT_ARC_PRESENT_SOCKET", "NIGHT_ARC_MANUAL_TRIAL",
                 "NIGHT_ARC_FILM_ENTRY", "NIGHT_ARC_OSD_MAP_START", "NIGHT_ARC_SELECT_FILM",
                 "NIGHT_ARC_LL422_PLAYBACK","NIGHT_ARC_ATTACHED_PLANE")
@@ -51,17 +63,29 @@ def script_path(process, name):
         pass
 
 
-def session():
+def _overlay_rank(proc):
+    try:
+        args = [a for a in (proc / "cmdline").read_bytes().split(b"\0") if a]
+        is_waiting = b"--waiting" in args
+        stat_bytes = (proc / "stat").read_bytes()
+        starttime = int(stat_bytes.rsplit(b")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return (0, -1, int(proc.name) if proc.name.isdecimal() else 0)
+    return (0 if is_waiting else 1, starttime, int(proc.name) if proc.name.isdecimal() else 0)
+
+
+def session(proc_root=Path("/proc")):
     # The overlay inherits the current movie socket and readiness flags.
     # Re-read on each snapshot, since entering/leaving a film replaces it.
     overlays = []
-    for proc in Path("/proc").glob("[0-9]*"):
+    for proc in proc_root.glob("[0-9]*"):
         if script_path(proc, "overlay.py") == RELEASE:
             try:
-                overlays.append(dict(s.split(b"=",1) for s in (proc/"environ").read_bytes().split(b"\0") if b"=" in s))
+                env_map = dict(s.split(b"=",1) for s in (proc/"environ").read_bytes().split(b"\0") if b"=" in s)
+                overlays.append((_overlay_rank(proc), env_map))
             except OSError:
                 pass
-    env = overlays[0] if len(overlays)==1 else {}
+    env = max(overlays, key=lambda item: item[0])[1] if overlays else {}
     for k in SESSION_KEYS:
         if k.encode() in env:
             os.environ[k]=os.fsdecode(env[k.encode()])
@@ -71,7 +95,7 @@ def session():
                 os.environ[k]="-1 "+os.environ[k].partition(" ")[2]
         else:
             os.environ.pop(k,None)
-    return len(overlays)==1
+    return bool(overlays)
 
 
 def active_release():
@@ -86,6 +110,16 @@ def active_release():
 _manual_edid_cache=(None,0,"unknown")
 
 
+def current_busy():
+    if HDMI_RESET.locked():
+        return "rehandshake"
+    if EDID_LOCK.locked():
+        return "edid"
+    if BT_LOCK.locked():
+        return "bt"
+    return None
+
+
 def follow_display():
     """Reconcile on service start and after a stable display hotplug, even without a browser."""
     last = applied = None
@@ -93,7 +127,7 @@ def follow_display():
         try:
             sink = backend.downstream_edid()
             if sink == last and (sink != applied or HANDSHAKE_PENDING.exists()):
-                with LOCK:
+                with EDID_LOCK:
                     if backend.downstream_edid() == sink:
                         if HANDSHAKE_PENDING.exists():
                             notify_player(sink)
@@ -125,17 +159,20 @@ def edid_test_status():
     if hasattr(backend,"bluray_1080p_hdr_compat_enabled"):
         test["bluray1080pHdrCompat"]=backend.bluray_1080p_hdr_compat_enabled()
     if test["phase"]=="off":
-        try:
-            sink=backend.downstream_edid()
-            key=(sink,dv_edid.selector())
-            now=time.monotonic()
-            if key!=_manual_edid_cache[0] or now>=_manual_edid_cache[1]:
-                availability=dv_edid.manual_capability(sink,dv_edid.snapshot())
-                _manual_edid_cache=(key,now+30,availability)
+        if EDID_LOCK.locked():
             test["manual422"]=_manual_edid_cache[2]
-        except (OSError,ValueError):
-            _manual_edid_cache=(None,0,"unknown")
-            test["manual422"]="unknown"
+        else:
+            try:
+                sink=backend.downstream_edid()
+                key=(sink,dv_edid.selector())
+                now=time.monotonic()
+                if key!=_manual_edid_cache[0] or now>=_manual_edid_cache[1]:
+                    availability=dv_edid.manual_capability(sink,dv_edid.snapshot())
+                    _manual_edid_cache=(key,now+30,availability)
+                test["manual422"]=_manual_edid_cache[2]
+            except (OSError,ValueError):
+                _manual_edid_cache=(None,0,"unknown")
+                test["manual422"]="unknown"
     if test["phase"]!="on":
         return test
     rx=backend.locked_input()
@@ -180,12 +217,14 @@ def snapshot():
     except (OSError,ValueError):
         screen,values=None,{}
     test=edid_test_status()
-    return dict(language=ui_language.language(), diagnosticsRecording=field_log.recording(), usage=resources.sample(), lan=ui_status.network_status(), signal=signal, edid=edid, route=route, ready=attached and backend.mapping_available(),
+    with USAGE_LOCK:
+        usage_sample=resources.sample()
+    return dict(language=ui_language.language(), diagnosticsRecording=field_log.recording(), usage=usage_sample, lan=ui_status.network_status(), signal=signal, edid=edid, route=route, ready=attached and backend.mapping_available(),
                 panelVisible=ui_status.panel_visible(), cecLipSync=backend.cec_lipsync_enabled(),
                 cecLipSyncStatus=backend.cec_lipsync_status(),
                 lipsyncDelay=backend.lipsync_delay_summary(),
                 bluray1080pHdrCompat=backend.bluray_1080p_hdr_compat_enabled(),
-                dvEdidTest=test["phase"], dvEdid=test,
+                dvEdidTest=test["phase"], dvEdid=test, busy=current_busy(),
                 requested=backend.mapping_requested(), screen=screen.name if screen else None,
                 values=values, options=OPTIONS, curveKey=curve_key, release=RELEASE.name)
 
@@ -386,7 +425,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not HDMI_RESET.acquire(blocking=False):
                         return self.reply(409,{"error":"HDMI 正在重新握手"})
                     try:
-                        with LOCK:
+                        with EDID_LOCK:
                             field_log.write("hdmi_rehandshake", {"stage":"requested"})
                             try:
                                 result=rehandshake()
@@ -399,16 +438,32 @@ class Handler(BaseHTTPRequestHandler):
                         HDMI_RESET.release()
             elif self.path not in ("/api/state","/api/system","/api/dv-edid","/api/usage"):
                 return self.reply(404,{"error":"无此页面"})
-            with LOCK:
-                if method=="GET" and self.path=="/api/usage":
+            if method=="GET" and self.path=="/api/usage":
+                with USAGE_LOCK:
                     result=resources.sample()
-                elif method=="GET" and self.path=="/api/dv-edid":
+            elif method=="GET" and self.path=="/api/dv-edid":
+                with STATE_LOCK:
                     result=edid_test_status()
-                elif method=="POST" and data.get("action") in ("dv-edid-test","hdr10","hdr10plus","restore-edid","bluray-1080p-hdr-compat"):
-                    result=apply(data)
-                else:
+            elif method=="GET" and self.path=="/api/state":
+                with STATE_LOCK:
                     active_release()
-                    result=apply(data) if method=="POST" else snapshot() if self.path=="/api/state" else system_info()
+                    result=snapshot()
+            elif method=="GET" and self.path=="/api/system":
+                active_release()
+                result=system_info()
+            elif method=="POST" and data.get("action") in EDID_ACTIONS:
+                with EDID_LOCK:
+                    if data.get("action")=="cec-lipsync":
+                        active_release()
+                    result=apply(data)
+            elif method=="POST" and data.get("action") in BT_ACTIONS:
+                with BT_LOCK:
+                    active_release()
+                    result=apply(data)
+            else:
+                with STATE_LOCK:
+                    active_release()
+                    result=apply(data)
             self.reply(200,result)
         except (BrokenPipeError,ConnectionResetError): pass
         except (ValueError,TypeError) as exc: self.reply(400,{"error":str(exc)})
@@ -423,6 +478,9 @@ if __name__=="__main__":
     RELEASE=foreground()
     if not RELEASE: sys.exit("Waiting for NIGHT ARC foreground")
     sys.path.insert(0,str(RELEASE))
+    if Path(getattr(dv_edid,"__file__","")).resolve().parent != RELEASE.resolve():
+        sys.modules.pop("dv_edid",None)
+        dv_edid = importlib.import_module("dv_edid")
     import backend, settings, ui_language, ui_status, field_log
     resources=ui_status.ResourceUsage(interval=1)
     resources.sample()
