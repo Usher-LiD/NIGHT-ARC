@@ -8,6 +8,8 @@ NIGHT ARC turns the HDMI input of a third-generation Amazon Fire TV Cube (gazell
 
 **Full USB Image Download (Candidate-07).** With permission from the CoreELEC team, download **`NIGHT-ARC-Candidate-07-full.zip`** directly from the [Candidate-07 release page](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-07), extract `NAC-20261217-Candidate-07.img` ([SHA-256](checksums/NAC-20261217-Candidate-07.img.sha256)), and flash it to a spare USB drive with [Rufus](https://rufus.ie/). The verified `/flash/dovi.ko` module is pre-installed in this full image.
 
+> **Important Limitation — HDCP Not Supported:** NIGHT ARC's HDMI IN does **not** support HDCP-encrypted HDMI signals. Upstream devices, streaming apps, or operating systems that enforce mandatory HDCP output (such as Apple TV, commercial streaming sticks, Android TV OS enforcing HDCP 1.4/2.2, or encrypted commercial Blu-ray discs) **cannot be used** with NIGHT ARC and will stay black or blink periodically during HDCP re-authentication. Use unencrypted HDMI sources only (such as CoreELEC, HTPCs, or local media players outputting non-HDCP HDMI).
+
 ## What's New: Candidate-03 → Candidate-07
 
 - **Ready-to-flash full USB image ZIP:** Direct Rufus `.img` archive with `/flash/dovi.ko` included (display EDID test fixtures serial-sanitized).
@@ -40,6 +42,6 @@ NIGHT ARC turns the HDMI input of a third-generation Amazon Fire TV Cube (gazell
 
 ## Feedback & Contributions
 
-Reports from Blu-ray players, Zidoo, Apple TV, Homatics/CoreELEC boxes, and Epson/Sony/JVC/DLP projectors are very welcome. When reporting an issue, mark the incident in the web console, export the diagnostic ZIP (reviewing network/device identifiers before posting publicly), and open a [GitHub Issue](https://github.com/Usher-LiD/NIGHT-ARC/issues) or email [dingli90@hotmail.com](mailto:dingli90@hotmail.com).
+Reports from non-HDCP local media players (CoreELEC boxes, Zidoo, HTPCs, unencrypted test/home sources) and Epson/Sony/JVC/DLP projectors—especially native `1080p`, `2K (2560×1440)`, and legacy `BT.709` displays—are very welcome. When reporting an issue, mark the incident in the web console, export the diagnostic ZIP (reviewing network/device identifiers before posting publicly), and open a [GitHub Issue](https://github.com/Usher-LiD/NIGHT-ARC/issues) or email [dingli90@hotmail.com](mailto:dingli90@hotmail.com).
 
 Maintainer: Usher-LiD · dingli90@hotmail.com

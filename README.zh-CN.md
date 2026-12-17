@@ -8,6 +8,8 @@ NIGHT ARC 将第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入改造为�
 
 **完整刷机镜像下载（Candidate-07）**　经 CoreELEC 团队同意，现已在 [Candidate-07 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-07) 直接提供完整刷机包 **`NIGHT-ARC-Candidate-07-full.zip`**。解压得到 `NAC-20261217-Candidate-07.img`（[SHA-256 校验值](checksums/NAC-20261217-Candidate-07.img.sha256)），使用 [Rufus](https://rufus.ie/zh/) 直接写入备用 U 盘即可启动（启动分区已内置匹配版本的 `/flash/dovi.ko`，无需刷盘后手动拷文件）。
 
+> **重要限制说明 —— 不支持 HDCP 加密信号（无法适用）**：NIGHT ARC 的 HDMI IN **不支持 HDCP 加密信号**。任何强制开启 HDCP 输出的前端设备或系统（例如 Apple TV、各类商业流媒体盒子/棒、强制开启 HDCP 1.4/2.2 的原生 Android TV 系统、以及播放加密正版碟片的商业蓝光机）**均无法适用**，接入后会出现黑屏无信号或每隔约 7～8 秒因 HDCP 握手重试导致周期性黑屏闪烁。请仅使用不带 HDCP 加密的本地播放源（如 CoreELEC 播放器、HTPC 或输出非加密信号的本地硬盘播放器）。
+
 ## Candidate-03 → Candidate-07 主要更新
 
 - **开箱即刷完整镜像包**：直接提供内置 `/flash/dovi.ko` 的完整 Rufus `.img` 压缩包（已抹零脱敏开发测试用 EDID 样本序列号）。
@@ -36,10 +38,10 @@ NIGHT ARC 将第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入改造为�
 2. 从 [Candidate-07 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-07) 下载 `NIGHT-ARC-Candidate-07-full.zip`，核对解压后 `NAC-20261217-Candidate-07.img` 的 [SHA-256](checksums/NAC-20261217-Candidate-07.img.sha256)，用 [Rufus](https://rufus.ie/zh/) 写入备用 U 盘（写入会清空所选 U 盘，请仔细核对盘符）。
 3. 推荐接线：**播放器 → AV 功放 → Cube HDMI IN；Cube HDMI OUT → 投影或电视**。开机后在同一局域网浏览器直接访问 OSD 显示的 IPv4 地址（HTTP 默认 80 端口，无访问码）。
 4. 播放 24p HDR10、HDR10+ 或 LLDV 影片，在「画面处理」开启「逐帧映射」，按实际幕面填入峰值亮度、黑位亮度并选择映射曲线与目标色域（默认「跟随显示设备」即可自动匹配 BT.2020 / P3 / BT.709）。
-5. 初次使用建议保持手动 EDID 注入关闭；仅在前端播放器需要强制声明 LLDV / HDR10 / HDR10+ 时再按需开启。注意：若使用原生 Android TV 盒子遇到周期性黑屏闪烁，通常是安卓系统强制开启 HDCP 所致，建议切换至 CoreELEC 系统或配合无损 HDCP 脱敏分路器使用。
+5. 初次使用建议保持手动 EDID 注入关闭；仅在前端播放器需要强制声明 LLDV / HDR10 / HDR10+ 时再按需开启。注意：NIGHT ARC 不支持任何带 HDCP 加密的输入信号，若双系统盒子在原生 Android TV 下出现周期性黑屏闪烁（安卓系统强制开启 HDCP），请切换至 CoreELEC 系统使用。
 
 ## 邀请实测与反馈
 
-欢迎使用蓝光机、芝杜、CoreELEC 盒子及爱普生／索尼／JVC／DLP 投影或杜比电视的朋友反馈实测情况。遇到异常时可先在网页控制台点击标记并导出诊断 ZIP（公开发帖前请留意检查日志中的局域网/设备标识），通过 [GitHub Issues](https://github.com/Usher-LiD/NIGHT-ARC/issues)、Pull Request 或邮件 [dingli90@hotmail.com](mailto:dingli90@hotmail.com) 交流。
+欢迎使用 CoreELEC 盒子、芝杜、HTPC 等非 HDCP 播放源，以及爱普生／索尼／JVC／DLP 投影（尤其是 `1080p`、`2K 2560×1440` 或老款 `BT.709` 显示设备）与杜比电视的朋友反馈实测情况。遇到异常时可先在网页控制台点击标记并导出诊断 ZIP（公开发帖前请留意检查日志中的局域网/设备标识），通过 [GitHub Issues](https://github.com/Usher-LiD/NIGHT-ARC/issues)、Pull Request 或邮件 [dingli90@hotmail.com](mailto:dingli90@hotmail.com) 交流。
 
 维护者：Usher-LiD
