@@ -14,10 +14,10 @@ def test_panel(stack,m,api,upload=False,skip_cleared=False,cached=False):
     # An odd left edge exercises pairs straddling video and panel. The
     # rectangle matches the foreground panel at the active output resolution.
     scale=2 if W>=3840 else 1
-    w,h=1440*scale,324*scale
+    w,h=1632*scale,528*scale
     x=min(48*scale,max(0,W-720*scale))-1
     y=H-h-48*scale
-    usage_row=586 if h==648 else 256*scale
+    usage_row=452*scale
     palette=np.array([[0,0,0,0],[13,25,38,160],[69,103,119,215],[231,240,251,255]],np.uint8)
     yy,xx=np.ogrid[:h,:w]
     rgba=np.ascontiguousarray(palette[(xx//17 + yy//29 + ((yy%29)==0))%4])

@@ -384,12 +384,24 @@ class FormatNegotiationTests(unittest.TestCase):
                     return orig_path(tmp)
                 return orig_path(*args)
 
+            class _DummyProc:
+                def __init__(self, rc=0):
+                    self._rc = rc
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_a):
+                    return False
+                def wait(self, timeout=None):
+                    return self._rc
+                def terminate(self):
+                    pass
+
             run_cmds = []
             with patch.object(backend, "CONFIG_DIR", cfg), \
                  patch.object(backend, "downstream_edid", return_value=s5), \
                  patch.object(foreground, "Path", side_effect=patched_path), \
                  patch("nac_output_format.read_dc_cap", return_value="rgb,8bit\n"), \
-                 patch.object(foreground.subprocess, "run", side_effect=lambda cmd, **kw: run_cmds.append(cmd) or type("R", (), {"returncode": 0})()):
+                 patch.object(foreground.subprocess, "Popen", side_effect=lambda cmd, **kw: run_cmds.append(cmd) or _DummyProc(0)):
                 self.assertEqual(foreground.run_film(), 0)
             args_s5 = run_cmds[0]
             self.assertIn("--setenv=NAC_SINK_SDR_ONLY=1", args_s5)
@@ -402,7 +414,7 @@ class FormatNegotiationTests(unittest.TestCase):
                  patch.object(backend, "downstream_edid", return_value=s7), \
                  patch.object(foreground, "Path", side_effect=patched_path), \
                  patch("nac_output_format.read_dc_cap", return_value="rgb,10bit\nrgb,8bit\n"), \
-                 patch.object(foreground.subprocess, "run", side_effect=lambda cmd, **kw: run_cmds.append(cmd) or type("R", (), {"returncode": 0})()):
+                 patch.object(foreground.subprocess, "Popen", side_effect=lambda cmd, **kw: run_cmds.append(cmd) or _DummyProc(0)):
                 self.assertEqual(foreground.run_film(), 0)
             args_s7 = run_cmds[0]
             self.assertFalse(any(a.startswith("--setenv=NAC_SINK_SDR_ONLY=") for a in args_s7))
@@ -421,7 +433,7 @@ class FormatNegotiationTests(unittest.TestCase):
                  patch.object(foreground, "Path", side_effect=patched_path), \
                  patch.object(foreground.tempfile, "TemporaryDirectory", side_effect=lambda **kw: orig_tempdir(dir=tmp)), \
                  patch("nac_output_format.read_dc_cap", return_value=dc1), \
-                 patch.object(foreground.subprocess, "run", side_effect=lambda cmd, **kw: ll_envs.append(kw["env"]) or type("R", (), {"returncode": 0})()):
+                 patch.object(foreground.subprocess, "Popen", side_effect=lambda cmd, **kw: ll_envs.append(kw["env"]) or _DummyProc(0)):
                 self.assertEqual(foreground.run_ll422(orig_path(tmp) / "player.py"), 0)
             self.assertEqual((ll_envs[0]["NAC_LL422_WIRE12"], ll_envs[0]["NAC_LL422_OUTPUT_DEPTH"],
                               ll_envs[0]["NAC_TX_COLORSPACE"], ll_envs[0]["NAC_TX_COLORDEPTH"]), ("1", "12", "1", "12"))
@@ -432,7 +444,7 @@ class FormatNegotiationTests(unittest.TestCase):
                  patch.object(foreground, "Path", side_effect=patched_path), \
                  patch.object(foreground.tempfile, "TemporaryDirectory", side_effect=lambda **kw: orig_tempdir(dir=tmp)), \
                  patch("nac_output_format.read_dc_cap", return_value=dc2), \
-                 patch.object(foreground.subprocess, "run", side_effect=lambda cmd, **kw: ll_envs.append(kw["env"]) or type("R", (), {"returncode": 0})()):
+                 patch.object(foreground.subprocess, "Popen", side_effect=lambda cmd, **kw: ll_envs.append(kw["env"]) or _DummyProc(0)):
                 self.assertEqual(foreground.run_ll422(orig_path(tmp) / "player.py"), 0)
             self.assertEqual((ll_envs[0]["NAC_LL422_WIRE12"], ll_envs[0]["NAC_LL422_OUTPUT_DEPTH"],
                               ll_envs[0]["NAC_TX_COLORSPACE"], ll_envs[0]["NAC_TX_COLORDEPTH"]), ("0", "10", "2", "10"))

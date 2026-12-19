@@ -11,7 +11,7 @@ ALLOWED_PANEL_GEOMETRIES = ((3840, 2160), (2560, 1440), (1920, 1080))
 
 def panel_rect(width, height):
     scale = 2 if width >= 3840 else 1
-    w, h = 1440 * scale, 324 * scale
+    w, h = 1632 * scale, 528 * scale
     x = min(48 * scale, max(0, width - 720 * scale))
     w = min(w, width - x)
     y = height - h - 48 * scale
@@ -91,7 +91,7 @@ def panel_upload(stack,api,m,drm,geometry,marker,cached=False):
     last=versions=None
     store=api("glPixelStorei",None,U,I)
     upload=api("glTexSubImage2D",None,U,I,I,I,I,I,U,U,P)
-    usage_row=256*scale
+    usage_row=452*scale
     def update(skip_cleared=False):
         nonlocal last,versions
         try:

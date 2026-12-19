@@ -96,10 +96,133 @@ replace(follow, anchor, """    if(appliance && capture_current && stop_requested
 anchor = "static int v13c1_start("
 replace(follow, anchor, '''static int film_entry;
 static int film_kind;
+static void nac_vpp_read_policy(int *force_vpp, int *auto_allm, int *map_en)
+{
+    *force_vpp = 0; *auto_allm = 0; *map_en = 0;
+    const char *p = getenv("NAC_VPP_POLICY_PATH");
+    FILE *fp = fopen(p && *p ? p : "/run/night-arc/vpp-policy.env", "r");
+    if (fp) {
+        char line[128];
+        while (fgets(line, sizeof(line), fp)) {
+            if (!strncmp(line, "VPP_MODE=force", 14)) *force_vpp = 1;
+            else if (!strncmp(line, "VPP_MODE=auto_allm", 18)) *auto_allm = 1;
+            else if (!strncmp(line, "MAPPING_ENABLED=1", 17)) *map_en = 1;
+        }
+        fclose(fp);
+        return;
+    }
+    if (p && *p) return;
+    fp = fopen("/storage/.config/night-arc/vpp-low-latency", "r");
+    if (fp) {
+        char mode[32] = {0};
+        if (fscanf(fp, "%31s", mode) == 1) {
+            if (!strcmp(mode, "force")) *force_vpp = 1;
+            else if (!strcmp(mode, "auto_allm")) *auto_allm = 1;
+        }
+        fclose(fp);
+    }
+    const char *rp = getenv("NAC_MAPPING_REQ_PATH");
+    if (access(rp && *rp ? rp : "/run/night-arc-mapping-request", F_OK) == 0)
+        *map_en = 1;
+}
+static void nac_clear_hdcp_latch(void)
+{
+    const char *latch = getenv("NAC_HDCP_LATCH_PATH");
+    unlink(latch && *latch ? latch : "/run/night-arc/hdcp-session-latched");
+}
+static void nac_hdcp_read_diag(int *hdcp_active, int *hdcp_sts_only, int *allm_active)
+{
+    *hdcp_active = 0; *hdcp_sts_only = 0; *allm_active = 0;
+    const char *latch = getenv("NAC_HDCP_LATCH_PATH");
+    if (access(latch && *latch ? latch : "/run/night-arc/hdcp-session-latched", F_OK) == 0)
+        *hdcp_active = 1;
+    const char *dp = getenv("NAC_HDCP_DIAG_PATH");
+    FILE *fp = fopen(dp && *dp ? dp : "/sys/class/hdmirx/hdmirx0/nac_hdcp_diag", "r");
+    if (fp) {
+        char line[96];
+        int v = 0;
+        while (fgets(line, sizeof(line), fp)) {
+            if (sscanf(line, "hdcp_sts=%d", &v) == 1 && v > 0) { *hdcp_active = 1; *hdcp_sts_only = 1; }
+            else if (sscanf(line, "handshake_active=%d", &v) == 1 && v > 0) *hdcp_active = 1;
+            else if (sscanf(line, "allm=%d", &v) == 1 && v > 0) *allm_active = 1;
+        }
+        fclose(fp);
+        return;
+    }
+    const char *ip = getenv("NAC_RX_INFO_PATH");
+    fp = fopen(ip && *ip ? ip : "/sys/class/hdmirx/hdmirx0/info", "r");
+    if (fp) {
+        char line[160];
+        int st = 0;
+        while (fgets(line, sizeof(line), fp)) {
+            if (value_after_colon(trim(line), "HDCP22 state", &st) && (st & 2)) {
+                *hdcp_active = 1;
+                *hdcp_sts_only = 1;
+            } else if (value_after_colon(trim(line), "HDCP14 state", &st) && (st & 2)) {
+                *hdcp_active = 1;
+                *hdcp_sts_only = 1;
+            }
+        }
+        fclose(fp);
+    }
+}
+static int nac_vpp_lldv_dtm_cfg(void)
+{
+    const char *cp = getenv("NAC_VPP_CFG_PATH");
+    FILE *fp = fopen(cp && *cp ? cp : "/sys/class/amvecm/nac_vpp_cfg", "r");
+    if (!fp) return 0;
+    char tok[64];
+    int en = 0, ll = 0, v = 0;
+    while (fscanf(fp, "%63s", tok) == 1) {
+        if (sscanf(tok, "enable=%d", &v) == 1) en = v;
+        else if (sscanf(tok, "lldv_dtm=%d", &v) == 1) ll = v;
+    }
+    fclose(fp);
+    return (en && ll) ? 1 : 0;
+}
+static void nac_vpp_reset_mapping_if_unpreserved(void)
+{
+    const char *pp = getenv("NAC_PRESERVE_MAPPING_PATH");
+    if (access(pp && *pp ? pp : "/run/nac-preserve-mapping.until", F_OK) == 0) return;
+    const char *rp = getenv("NAC_MAPPING_REQ_PATH");
+    const char *req_file = (rp && *rp) ? rp : "/run/night-arc-mapping-request";
+    int fv = 0, aa = 0, me = 0;
+    nac_vpp_read_policy(&fv, &aa, &me);
+    if (access(req_file, F_OK) != 0 && !nac_vpp_lldv_dtm_cfg() && !me)
+        return;
+    unlink(req_file);
+    const char *cp = getenv("NAC_VPP_CFG_PATH");
+    FILE *fp = fopen(cp && *cp ? cp : "/sys/class/amvecm/nac_vpp_cfg", "w");
+    if (fp) {
+        fputs("enable=0 lldv_dtm=0\\n", fp);
+        fclose(fp);
+    }
+}
+static bool nac_vpp_blocks_film_owner(void)
+{
+    int force_vpp = 0, auto_allm = 0, map_en = 0;
+    int hdcp_on = 0, hdcp_sts = 0, allm_on = 0;
+    nac_vpp_read_policy(&force_vpp, &auto_allm, &map_en);
+    if (force_vpp) return true;
+    nac_hdcp_read_diag(&hdcp_on, &hdcp_sts, &allm_on);
+    if (hdcp_on || (auto_allm && allm_on)) return true;
+    return false;
+}
+static int nac_hdr_policy_forced_sdr(void)
+{
+    const char *p = getenv("NAC_HDR_POLICY_PATH");
+    FILE *fp = fopen(p && *p ? p : "/sys/module/aml_media/parameters/hdr_policy", "r");
+    if (!fp) return 0;
+    char buf[16] = {0};
+    int ok = fscanf(fp, "%15s", buf) == 1 && !strcmp(buf, "2");
+    fclose(fp);
+    return ok;
+}
 static bool select_film_owner(const rx_info *r)
 {
     if (!appliance || capture_current || !getenv("NIGHT_ARC_SELECT_FILM") ||
         getenv("NIGHT_ARC_SKIP_INITIAL_FILM") ||
+        nac_vpp_blocks_film_owner() ||
         !((r->h == 3840 && r->v == 2160) || (r->h == 2560 && r->v == 1440) || (r->h == 1920 && r->v == 1080)) ||
         !r->rx_yuv422 || r->rate100 < 2390 || r->rate100 > 3005)
         return false;
@@ -122,12 +245,27 @@ replace(follow, anchor, '''    if (select_film_owner(&r)) { film_entry=true; ret
 ''' + anchor)
 anchor = "        double rearm_begin=v13d1_now_sec();"
 replace(follow, anchor, '''        unsetenv("NIGHT_ARC_SKIP_INITIAL_FILM");
+        if(appliance && !capture_current && !nac_internal_rearm &&
+           (act==V13B_LOSS_CONFIRMED || act==V13B_SWITCH_CONFIRMED)){
+            nac_clear_hdcp_latch();
+            nac_vpp_reset_mapping_if_unpreserved();
+            sess_had_hdr=0; sdr_exit_cnt=0;
+        }
+        nac_internal_rearm=0;
         if(act==V13B_SWITCH_CONFIRMED && live && select_film_owner(&sample)){
             film_entry=true; goto done;
         }
 ''' + anchor)
 anchor = "if(v13c1_start(&session,1,expected_next_profile)==0){ready=1;break;}"
 replace(follow, anchor, anchor + "\n            if(film_entry)goto done;")
+replace(follow, "if(v13c1_start(&session,1,expected_next_profile)==0){ready=1;break;}",
+        "if(v13c1_start(&session,1,expected_next_profile)==0){sess_rx_lldv=v13d1_rx_is_lldv();sess_lldv_dtm=nac_vpp_lldv_dtm_cfg();nac_hdcp_read_diag(&d_ha,&sess_hdcp_sts,&d_al);(void)nac_pick_tx_color(&session.target,&sess_tx_cs,&sess_tx_depth);prev_vpp_block=nac_vpp_blocks_film_owner()?1:0;lldv_rearm_cnt=lldv_enter_cnt=lldv_exit_cnt=hdcp_rearm_cnt=tx_color_cnt=sdr_exit_cnt=0;{int bp=v13c1_profile(&session.baseline);sess_had_hdr=(sess_rx_lldv||bp==2||bp==4||bp==5)?1:0;}ready=1;break;}")
+replace(
+    follow,
+    'int allow_sdr=((profile==2 || profile==4) && sdr_sink && !strcmp(sdr_sink,"1")) || lldv;',
+    'int fv=0,aa=0,me=0; if(appliance)nac_vpp_read_policy(&fv,&aa,&me);\n'
+    '    int allow_sdr=((profile==2 || profile==4 || profile==5) && ((sdr_sink && !strcmp(sdr_sink,"1")) || (appliance && (nac_hdr_policy_forced_sdr() || me)))) || lldv;',
+)
 # HDR metadata can arrive after the new native timing is already visible.
 # The native OSD stays unavailable until the movie owner takes this signal.
 anchor = "    unsigned ticks=0, recovered=0,"
@@ -136,7 +274,7 @@ replace(follow, anchor, "    unsigned film_samples=0;\n" + anchor)
 # hardware switches its output EOTF without reopening VDIN in that case.
 # Qualify unmuting against consecutive samples of the live native profile.
 anchor = "    unsigned film_samples=0;"
-replace(follow, anchor, "    int recovery_profile=0;\n" + anchor)
+replace(follow, anchor, "    int recovery_profile=0;\n    int sess_rx_lldv=v13d1_rx_is_lldv();\n    int sess_lldv_dtm=nac_vpp_lldv_dtm_cfg(), lldv_rearm_cnt=0, lldv_enter_cnt=0, lldv_exit_cnt=0;\n    int sess_tx_cs=-1, sess_tx_depth=-1, tx_color_cnt=0;\n    int d_ha=0, sess_hdcp_sts=0, d_al=0, hdcp_rearm_cnt=0;\n    int prev_vpp_block=nac_vpp_blocks_film_owner()?1:0;\n    int nac_internal_rearm=0, sdr_exit_cnt=0;\n    int sess_had_hdr=(sess_rx_lldv || initial_profile==2 || initial_profile==4 || initial_profile==5) ? 1 : 0;\n    (void)nac_pick_tx_color(&session.target,&sess_tx_cs,&sess_tx_depth);\n    nac_hdcp_read_diag(&d_ha,&sess_hdcp_sts,&d_al);\n" + anchor)
 anchor = "            if(mute_owned && prev_candidate){recovered=0;}"
 replace(follow, anchor, '''            int profile=v13c1_profile(&session.baseline);
             if(appliance && !capture_current)profile=v13c1_profile(&sample);
@@ -153,6 +291,74 @@ replace(follow, anchor, '''                if(appliance && !capture_current)
 ''' + anchor)
 anchor = "        }else recovered=0;"
 replace(follow, anchor, anchor + '''
+        if(act==V13B_KEEP && live && appliance && !capture_current){
+            int now_ll=nac_vpp_lldv_dtm_cfg();
+            int ha=0,now_hs=0,al=0;
+            int is_ll=v13d1_rx_is_lldv();
+            int cur_prof=v13c1_profile(&sample);
+            nac_hdcp_read_diag(&ha,&now_hs,&al);
+            if(!sess_rx_lldv && is_ll){
+                lldv_exit_cnt=0; lldv_rearm_cnt=0;
+                if(++lldv_enter_cnt>=3){
+                    nac_vpp_reset_mapping_if_unpreserved();
+                    lldv_enter_cnt=0; nac_internal_rearm=1;
+                    act=V13B_SWITCH_CONFIRMED; expected_next_profile=cur_prof;
+                }
+            }else if(sess_rx_lldv && !is_ll){
+                lldv_enter_cnt=0; lldv_rearm_cnt=0;
+                if(++lldv_exit_cnt>=6){
+                    nac_vpp_reset_mapping_if_unpreserved();
+                    lldv_exit_cnt=0; sess_had_hdr=0; sdr_exit_cnt=0; sess_lldv_dtm=0;
+                    nac_internal_rearm=1;
+                    act=V13B_SWITCH_CONFIRMED; expected_next_profile=cur_prof;
+                }
+            }else if(sess_rx_lldv && is_ll){
+                lldv_enter_cnt=0; lldv_exit_cnt=0; sess_had_hdr=1; sdr_exit_cnt=0;
+                if(now_ll!=sess_lldv_dtm){
+                    if(++lldv_rearm_cnt>=2){
+                        lldv_rearm_cnt=0; nac_internal_rearm=1;
+                        act=V13B_SWITCH_CONFIRMED; expected_next_profile=cur_prof;
+                    }
+                }else lldv_rearm_cnt=0;
+            }else{
+                lldv_enter_cnt=0; lldv_exit_cnt=0; lldv_rearm_cnt=0;
+                if(cur_prof==2 || cur_prof==4 || cur_prof==5){
+                    sess_had_hdr=1; sdr_exit_cnt=0;
+                }else if(sess_had_hdr && (cur_prof==1 || cur_prof==3)){
+                    if(++sdr_exit_cnt>=6){
+                        nac_vpp_reset_mapping_if_unpreserved();
+                        sess_had_hdr=0; sdr_exit_cnt=0; sess_lldv_dtm=0;
+                    }
+                }
+            }
+            if(now_hs) sess_hdcp_sts=1;
+            hdcp_rearm_cnt=0;
+            if(act==V13B_KEEP && !tv_led.active){
+                int want_cs=-1,want_depth=-1;
+                if(nac_pick_tx_color(&session.target,&want_cs,&want_depth)==0 &&
+                   (want_cs!=sess_tx_cs || want_depth!=sess_tx_depth)){
+                    if(++tx_color_cnt>=2){
+                        if(nac_apply_tx_color(session.dfd,HDMI_CONN,&session.target)==0){
+                            printf("NAC_DYNAMIC_TX_COLOR cs=%d->%d depth=%d->%d mode=%s\\n",
+                                   sess_tx_cs,want_cs,sess_tx_depth,want_depth,session.target.name);
+                            sess_tx_cs=want_cs; sess_tx_depth=want_depth;
+                        }
+                        tx_color_cnt=0;
+                    }
+                }else tx_color_cnt=0;
+            }
+        }
+        if(act==V13B_KEEP && live && appliance && !capture_current){
+            int now_vpp_block=nac_vpp_blocks_film_owner()?1:0;
+            const char *mreq_p=getenv("NAC_MAPPING_REQ_PATH");
+            const char *pres_p=getenv("NAC_PRESERVE_MAPPING_PATH");
+            if((prev_vpp_block && !now_vpp_block) ||
+               access(mreq_p && *mreq_p ? mreq_p : "/run/night-arc-mapping-request", F_OK)==0 ||
+               access(pres_p && *pres_p ? pres_p : "/run/nac-preserve-mapping.until", F_OK)==0){
+                unsetenv("NIGHT_ARC_SKIP_INITIAL_FILM");
+            }
+            prev_vpp_block=now_vpp_block;
+        }
         if(act==V13B_KEEP && live && !mute_owned && select_film_owner(&sample)){
             if(++film_samples>=3){film_entry=true; goto done;}
         }else film_samples=0;''')
@@ -169,7 +375,7 @@ replace(main, "depth,rx_yuv422;", "depth,rx_yuv422,rx_rgb;")
 anchor = 'if (!strcmp(s,"Color Space: 1-YUV422")) tmp.rx_yuv422=1;'
 replace(main, anchor, anchor+'\n            if (!strcmp(s,"Color Space: 0-RGB")) tmp.rx_rgb=1;')
 anchor = "static int v13d1_tx_ready("
-replace(follow, anchor, '#include "tv-led.inc"\nstatic struct tv_led_session tv_led;\n'+anchor)
+replace(follow, anchor, '#include "tv-led.inc"\nstatic struct tv_led_session tv_led;\nstatic void nac_vpp_read_policy(int *, int *, int *);\nstatic int nac_hdr_policy_forced_sdr(void);\n'+anchor)
 anchor = "    return mode && ((have_eotf && have_color)"
 replace(follow, anchor, "    if (tv_led.active) return mode && tv_led_wire_ready();\n" + anchor)
 anchor = "    if(nac_apply_tx_color(s->dfd,HDMI_CONN,&target))return -1;"

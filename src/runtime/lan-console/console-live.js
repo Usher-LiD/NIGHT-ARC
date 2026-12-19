@@ -1,6 +1,11 @@
 'use strict';
 const el=id=>document.getElementById(id);
 const titles={status:'当前状态',picture:'画面处理',system:'系统设置'};
+const VPP_MODE_HINTS={
+  auto:'非加密 ≤30p 电影走 Mali 81³ 精算；高帧率 50/60p、HDCP 加密、HLG 等自动切换 VPP 硬件低延迟处理',
+  auto_allm:'除自动兜底外，识别主机/PC 游戏 ALLM 信号时自动切入 ~8ms VPP 超低延迟模式',
+  force:'所有格式强制走 VPP 硬件引擎，零 GPU 负载、超低延迟'
+};
 let tab='status', section='网络';
 let state=null, system=null, pending=null, busy=false, refreshId=0, systemAt=0;
 async function api(path,body){
@@ -173,23 +178,74 @@ function draw(){
   el('tvOsd').checked=s.panelVisible===true;el('tvOsd').disabled=typeof s.panelVisible!=='boolean';
   drawEdidTest(s.dvEdid);
   label('inFormat',[sig['输入格式'],sig['输入色域']].filter(Boolean).join(' · '));label('outFormat',[sig['输出格式'],sig['输出色域']].filter(Boolean).join(' · '));
-  label('route',s.route==='81³ 映射'?'逐帧映射':s.route);label('processInfo',sig['输入分流']);
+  const route=s.route||'—';
+  const vppActive=s.vpp_active===true;
+  const mapped=route!=='原生直通'&&(route==='81³ 映射'||route==='VPP 映射'||route==='逐帧映射');
+  label('route',route);
+  el('route').dataset.engine=mapped?(vppActive?'vpp':'gpu'):'passthrough';
+  label('processInfo',sig['输入分流']);
+  label('hdcpStatus',s.hdcp||sig['HDCP 状态']||'—');
+  el('allmBadge').hidden=s.allm!==true;
+  el('genlockStatusRow').hidden=!vppActive;
+  if(vppActive)label('genlockStatus',s.vpp_genlock_status||'—');
   el('edid').replaceChildren();for(const [k,v] of Object.entries(s.edid)){const r=document.createElement('div'),a=document.createElement('dt'),b=document.createElement('dd');a.textContent=tr(k==='末端设备'?'显示设备':k);b.textContent=k==='末端设备'?v:tr(v);r.append(a,b);el('edid').append(r)}
   el('picture').querySelector('.grid>.panel:nth-child(2)>p').textContent=s.edid['末端设备']||tr('等待 EDID');
+  const vppMode=s.vpp_mode||'auto';
+  const vppModeControl=el('vppLowLatency'),vppModeChoices=s.options?.vpp_low_latency_mode;
+  if(vppModeChoices){
+    const items=Object.entries(vppModeChoices),stamp=locale+JSON.stringify(items);
+    if(vppModeControl.dataset.stamp!==stamp){vppModeControl.replaceChildren(...items.map(([v,n])=>new Option(tr(n),v)));vppModeControl.dataset.stamp=stamp}
+  }
+  if(document.activeElement!==vppModeControl)vppModeControl.value=vppMode;
+  el('vppModeHint').textContent=tr(VPP_MODE_HINTS[vppMode]||'');
+  el('lldvDepthRow').hidden=vppActive;
+  el('vppPanel').hidden=!vppActive;
+  const effRange=s.effective_vpp_output_range||'sdr';
+  const gamutLocked=vppActive&&effRange==='hdr10_peak';
   for(const key of ['lldv_depth','sdr_gamut']){
     const control=el(key),choices=s.options[key];
+    if(key==='sdr_gamut'&&gamutLocked){
+      const stamp=locale+'locked';
+      if(control.dataset.stamp!==stamp){control.replaceChildren(new Option(tr('BT.2020（HDR10 固定）'),'bt2020_locked'));control.dataset.stamp=stamp}
+      control.disabled=true;
+      control.value='bt2020_locked';
+      label('sdrGamutHint','HDR10 限峰模式固定使用 BT.2020 容器，切回 SDR 后恢复原色域选项');
+    }else{
+      if(choices){
+        const items=Object.entries(choices),stamp=locale+'normal'+JSON.stringify(items);
+        if(control.dataset.stamp!==stamp){control.replaceChildren(...items.map(([v,n])=>new Option(tr(n),v)));control.dataset.stamp=stamp}
+      }
+      control.disabled=!s.screen||!choices;
+      if(document.activeElement!==control||control.disabled)control.value=s.values[key]||'auto';
+      if(key==='sdr_gamut')label('sdrGamutHint','观影中实时生效');
+    }
+  }
+  const pqOk=s.sink_hdr10_pq!==false;
+  for(const [key,fallbackVal] of [['vpp_output_range',effRange],['vpp_highlight_color',s.vpp_highlight_color||'natural'],['vpp_adapt_speed',s.vpp_adapt_speed||'normal']]){
+    const control=el(key),choices=s.options?.[key];
     if(choices){
       const items=Object.entries(choices),stamp=locale+JSON.stringify(items);
       if(control.dataset.stamp!==stamp){control.replaceChildren(...items.map(([v,n])=>new Option(tr(n),v)));control.dataset.stamp=stamp}
     }
-    control.disabled=!s.screen||!choices;
-    if(document.activeElement!==control||control.disabled)control.value=s.values[key]||'auto';
+    if(key==='vpp_output_range'){
+      const peakOpt=[...control.options].find(o=>o.value==='hdr10_peak');
+      if(peakOpt)peakOpt.disabled=!pqOk;
+      control.disabled=!s.screen||!choices||!pqOk;
+      label('vppRangeHint',pqOk?'SDR 为投影标准输出；HDR10 限峰适配支持 PQ 的电视':'当前显示设备不支持 HDR10 PQ，已锁定 SDR');
+    }else{
+      control.disabled=!s.screen||!choices;
+    }
+    if(document.activeElement!==control||control.disabled)control.value=fallbackVal;
   }
+  const genlock=s.vpp_genlock!==false;
+  el('vppGenlock').setAttribute('aria-checked',String(genlock));
+  label('vppGenlock',genlock?'开启':'关闭');
+  label('vppGenlockState',s.vpp_genlock_status||'微调像素时钟相位防止帧重复或丢帧');
   label('summaryCal','幕面亮度峰值 '+(s.values.peak?s.values.peak+' cd/m²':'未标定')+'　·　幕面黑位亮度 '+(s.values.black?s.values.black+' cd/m²':'未标定'));
   label('lan',s.lan);
   drawUsage(s.usage);
-  const mapped=s.route==='81³ 映射';el('map').disabled=!s.ready;el('bypass').disabled=!s.requested&&!mapped;
-  el('map').setAttribute('aria-pressed',String(mapped));el('bypass').setAttribute('aria-pressed',String(!mapped&&s.route.includes('直通')));
+  el('map').disabled=!s.ready;el('bypass').disabled=!s.requested&&!mapped;
+  el('map').setAttribute('aria-pressed',String(mapped));el('bypass').setAttribute('aria-pressed',String(!mapped&&route.includes('直通')));
   el('mapHint').textContent=tr(s.requested&&!mapped&&s.ready?'已请求映射，等待实际送显':s.ready?'':'当前未就绪，保持设备原有输出策略。');
   for(const k of ['curve','gamma','peak','black']){
     const key=k==='curve'?s.curveKey:k;
@@ -208,7 +264,9 @@ function draw(){
     ?tr('没有有效的 HDR10+ 片源曲线时使用')+' '+s.options.curve[s.values.ordinary_curve]
     :tr(curves[name]?.[1]||'曲线和 Gamma 由支持它们的映射引擎提供。');
 }
-for(const k of ['curve','gamma','peak','black','lldv_depth','sdr_gamut'])el(k).onchange=()=>{const v=el(k).value;el(k).blur();action(el(k).dataset.action||k,v,{screen:state.screen})};
+for(const k of ['curve','gamma','peak','black','lldv_depth','sdr_gamut','vpp_output_range','vpp_highlight_color','vpp_adapt_speed'])el(k).onchange=()=>{const v=el(k).value;el(k).blur();action(el(k).dataset.action||k,v,{screen:state.screen})};
+el('vppLowLatency').onchange=()=>{const v=el('vppLowLatency').value;el('vppLowLatency').blur();action('vpp-low-latency',v)};
+el('vppGenlock').onclick=()=>action('vpp-genlock',el('vppGenlock').getAttribute('aria-checked')!=='true');
 el('map').onclick=()=>action('mapping',true);el('bypass').onclick=()=>action('mapping',false);
 el('cecLipSync').onchange=()=>action('cec-lipsync',el('cecLipSync').checked);
 el('hdmiReset').onclick=()=>ask('重新握手？','画面会短暂中断。保留现有注入和网络设置。',()=>action('hdmi-rehandshake',true));

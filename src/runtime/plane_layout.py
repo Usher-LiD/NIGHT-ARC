@@ -85,6 +85,66 @@ def choose(planes,crtc,crtc_index,menu_fb,modifier=0):
                             (menu["id"],menu_prop,old,top))
     raise RuntimeError(f"No free AB30 layer for modifier {modifier:#x} below the menu")
 
+def set_plane_property(fd, plane_id, prop_id, value):
+    objects=array.array("I",[plane_id])
+    counts=array.array("I",[1])
+    ids=array.array("I",[prop_id])
+    vals=array.array("Q",[int(value)])
+    for flags in (0, 0x400):
+        try:
+            arg=struct.pack("=II6Q",flags,1,objects.buffer_info()[0],counts.buffer_info()[0],
+                            ids.buffer_info()[0],vals.buffer_info()[0],0,0)
+            fcntl.ioctl(fd,0xc03864bc,arg)
+            return True
+        except OSError:
+            pass
+    try:
+        data=bytearray(struct.pack("=QIII4x",int(value),prop_id,plane_id,0xeeeeeeee))
+        fcntl.ioctl(fd,0xc01864ba,data,True)
+        return True
+    except OSError:
+        return False
+
+def restore_primary_plane_opacity(fd=None, crtc=92):
+    own_fd=False
+    if fd is None:
+        try:
+            fd=os.open("/dev/dri/card0",os.O_RDWR|os.O_CLOEXEC)
+        except OSError:
+            return False
+        own_fd=True
+    try:
+        if own_fd:
+            try:
+                fcntl.ioctl(fd,0x641e,0)  # DRM_IOCTL_SET_MASTER
+            except OSError:
+                pass
+        try:
+            fcntl.ioctl(fd,0x4010640d,struct.pack("=QQ",2,1))  # UNIVERSAL_PLANES
+        except OSError:
+            pass
+        planes=read_planes(fd)
+        restored=False
+        for p in planes:
+            props=p["props"]
+            ptype=props.get("type",(0,99))[1]
+            if ptype==1 and (p["crtc"]==crtc or (p["mask"]&1)):
+                if "alpha" in props:
+                    alpha_id,alpha_val,_=props["alpha"]
+                    if alpha_val!=65535:
+                        if set_plane_property(fd,p["id"],alpha_id,65535):
+                            print(f"NIGHT_ARC_PRIMARY_ALPHA_RESTORED_PY plane={p['id']} prev={alpha_val}",flush=True)
+                            restored=True
+        return restored
+    except (OSError,RuntimeError):
+        return False
+    finally:
+        if own_fd:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
 if __name__=="__main__":
     import sys
     fd=os.open("/dev/dri/card0",os.O_RDONLY|os.O_CLOEXEC)

@@ -18,7 +18,8 @@ helper = '''static int select_controller_mode(const rx_info *r, const struct drm
     int bluray_compat = (getenv("NAC_BLURAY_1080P_HDR_COMPAT") &&
                          !strcmp(getenv("NAC_BLURAY_1080P_HDR_COMPAT"), "1")) ||
                         access("/storage/.config/night-arc/bluray-1080p-hdr-compat", F_OK) == 0;
-    if (r->h == 3840 && r->v == 2160 && bluray_compat && !strcmp(r->eotf, "SMPTE_ST_2048")) {
+    if (r->h == 3840 && r->v == 2160 && bluray_compat &&
+        (!strcmp(r->eotf, "SMPTE_ST_2048") || !strcmp(r->eotf, "HLG"))) {
         rx_info output = *r;
         output.h = 1920;
         output.v = 1080;
@@ -65,14 +66,23 @@ s=s.replace(anchor,'''    if(!r->interlace && r->h>=720 && r->h<=4096 && r->v>=4
        r->rate100>=2300 && r->rate100<=12035){
         if(!strcmp(r->eotf,"SDR"))return 3;
         if(!strcmp(r->eotf,"SMPTE_ST_2048"))return 4;
+        if(!strcmp(r->eotf,"HLG"))return 5;
     }
 '''+anchor)
 anchor="    if(profile==2)\n        return t->h"
 assert s.count(anchor)==1
-s=s.replace(anchor,'''    if(profile==3 || profile==4)
+s=s.replace(anchor,'''    if(profile==3 || profile==4 || profile==5)
         return t->h>=720 && t->h<=4096 && t->v>=480 && t->v<=2160 &&
                t->rate100>=2300 && t->rate100<=12035;
 '''+anchor)
+s=s.replace(
+    '((profile==2 || profile==4) && strstr(b,"HDR10")) ||\n               (lldv && strstr(b,"DV-LL"))',
+    '((profile==2 || profile==4 || profile==5) && strstr(b,"HDR10")) ||\n               (profile==5 && strstr(b,"HLG")) ||\n               (lldv && (strstr(b,"DV-LL") || strstr(b,"HDR10")))',
+)
+s=s.replace(
+    '((profile==2 || profile==4) && strstr(b,"BT.2020"))',
+    '((profile==2 || profile==4 || profile==5) && (strstr(b,"BT.2020") || strstr(b,"BT.709")))',
+)
 # An appliance cold start discovers the validated RX profile after opening
 # VDIN; do not predict it from a stale pre-open sysfs sample.
 s=s.replace('v13c1_profile(&candidate)==expected_profile',
@@ -159,20 +169,339 @@ static int s_panel_requested(void){
 static void transfer_panel(v13c1_session *dst){
     if(!display_held || !s_panel_requested())return;
     unsigned a=held_display.fb.width>=3840?2:1,b=dst->fb.width>=3840?2:1;
+    if(held_display.fb.height<576*a || dst->fb.height<576*b)return;
     unsigned old_x=held_display.fb.width<768*a ? held_display.fb.width-720*a : 48*a;
     unsigned new_x=dst->fb.width<768*b ? dst->fb.width-720*b : 48*b;
-    for(unsigned y=0;y<324*b;y++){
+    unsigned max_src_b=(held_display.fb.width>old_x ? (held_display.fb.width-old_x)*b/a : 0);
+    unsigned max_dst_b=(dst->fb.width>new_x ? dst->fb.width-new_x : 0);
+    unsigned copy_w=1632*b;
+    if(copy_w>max_src_b)copy_w=max_src_b;
+    if(copy_w>max_dst_b)copy_w=max_dst_b;
+    for(unsigned y=0;y<528*b;y++){
         const uint32_t *src=(const uint32_t *)((const char *)held_display.mem+
-            (held_display.fb.height-372*a+y*a/b)*held_display.dumb.pitch)+old_x;
+            (held_display.fb.height-576*a+y*a/b)*held_display.dumb.pitch)+old_x;
         uint32_t *row=(uint32_t *)((char *)dst->mem+
-            (dst->fb.height-372*b+y)*dst->dumb.pitch)+new_x;
-        for(unsigned x=0;x<720*b;x++)row[x]=src[x*a/b];
+            (dst->fb.height-576*b+y)*dst->dumb.pitch)+new_x;
+        for(unsigned x=0;x<copy_w;x++)row[x]=src[x*a/b];
+    }
+}
+static void nac_restore_primary_plane_alpha(int fd,uint32_t crtc_id,uint32_t primary_fb_id){
+    struct drm_set_client_cap cap_univ={.capability=DRM_CLIENT_CAP_UNIVERSAL_PLANES,.value=1};
+    struct drm_set_client_cap cap_atom={.capability=DRM_CLIENT_CAP_ATOMIC,.value=1};
+    if(xioctl(fd,DRM_IOCTL_SET_CLIENT_CAP,&cap_univ) ||
+       xioctl(fd,DRM_IOCTL_SET_CLIENT_CAP,&cap_atom))return;
+    uint32_t plane_list[64]={0};
+    struct drm_mode_get_plane_res pres={.count_planes=64,.plane_id_ptr=(uintptr_t)plane_list};
+    if(xioctl(fd,DRM_IOCTL_MODE_GETPLANERESOURCES,&pres) ||
+       !pres.count_planes || pres.count_planes>64)return;
+    for(unsigned i=0;i<pres.count_planes;++i){
+        struct drm_mode_get_plane pl={.plane_id=plane_list[i]};
+        if(xioctl(fd,DRM_IOCTL_MODE_GETPLANE,&pl))continue;
+        uint32_t ids[128]={0};uint64_t values[128]={0};
+        struct drm_mode_obj_get_properties props={
+            .obj_id=plane_list[i],.obj_type=DRM_MODE_OBJECT_PLANE,
+            .count_props=128,.props_ptr=(uintptr_t)ids,.prop_values_ptr=(uintptr_t)values
+        };
+        if(xioctl(fd,DRM_IOCTL_MODE_OBJ_GETPROPERTIES,&props) || props.count_props>128)continue;
+        uint32_t pid_type=0,pid_fb=0,pid_crtc=0,pid_alpha=0;
+        uint64_t val_type=99ULL,val_crtc=0,val_alpha=65535ULL;
+        for(unsigned j=0;j<props.count_props;++j){
+            struct drm_mode_get_property p={.prop_id=ids[j]};
+            if(xioctl(fd,DRM_IOCTL_MODE_GETPROPERTY,&p))break;
+            if(!strcmp(p.name,"type")){pid_type=ids[j];val_type=values[j];}
+            else if(!strcmp(p.name,"FB_ID")){pid_fb=ids[j];}
+            else if(!strcmp(p.name,"CRTC_ID")){pid_crtc=ids[j];val_crtc=values[j];}
+            else if(!strcmp(p.name,"alpha")){pid_alpha=ids[j];val_alpha=values[j];}
+        }
+        int is_primary=(primary_fb_id && pl.fb_id==primary_fb_id && pl.crtc_id==crtc_id) ||
+                       (pid_type && val_type==1ULL &&
+                        (pl.crtc_id==crtc_id || val_crtc==(uint64_t)crtc_id || (pl.possible_crtcs&1U)));
+        if(is_primary){
+            if(pid_alpha && val_alpha!=65535ULL){
+                uint32_t obj=plane_list[i],cnt=1,pid=pid_alpha;
+                uint64_t val=65535ULL;
+                struct drm_mode_atomic a={
+                    .count_objs=1,.objs_ptr=(uintptr_t)&obj,.count_props_ptr=(uintptr_t)&cnt,
+                    .props_ptr=(uintptr_t)&pid,.prop_values_ptr=(uintptr_t)&val,.flags=0
+                };
+                if(xioctl(fd,DRM_IOCTL_MODE_ATOMIC,&a)){
+                    a.flags=DRM_MODE_ATOMIC_ALLOW_MODESET;
+                    if(xioctl(fd,DRM_IOCTL_MODE_ATOMIC,&a)){
+                        struct drm_mode_obj_set_property sp={
+                            .value=65535ULL,.prop_id=pid_alpha,
+                            .obj_id=plane_list[i],.obj_type=DRM_MODE_OBJECT_PLANE
+                        };
+                        (void)xioctl(fd,DRM_IOCTL_MODE_OBJ_SETPROPERTY,&sp);
+                    }
+                }
+                printf("NIGHT_ARC_PRIMARY_ALPHA_RESTORED plane=%u prev=%llu\\n",
+                       plane_list[i],(unsigned long long)val_alpha);
+            }
+        }else if(pid_type && val_type==0ULL && pid_fb && pid_crtc &&
+                 (pl.crtc_id==crtc_id || val_crtc==(uint64_t)crtc_id) &&
+                 (!primary_fb_id || pl.fb_id!=primary_fb_id)){
+            uint32_t obj=plane_list[i],cnt=2,pids[2]={pid_fb,pid_crtc};
+            uint64_t vals[2]={0ULL,0ULL};
+            struct drm_mode_atomic a={
+                .count_objs=1,.objs_ptr=(uintptr_t)&obj,.count_props_ptr=(uintptr_t)&cnt,
+                .props_ptr=(uintptr_t)pids,.prop_values_ptr=(uintptr_t)vals,.flags=0
+            };
+            if(xioctl(fd,DRM_IOCTL_MODE_ATOMIC,&a)){
+                a.flags=DRM_MODE_ATOMIC_ALLOW_MODESET;
+                (void)xioctl(fd,DRM_IOCTL_MODE_ATOMIC,&a);
+            }
+            printf("NIGHT_ARC_STALE_OVERLAY_CLEARED plane=%u\\n",plane_list[i]);
+        }
     }
 }
 '''+anchor)
+s=s.replace("static int nac_pick_tx_color(", '''static int v13d1_rx_is_lldv(void);
+static int nac_vpp_cfg_enable_state(void){
+    const char *cp=getenv("NAC_VPP_CFG_PATH");
+    FILE *fp=fopen(cp && *cp ? cp : "/sys/class/amvecm/nac_vpp_cfg","r");
+    if(!fp)return -1;
+    char tok[64];int en=-1,v=0;
+    while(fscanf(fp,"%63s",tok)==1){
+        if(sscanf(tok,"enable=%d",&v)==1){en=v;break;}
+    }
+    fclose(fp);
+    return en;
+}
+static int nac_vpp_tx_mapping_active(void){
+    int cfg_en=nac_vpp_cfg_enable_state();
+    if(cfg_en==0)return 0;
+    if(cfg_en==1)return 1;
+    const char *rp=getenv("NAC_MAPPING_REQ_PATH");
+    int req_ok=access(rp && *rp ? rp : "/run/night-arc-mapping-request",F_OK)==0;
+    const char *p=getenv("NAC_VPP_POLICY_PATH");
+    FILE *fp=fopen(p && *p ? p : "/run/night-arc/vpp-policy.env","r");
+    if(fp){
+        char line[128];int active=0;
+        while(fgets(line,sizeof(line),fp)){
+            if(!strncmp(line,"VPP_DTM_ACTIVE=1",16))active=1;
+        }
+        fclose(fp);
+        if(active && (req_ok || (p && *p)))return 1;
+    }
+    const char *hp=getenv("NAC_HDR_POLICY_PATH");
+    fp=fopen(hp && *hp ? hp : "/sys/module/aml_media/parameters/hdr_policy","r");
+    if(fp){
+        char buf[16]={0};
+        int ok=fscanf(fp,"%15s",buf)==1 && !strcmp(buf,"2");
+        fclose(fp);
+        if(ok)return 1;
+    }
+    return 0;
+}
+static void nac_read_live_rx_format(int *rx_cs,int *rx_hdr,int *rx_lldv){
+    *rx_cs=-1;*rx_hdr=0;*rx_lldv=v13d1_rx_is_lldv();
+    if(*rx_lldv)*rx_hdr=1;
+    const char *ip=getenv("NAC_RX_INFO_PATH");
+    FILE *fp=fopen(ip && *ip ? ip : "/sys/class/hdmirx/hdmirx0/info","r");
+    if(!fp)return;
+    int hw_ok=1;
+    unsigned hw=0;
+    if(!ip || !*ip){
+        hw_ok=v13d1_hwinfo_read(&hw) && (hw&1U) && (hw&0x10U) && (hw&0x10000U);
+    }
+    if(!hw_ok){fclose(fp);return;}
+    char line[256];
+    while(fgets(line,sizeof(line),fp)){
+        char *s=trim(line);
+        if(!strcmp(s,"Color Space: 0-RGB") || !strcmp(s,"Color Space: RGB"))*rx_cs=0;
+        else if(!strcmp(s,"Color Space: 1-YUV422") || !strcmp(s,"Color Space: YUV422"))*rx_cs=1;
+        else if(!strcmp(s,"Color Space: 2-YUV444") || !strcmp(s,"Color Space: YUV444"))*rx_cs=2;
+        else if(!strcmp(s,"Color Space: 3-YUV420") || !strcmp(s,"Color Space: YUV420"))*rx_cs=3;
+        else if(!strcmp(s,"HDR EOTF: SMPTE_ST_2048") || !strcmp(s,"HDR EOTF: HLG"))*rx_hdr=1;
+    }
+    fclose(fp);
+}
+static int nac_read_policy_tx_format(const struct drm_mode_modeinfo *mode,int mapped,int *cs_out,int *depth_out){
+    if(!mode || !mode->hdisplay || !mode->vdisplay)return -1;
+    const char *p=getenv("NAC_VPP_POLICY_PATH");
+    FILE *fp=fopen(p && *p ? p : "/run/night-arc/vpp-policy.env","r");
+    if(!fp)return -1;
+    char line[128];
+    int pw=0,ph=0,phz=0,pcs=-1,pdepth=-1,mcs=-1,mdepth=-1,v=0;
+    while(fgets(line,sizeof(line),fp)){
+        if(sscanf(line,"TX_MODE_WIDTH=%d",&v)==1)pw=v;
+        else if(sscanf(line,"TX_MODE_HEIGHT=%d",&v)==1)ph=v;
+        else if(sscanf(line,"TX_MODE_HZ=%d",&v)==1)phz=v;
+        else if(sscanf(line,"PASSTHROUGH_TX_CS=%d",&v)==1)pcs=v;
+        else if(sscanf(line,"PASSTHROUGH_TX_DEPTH=%d",&v)==1)pdepth=v;
+        else if(sscanf(line,"MAPPED_TX_CS=%d",&v)==1)mcs=v;
+        else if(sscanf(line,"MAPPED_TX_DEPTH=%d",&v)==1)mdepth=v;
+    }
+    fclose(fp);
+    if(pw!=(int)mode->hdisplay || ph!=(int)mode->vdisplay)return -1;
+    if(phz>0 && mode->vrefresh>0 && abs((int)mode->vrefresh-phz)>1)return -1;
+    int cs=mapped ? mcs : pcs;
+    int depth=mapped ? mdepth : pdepth;
+    if(cs<0 || cs>3 || !(depth==8 || depth==10 || depth==12))return -1;
+    *cs_out=cs;*depth_out=depth;
+    return 0;
+}
+static int nac_pick_tx_color(''')
+tx_old='''    int cs=-1,depth=-1;
+    if(nac_parse_env_int("NAC_TX_COLORSPACE",0,3,&cs)==0 &&
+       nac_parse_env_int("NAC_TX_COLORDEPTH",8,12,&depth)==0 &&
+       (depth==8 || depth==10 || depth==12)){
+        int bw_ok=!clock_khz || nac_tmds_khz(clock_khz,cs,depth)<=max_tmds_khz;
+        int cap_ok=!have_dc_cap || nac_dc_cap_supports(dc_cap,cs,depth);
+        if(bw_ok && cap_ok){*cs_out=cs;*depth_out=depth;return 0;}
+    }
+    if(!have_dc_cap)return -1;
+    static const int order_hi[]={2,0,1,3};
+    static const int order_lo[]={2,0,1};
+    const int *order=clock_khz>300000U ? order_hi : order_lo;
+    unsigned n=clock_khz>300000U ? 4U : 3U;
+    static const int depths[]={10,8,12};
+    for(unsigned i=0;i<n;++i){
+        for(unsigned j=0;j<3U;++j){
+            if(!nac_dc_cap_supports(dc_cap,order[i],depths[j]))continue;
+            if(clock_khz && nac_tmds_khz(clock_khz,order[i],depths[j])>max_tmds_khz)continue;
+            *cs_out=order[i];*depth_out=depths[j];return 0;
+        }
+    }'''
+tx_new='''    int cs=-1,depth=-1;
+    int live_appliance=appliance &&
+        (!getenv("NIGHT_ARC_PLAYBACK") || strcmp(getenv("NIGHT_ARC_PLAYBACK"),"1")) &&
+        (!getenv("NIGHT_ARC_MANUAL_TRIAL") || strcmp(getenv("NIGHT_ARC_MANUAL_TRIAL"),"1"));
+    int sink_has_12=!have_dc_cap || nac_dc_cap_has(dc_cap,"rgb,12bit") ||
+                    nac_dc_cap_has(dc_cap,"444,12bit") || nac_dc_cap_has(dc_cap,"420,12bit");
+    if(live_appliance){
+        int vpp_map=nac_vpp_tx_mapping_active();
+        int rx_cs=-1,rx_hdr=0,rx_lldv=0;
+        nac_read_live_rx_format(&rx_cs,&rx_hdr,&rx_lldv);
+        if(vpp_map){
+            int pol_ok=nac_read_policy_tx_format(mode,1,&cs,&depth)==0;
+            if(rx_lldv && (!pol_ok || !(cs!=1 && depth==10))){
+                int try_d=sink_has_12 ? 12 : 10;
+                if((!clock_khz || nac_tmds_khz(clock_khz,1,try_d)<=max_tmds_khz) &&
+                   (!have_dc_cap || nac_dc_cap_supports(dc_cap,1,try_d))){
+                    *cs_out=1;*depth_out=try_d;return 0;
+                }
+            }
+            if(pol_ok){
+                int bw_ok=!clock_khz || nac_tmds_khz(clock_khz,cs,depth)<=max_tmds_khz;
+                int cap_ok=!have_dc_cap || nac_dc_cap_supports(dc_cap,cs,depth);
+                if(bw_ok && cap_ok){*cs_out=cs;*depth_out=depth;return 0;}
+            }
+            if(nac_parse_env_int("NAC_VPP_TX_COLORSPACE",0,3,&cs)==0 &&
+               nac_parse_env_int("NAC_VPP_TX_COLORDEPTH",8,12,&depth)==0 &&
+               (depth==8 || depth==10 || depth==12) &&
+               !(rx_lldv && cs!=1)){
+                int bw_ok=!clock_khz || nac_tmds_khz(clock_khz,cs,depth)<=max_tmds_khz;
+                int cap_ok=!have_dc_cap || nac_dc_cap_supports(dc_cap,cs,depth);
+                if(bw_ok && cap_ok){*cs_out=cs;*depth_out=depth;return 0;}
+            }
+        }else if(rx_lldv || rx_cs>=0){
+            int cand[4]={2,0,1,3};
+            unsigned ncand=0;
+            int first=(rx_lldv || rx_cs==1) ? 1 : rx_cs;
+            cand[ncand++]=first;
+            static const int base_order[]={2,0,1,3};
+            unsigned max_n=clock_khz>300000U ? 4U : 3U;
+            for(unsigned k=0;k<max_n;++k){
+                if(base_order[k]!=first)cand[ncand++]=base_order[k];
+            }
+            static const int d_12_first[]={12,10,8};
+            static const int d_10_first[]={10,8};
+            const int *d_ord=sink_has_12 ? d_12_first : d_10_first;
+            unsigned nd=sink_has_12 ? 3U : 2U;
+            int depth_first=(clock_khz>300000U && rx_hdr && first!=1 && first!=3);
+            if(have_dc_cap){
+                if(depth_first){
+                    for(unsigned j=0;j<nd;++j){
+                        for(unsigned i=0;i<ncand;++i){
+                            if(!nac_dc_cap_supports(dc_cap,cand[i],d_ord[j]))continue;
+                            if(clock_khz && nac_tmds_khz(clock_khz,cand[i],d_ord[j])>max_tmds_khz)continue;
+                            *cs_out=cand[i];*depth_out=d_ord[j];return 0;
+                        }
+                    }
+                }else{
+                    for(unsigned i=0;i<ncand;++i){
+                        for(unsigned j=0;j<nd;++j){
+                            if(!nac_dc_cap_supports(dc_cap,cand[i],d_ord[j]))continue;
+                            if(clock_khz && nac_tmds_khz(clock_khz,cand[i],d_ord[j])>max_tmds_khz)continue;
+                            *cs_out=cand[i];*depth_out=d_ord[j];return 0;
+                        }
+                    }
+                }
+            }else if(nac_read_policy_tx_format(mode,0,&cs,&depth)==0 && cs==first){
+                *cs_out=cs;*depth_out=depth;return 0;
+            }
+        }
+    }
+    int use_vpp_tx=appliance && nac_vpp_tx_mapping_active() &&
+                   nac_parse_env_int("NAC_VPP_TX_COLORSPACE",0,3,&cs)==0 &&
+                   nac_parse_env_int("NAC_VPP_TX_COLORDEPTH",8,12,&depth)==0;
+    if((use_vpp_tx ||
+        (!live_appliance &&
+         nac_parse_env_int("NAC_TX_COLORSPACE",0,3,&cs)==0 &&
+         nac_parse_env_int("NAC_TX_COLORDEPTH",8,12,&depth)==0)) &&
+       (depth==8 || depth==10 || depth==12)){
+        int bw_ok=!clock_khz || nac_tmds_khz(clock_khz,cs,depth)<=max_tmds_khz;
+        int cap_ok=!have_dc_cap || nac_dc_cap_supports(dc_cap,cs,depth);
+        if(bw_ok && cap_ok){*cs_out=cs;*depth_out=depth;return 0;}
+    }
+    if(!have_dc_cap)return -1;
+    static const int order_hi[]={2,0,1,3};
+    static const int order_lo[]={2,0,1};
+    const int *order=clock_khz>300000U ? order_hi : order_lo;
+    unsigned n=clock_khz>300000U ? 4U : 3U;
+    static const int depths[]={10,12,8};
+    for(unsigned j=0;j<3U;++j){
+        for(unsigned i=0;i<n;++i){
+            int pick_d=(order[i]==1 && depths[j]==10 && sink_has_12) ? 12 : depths[j];
+            if(!nac_dc_cap_supports(dc_cap,order[i],pick_d))continue;
+            if(clock_khz && nac_tmds_khz(clock_khz,order[i],pick_d)>max_tmds_khz)continue;
+            *cs_out=order[i];*depth_out=pick_d;return 0;
+        }
+    }'''
+assert s.count(tx_old)==1
+s=s.replace(tx_old,tx_new)
+lldv_old='''        int ok=fscanf(f,"%63s",hdr)==1 && !strcmp(hdr,"DolbyVision-Lowlatency");
+        fclose(f);
+        if(ok)return 1;
+    }
+    const char *info_path=getenv("NAC_RX_INFO_PATH");
+    FILE *fi=fopen(info_path && *info_path ? info_path : "/sys/class/hdmirx/hdmirx0/info","r");
+    if(fi){
+        char line[256];
+        int dv=0;
+        while(fgets(line,sizeof(line),fi)){
+            if(value_after_colon(trim(line),"Dolby Vision",&dv) && dv==2){
+                fclose(fi);
+                return 1;
+            }
+        }
+        fclose(fi);
+    }'''
+lldv_new='''        int got=fscanf(f,"%63s",hdr)==1;
+        fclose(f);
+        if(got && !strcmp(hdr,"DolbyVision-Lowlatency"))return 1;
+        if(got && !strcmp(hdr,"DolbyVision-Std"))return 0;
+    }
+    const char *info_path=getenv("NAC_RX_INFO_PATH");
+    FILE *fi=fopen(info_path && *info_path ? info_path : "/sys/class/hdmirx/hdmirx0/info","r");
+    if(fi){
+        char line[256];
+        int dv=0,y422=0;
+        while(fgets(line,sizeof(line),fi)){
+            char *t=trim(line);
+            (void)value_after_colon(t,"Dolby Vision",&dv);
+            if(!strcmp(t,"Color Space: 1-YUV422") || !strcmp(t,"Color Space: YUV422"))y422=1;
+        }
+        fclose(fi);
+        if(dv==2 || (dv==1 && y422))return 1;
+    }'''
+assert s.count(lldv_old)==1
+s=s.replace(lldv_old,lldv_new)
 anchor="    if(xioctl(s->dfd,DRM_IOCTL_MODE_SETCRTC,&crtc))return -1;"
 assert s.count(anchor)==1
 s=s.replace(anchor,"    transfer_panel(s);\n"+anchor+'''
+    nac_restore_primary_plane_alpha(s->dfd,HDMI_CRTC,s->fb.fb_id);
     if(display_held){
         display_held=0;
         if(v13c1_teardown(&held_display))return -1;
@@ -208,8 +537,8 @@ s=s.replace("static int osd_tick(", '#include "overlay.inc"\nstatic int osd_tick
 s=s.replace("    while (read(keyboard", """    if(appliance) { visible=0; presenter_tick(s); }
     const char *state=getenv("NIGHT_ARC_PANEL_STATE");
     if (appliance && !panel_pid && state && !access(state,F_OK) && v13d1_now_sec()>=resume_after) {
-        resume_after=v13d1_now_sec()+1.0;
-        if(!open_overlay(s)) return 0;
+        if(!open_overlay(s)) { resume_after=0; return 0; }
+        resume_after=v13d1_now_sec()+0.2;
     }
     if (panel_pid>0) {
         int status;

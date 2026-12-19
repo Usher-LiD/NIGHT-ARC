@@ -594,7 +594,7 @@ class RuntimeAndUiTests(unittest.TestCase):
                     ov.locale = "zh-CN"
                     ov.web_hidden = False
                     ov.scale = 1
-                    ov.w, ov.h, ov.paint_width, ov.pitch, ov.x, ov.y = 1440, 324, 1440, 1440 * 4, 0, 0
+                    ov.w, ov.h, ov.paint_width, ov.pitch, ov.x, ov.y = 1632, 528, 1632, 1632 * 4, 0, 0
                     ov.fb = bytearray(ov.w * ov.h * 4)
                     ov.font = {16: _FakeFont(), 18: _FakeFont(), 19: _FakeFont(), 22: _FakeFont()}
                     ov.arc = _FakeImg(20, 20)

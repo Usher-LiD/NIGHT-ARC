@@ -26,6 +26,8 @@ sdr12_wire=false
 hdr_exit=false
 hdr10plus=false
 candidate06=false
+candidate08=false
+if [[ ${1:-} == --candidate08-boot ]]; then candidate08=true; shift; set -- --candidate06-boot "$@"; fi
 if [[ ${1:-} == --candidate06-boot ]]; then candidate06=true; shift; set -- --hdr10plus-boot "$@"; fi
 if [[ ${1:-} == --hdr10plus-boot ]]; then hdr10plus=true; shift; set -- --hdr-exit-boot "$@"; fi
 if [[ ${1:-} == --hdr-exit-boot ]]; then hdr_exit=true; shift; set -- --route-recovery-boot "$@"; fi
@@ -142,6 +144,9 @@ if $ll422_queue; then
         patch --fuzz=0 -p1 < "$here/nac-2k-timing.patch"
         patch --fuzz=0 -p1 < "$here/nac-vdin-multires.patch"
         patch --fuzz=0 -p1 < "$here/nac-hdmirx-phy-diag.patch"
+        if $candidate08; then
+            python3 "$here/prepare-candidate08.py"
+        fi
         python3 "$here/test-receiver-stop.py" "$unit.c" "$owner.c" --ll422
         python3 "$here/test-file-owner.py" "$unit.c" "$owner.c"
     fi
@@ -281,6 +286,12 @@ if [[ ${1:-} == --boot || ${1:-} == --vsync-boot || ${1:-} == --slot-boot || $st
                 target="$here/nac-hdr10plus-boot.img"
                 if $candidate06; then
                     target="$here/nac-candidate06-boot.img"
+                    if $candidate08; then
+                        test -s "$scratch/upper/$media/enhancement/amvecm/nac_vpp_tmo.o"
+                        grep -E ' [Tt] nac_vpp_on_vsync_frame(\..*)?$' "$scratch/final-symbols"
+                        grep -E ' [Tt] nac_hdmirx_hdcp_active(\..*)?$' "$scratch/final-symbols"
+                        target="$here/nac-candidate08-boot.img"
+                    fi
                 fi
             fi
         fi

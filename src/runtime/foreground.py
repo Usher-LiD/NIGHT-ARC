@@ -1,4 +1,5 @@
 """Retry the external video route when HDMI becomes ready."""
+import hashlib
 import os
 from contextlib import contextmanager
 import ctypes
@@ -7,7 +8,40 @@ import subprocess
 import sys
 import tempfile
 import time
-from backend import downstream_edid, locked_input, reprobe_hdmi_output
+from backend import (
+    CONFIG_DIR,
+    MAPPING_REQUEST,
+    PRESERVE_MAPPING_UNTIL,
+    _hdcp_session_latched,
+    _read_setting,
+    active_mapping_engine,
+    clear_preserved_mapping,
+    consume_preserved_mapping,
+    downstream_edid,
+    effective_vpp_output_range,
+    expire_preserved_mapping_if_due,
+    hdcp_diag,
+    input_hdr_text,
+    latch_hdcp_session,
+    locked_input,
+    mapping_requested,
+    preserve_mapping_across_rehandshake,
+    reconcile_hdcp_session_latch,
+    refresh_preserved_mapping,
+    reprobe_hdmi_output,
+    sync_vpp_hardware,
+    vpp_engine_active,
+)
+try:
+    from display_owner import downstream_tx_disturbed
+except ImportError:
+    def downstream_tx_disturbed():
+        return False
+try:
+    from plane_layout import restore_primary_plane_opacity
+except ImportError:
+    def restore_primary_plane_opacity(*_args, **_kwargs):
+        return False
 
 BASE=Path(__file__).resolve().parent
 
@@ -72,7 +106,7 @@ def video_profile():
         if rx.get("Color Space")=="3-YUV420" and h>=2160 and w<=2048:
             w*=2
         if (rx.get("Interlace")=="0" and 720<=w<=4096 and 480<=h<=2160
-                and 2300<=rate<=12035 and rx["HDR EOTF"] in ("SDR","SMPTE_ST_2048")):
+                and 2300<=rate<=12035 and rx["HDR EOTF"] in ("SDR","SMPTE_ST_2048","HLG")):
             return w,h,round(rate/100),rx["HDR EOTF"]
     except (OSError,KeyError,ValueError):
         pass
@@ -145,6 +179,52 @@ def _apply_passthrough_env(env, sink, *, for_waiting=False):
             else:
                 env.pop("NAC_TX_COLORSPACE",None)
                 env.pop("NAC_TX_COLORDEPTH",None)
+            engine=active_mapping_engine(rx)
+            if engine=="vpp" or vpp_engine_active(rx):
+                from backend import input_hdr_text, resolve_output_dimensions
+                from nac_output_format import _supported_depths, negotiate_mapped_format, parse_dc_cap
+                screen=CONFIG_DIR/"screens"/hashlib.sha256(bytes(sink)).hexdigest()
+                out_range=effective_vpp_output_range(screen,sink)
+                out_w,out_h=resolve_output_dimensions(parsed,w,h,hz=float(hz))
+                gamut_pref="bt2020" if out_range=="hdr10_peak" else (_read_setting(screen,"sdr_gamut") or "auto")
+                is_lldv_now=input_hdr_text(rx)=="Dolby Vision（LLDV）"
+                lldv_depth_pref="10" if (out_w,out_h)!=(w,h) else (_read_setting(screen,"lldv_depth") or "auto")
+                mapped=negotiate_mapped_format(
+                    parsed,dc_cap,out_w,out_h,float(hz),
+                    is_lldv=is_lldv_now,lldv_depth_pref=lldv_depth_pref,sdr_gamut_pref=gamut_pref
+                )
+                vpp_depth=mapped.bit_depth
+                if (mapped.color_space=="y422" and not (is_lldv_now and lldv_depth_pref=="10")
+                        and 12 in _supported_depths(
+                            parsed,parse_dc_cap(dc_cap),"y422",out_w,out_h,float(hz),
+                            mapped.pixel_clock_mhz,mapped.max_tmds_clock_mhz)):
+                    vpp_depth=12
+                wire="bt2020" if out_range=="hdr10_peak" else (mapped.wire_primaries or "bt2020")
+                gamut_mode="bt2020" if out_range=="hdr10_peak" else (mapped.gamut_mode or wire)
+                env["NAC_VPP_OUTPUT_RANGE"]=out_range
+                env["NAC_VPP_TX_COLORSPACE"]=str(mapped.drm_color_space)
+                env["NAC_VPP_TX_COLORDEPTH"]=str(vpp_depth)
+                env["NAC_VPP_ACTIVE_COLORSPACE"]=mapped.color_space
+                env["NAC_VPP_SDR_PRIMARIES"]=wire
+                env["NAC_VPP_SDR_GAMUT_MODE"]=gamut_mode
+                env["NAC_VPP_OUTPUT_WIDTH"]=str(out_w)
+                env["NAC_VPP_OUTPUT_HEIGHT"]=str(out_h)
+                env["NAC_VPP_DITHER_8BIT"]="1" if mapped.dither_8bit else "0"
+                if mapping_requested() and engine=="vpp":
+                    env["NAC_TX_COLORSPACE"]=str(mapped.drm_color_space)
+                    env["NAC_TX_COLORDEPTH"]=str(vpp_depth)
+                    env["NAC_TX_MAX_TMDS_MHZ"]=str(int(mapped.max_tmds_clock_mhz))
+                    env["NAC_ACTIVE_COLORSPACE"]=mapped.color_space
+                    env["NAC_SDR_PRIMARIES"]=wire
+                    env["NAC_SDR_GAMUT_MODE"]=gamut_mode
+                    env["NAC_OUTPUT_WIDTH"]=str(out_w)
+                    env["NAC_OUTPUT_HEIGHT"]=str(out_h)
+                    env["NAC_OUTPUT_DEPTH"]=str(vpp_depth)
+                    if out_range=="hdr10_peak":
+                        env["NAC_VPP_HDR10_PEAK"]="1"
+                        env.pop("NAC_SINK_SDR_ONLY",None)
+                    else:
+                        env.pop("NAC_VPP_HDR10_PEAK",None)
         return True
     except (OSError,ValueError,ImportError):
         return False
@@ -168,8 +248,9 @@ def monitor_released_receiver(player):
 
 
 def current_sink():
+    import backend as _backend
     try:
-        return downstream_edid()
+        return _backend.downstream_edid()
     except (OSError, ValueError):
         return None
 
@@ -182,6 +263,14 @@ def stop_waiting_ui(ui):
 WAITING_UI_GRACE_SEC = 1.0
 
 
+def _is_confirmed_sdr_input(rx):
+    if not rx or rx.get("HDR EOTF") != "SDR":
+        return False
+    if rx.get("Dolby Vision", "0") not in ("0", ""):
+        return False
+    return input_hdr_text(rx) == "SDR"
+
+
 def wait_for_input(failed_profile=None, released_player=None):
     with monitor_released_receiver(released_player):
         previous = ui = None
@@ -192,13 +281,32 @@ def wait_for_input(failed_profile=None, released_player=None):
             while True:
                 now = time.monotonic()
                 sink = current_sink()
+                if not sink:
+                    if PRESERVE_MAPPING_UNTIL.is_file():
+                        refresh_preserved_mapping(now=now)
+                elif PRESERVE_MAPPING_UNTIL.is_file():
+                    expire_preserved_mapping_if_due(now=now)
                 profile = video_profile() if sink else None
+                if not profile or profile != previous:
+                    reconcile_hdcp_session_latch(locked_input() if profile else None)
+                if profile:
+                    diag = hdcp_diag()
+                    if diag.get("hdcp_sts") or diag.get("handshake_active"):
+                        latch_hdcp_session()
+                    elif _hdcp_session_latched():
+                        from backend import clear_hdcp_session_latch
+                        clear_hdcp_session_latch()
                 if sink != last_sink:
                     stop_waiting_ui(ui)
                     ui = previous = None
                     next_ui, next_probe, backoff = now + WAITING_UI_GRACE_SEC, now + 2, 2
                 elif sink:
                     if profile and profile == previous and (profile != failed_profile or now >= start+5):
+                        if profile[3] == "SDR" and _is_confirmed_sdr_input(_read_rx_for_format()):
+                            try:
+                                MAPPING_REQUEST.unlink(missing_ok=True)
+                            except OSError:
+                                pass
                         return profile, sink
                     if (ui is None or ui.poll() is not None) and now >= next_ui:
                         ui_env = os.environ.copy()
@@ -221,24 +329,91 @@ def wait_for_input(failed_profile=None, released_player=None):
 
 def run_native(native, env, sink):
     proc_env = dict(env) if env is not None else os.environ.copy()
+    rx_now = locked_input()
+    reconcile_hdcp_session_latch(rx_now)
+    diag = hdcp_diag()
+    if rx_now and (diag.get("hdcp_sts") or diag.get("handshake_active")):
+        latch_hdcp_session(rx_now)
+    rx_fmt = _read_rx_for_format() if rx_now else {}
+    if rx_fmt and _is_confirmed_sdr_input(rx_fmt):
+        # Never activate mapping on SDR, while keeping PRESERVE_MAPPING_UNTIL
+        # intact across <8s AVR/player SDR re-handshake bounces (cleared by
+        # main()'s >=8s native SDR dwell or 25s TTL expiry).
+        try:
+            MAPPING_REQUEST.unlink(missing_ok=True)
+        except OSError:
+            pass
+    elif consume_preserved_mapping():
+        try:
+            MAPPING_REQUEST.touch()
+        except OSError:
+            pass
+    else:
+        try:
+            MAPPING_REQUEST.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if active_mapping_engine(rx_now) == "vpp":
+        proc_env["NAC_VPP_ENGINE"] = "1"
+    sync_vpp_hardware()
     _apply_passthrough_env(proc_env, sink, for_waiting=False)
-    # The input timing can stay locked while the projector is unplugged.
-    with subprocess.Popen([str(native), "--appliance", "auto"], env=proc_env) as owner:
-        changed = None
-        while True:
+    exit_code = None
+    saw_sink_change = False
+    try:
+        # The input timing can stay locked while the projector is unplugged.
+        with subprocess.Popen([str(native), "--appliance", "auto"], env=proc_env) as owner:
+            changed = None
+            unenc_ticks = 0
+            while True:
+                try:
+                    exit_code = owner.wait(timeout=.75)
+                    break
+                except subprocess.TimeoutExpired:
+                    if downstream_tx_disturbed():
+                        saw_sink_change = True
+                    rx_live = locked_input()
+                    reconcile_hdcp_session_latch(rx_live)
+                    diag_live = hdcp_diag()
+                    if diag_live.get("hdcp_sts") or diag_live.get("handshake_active"):
+                        unenc_ticks = 0
+                        if not _hdcp_session_latched(rx_live):
+                            if latch_hdcp_session(rx_live):
+                                sync_vpp_hardware()
+                    elif rx_live and _hdcp_session_latched(rx_live):
+                        unenc_ticks += 1
+                        if unenc_ticks >= 3:
+                            from backend import clear_hdcp_session_latch
+                            clear_hdcp_session_latch()
+                            unenc_ticks = 0
+                            sync_vpp_hardware()
+                    else:
+                        unenc_ticks = 0
+                    sampled = current_sink()
+                    if sampled == sink:
+                        changed = None
+                    elif changed is None:
+                        changed = time.monotonic()
+                        saw_sink_change = True
+                    elif time.monotonic()-changed >= 1.5:
+                        print("NAC_HDMI_RECOVERY downstream EDID lost or changed; releasing native route", flush=True)
+                        if MAPPING_REQUEST.is_file():
+                            preserve_mapping_across_rehandshake(force=True)
+                        owner.terminate()
+                        owner.wait()
+                        exit_code = 0
+                        break
+        if exit_code in (78, 79) and MAPPING_REQUEST.is_file():
+            preserve_mapping_across_rehandshake(force=True)
+        elif MAPPING_REQUEST.is_file() and (saw_sink_change or downstream_tx_disturbed()):
+            preserve_mapping_across_rehandshake(force=True)
+        return exit_code
+    finally:
+        if not PRESERVE_MAPPING_UNTIL.is_file():
             try:
-                return owner.wait(timeout=.75)
-            except subprocess.TimeoutExpired:
-                sampled = current_sink()
-                if sampled == sink:
-                    changed = None
-                elif changed is None:
-                    changed = time.monotonic()
-                elif time.monotonic()-changed >= 1.5:
-                    print("NAC_HDMI_RECOVERY downstream EDID lost or changed; releasing native route", flush=True)
-                    owner.terminate()
-                    owner.wait()
-                    return 0
+                MAPPING_REQUEST.unlink(missing_ok=True)
+            except OSError:
+                pass
+            sync_vpp_hardware()
 
 def _resolve_mapping_input():
     from backend import MAPPING_DIMENSIONS, fields
@@ -299,7 +474,7 @@ def run_film():
     else:
         request.unlink(missing_ok=True)
     try:
-        return subprocess.run([
+        cmd = [
             "systemd-run","--wait","--collect","--unit=night-arc-model-capture",
             "--property=BindsTo=night-arc.service","--property=After=night-arc.service",
             "--property=RuntimeDirectory=night-arc-present",
@@ -320,9 +495,46 @@ def run_film():
             *(["--setenv=NAC_SINK_SDR_ONLY=1","--setenv=NAC_NATIVE_SDR_PRIMARIES="+native_primaries] if sdr_only else []),
             *(["--setenv=NAC_HDR10PLUS_QUEUE=1"] if os.environ.get("NAC_HDR10PLUS_QUEUE")=="1" else []),
             "--setenv=NIGHT_ARC_MANUAL_TRIAL=1","--setenv=NIGHT_ARC_OSD_STARTED=1",
-            "/bin/sh",runner,directory,"run","mapping-display"]).returncode
+            "/bin/sh",runner,directory,"run","mapping-display",
+        ]
+        with subprocess.Popen(cmd) as proc:
+            sink_changed_at = None
+            saw_downstream_disturbance = False
+            while True:
+                try:
+                    code = proc.wait(timeout=.5)
+                    break
+                except subprocess.TimeoutExpired:
+                    if downstream_tx_disturbed():
+                        saw_downstream_disturbance = True
+                    if active_mapping_engine() == "vpp":
+                        if request.is_file():
+                            preserve_mapping_across_rehandshake(force=True)
+                        subprocess.run(["systemctl", "stop", "night-arc-model-capture.service"], check=False)
+                        proc.wait()
+                        return 0
+                    sampled_sink = current_sink()
+                    if sampled_sink == sink:
+                        sink_changed_at = None
+                    elif sink_changed_at is None:
+                        sink_changed_at = time.monotonic()
+                        saw_downstream_disturbance = True
+                    elif time.monotonic() - sink_changed_at >= 1.5:
+                        print("NAC_HDMI_RECOVERY downstream EDID lost or changed during film; releasing film route", flush=True)
+                        if request.is_file():
+                            preserve_mapping_across_rehandshake(force=True)
+                        subprocess.run(["systemctl", "stop", "night-arc-model-capture.service"], check=False)
+                        proc.wait()
+                        return 0
+            if code != 0 and (saw_downstream_disturbance or downstream_tx_disturbed() or current_sink() != sink):
+                if request.is_file():
+                    preserve_mapping_across_rehandshake(force=True)
+                code = 0
+            return code
     finally:
-        request.unlink(missing_ok=True)
+        restore_primary_plane_opacity()
+        if not PRESERVE_MAPPING_UNTIL.is_file():
+            request.unlink(missing_ok=True)
 
 
 def run_ll422(player):
@@ -342,6 +554,8 @@ def run_ll422(player):
         with tempfile.TemporaryDirectory(prefix="nac-ll422-film-", dir="/run") as folder:
             result = Path(folder) / "session.json"
             env = os.environ.copy()
+            env.pop("NAC_NATIVE_SESSION", None)
+            env.pop("NAC_VPP_ENGINE", None)
             try:
                 sink = downstream_edid()
                 parsed = parse_sink_edid(sink)
@@ -390,13 +604,54 @@ def run_ll422(player):
                     return 1
             except (OSError, ValueError):
                 return 1
-            code = subprocess.run([sys.executable, "-B", str(player), str(BASE),
-                                   str(result), "--playback"], env=env).returncode
+            with subprocess.Popen([sys.executable, "-B", str(player), str(BASE),
+                                   str(result), "--playback"], env=env) as proc:
+                handed_to_vpp = False
+                sink_changed_at = None
+                saw_downstream_disturbance = False
+                while True:
+                    try:
+                        code = proc.wait(timeout=.5)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if downstream_tx_disturbed():
+                            saw_downstream_disturbance = True
+                        if active_mapping_engine() == "vpp":
+                            if request.is_file():
+                                preserve_mapping_across_rehandshake(force=True)
+                            handed_to_vpp = True
+                            proc.terminate()
+                            proc.wait()
+                            code = 0
+                            break
+                        sampled_sink = current_sink()
+                        if sampled_sink == sink:
+                            sink_changed_at = None
+                        elif sink_changed_at is None:
+                            sink_changed_at = time.monotonic()
+                            saw_downstream_disturbance = True
+                        elif time.monotonic() - sink_changed_at >= 1.5:
+                            print("NAC_HDMI_RECOVERY downstream EDID lost or changed during lldv film; releasing film route", flush=True)
+                            if request.is_file():
+                                preserve_mapping_across_rehandshake(force=True)
+                            handed_to_vpp = True
+                            proc.terminate()
+                            proc.wait()
+                            code = 0
+                            break
+                if handed_to_vpp:
+                    code = 0
+                elif code != 0 and (saw_downstream_disturbance or downstream_tx_disturbed() or current_sink() != sink):
+                    if request.is_file():
+                        preserve_mapping_across_rehandshake(force=True)
+                    code = 0
             if result.exists():
                 result.replace("/run/nac-ll422-last-session.json")
             return code
     finally:
-        request.unlink(missing_ok=True)
+        restore_primary_plane_opacity()
+        if not PRESERVE_MAPPING_UNTIL.is_file():
+            request.unlink(missing_ok=True)
 
 def main():
     prepare_video_owner()
@@ -415,15 +670,20 @@ def main():
             profile,sink=wait_for_input(failed, player)
             failed=None
             env=os.environ.copy()
+            env["NAC_NATIVE_SESSION"]="1"
             if skip_initial: env["NIGHT_ARC_SKIP_INITIAL_FILM"]="1"
             native = (Path(player).with_name("native-ll422-candidate") if player and movie_owner
                       else BASE / ("native-capture-trial" if movie_owner else "native"))
             native_started=time.monotonic()
             code=run_native(native,env,sink)
-            if player and movie_owner and code == 79:
+            engine_now = active_mapping_engine()
+            if player and movie_owner and code == 79 and engine_now != "vpp":
                 skip_initial = run_ll422(Path(player)) != 0
-            elif movie_owner and code==78:
+            elif movie_owner and code==78 and engine_now != "vpp":
                 skip_initial=run_film()!=0
+            elif code in (78, 79) and engine_now == "vpp":
+                preserve_mapping_across_rehandshake()
+                skip_initial = True
             else:
                 if time.monotonic()-native_started>=8.0:
                     from backend import clear_preserved_mapping

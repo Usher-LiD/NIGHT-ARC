@@ -45,11 +45,13 @@ static void stop_presenter(void)
 static void erase_overlay(v13c1_session *s)
 {
     unsigned scale=s->fb.width>=3840 ? 2 : 1;
-    unsigned top=s->fb.height-372*scale;
     unsigned left=s->fb.width<768*scale ? s->fb.width-720*scale : 48*scale;
-    /* Clear the settings panel and the entire previous status-card area. */
-    for (unsigned y=s->fb.height-412*scale;y<s->fb.height-48*scale;y++) {
-        unsigned width=(y<top ? 528 : 720)*scale;
+    unsigned clear_top=s->fb.height>616*scale ? s->fb.height-616*scale : 0;
+    unsigned max_w=s->fb.width>left ? s->fb.width-left : 0;
+    unsigned width=1632*scale;
+    if(width>max_w) width=max_w;
+    /* Clear the full settings panel and status-card area. */
+    for (unsigned y=clear_top;y+48*scale<s->fb.height;y++) {
         memset((char *)s->mem+y*s->dumb.pitch+left*4,0,width*4);
     }
 }

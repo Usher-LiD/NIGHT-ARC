@@ -1,5 +1,6 @@
 """Serve a single output pool using the native foreground's inherited DRM fd."""
 import array
+import errno
 import fcntl
 import hashlib
 import io
@@ -15,7 +16,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
-from backend import fields,mapping_requested,mapping_timing_422,resolve_output_dimensions
+from backend import fields,mapping_requested,mapping_timing_422,preserve_mapping_across_rehandshake,resolve_output_dimensions
 from nac_output_format import (
     HDMI_CONNECTOR_ID,
     colourimetry_matches,
@@ -26,7 +27,40 @@ from nac_output_format import (
     set_connector_color_format,
 )
 from presentation import DisplayFileCleanupError,PlaneCommit,Presentation,receive_pool,register_output_pool,remove_framebuffer
-from plane_layout import properties,query
+from plane_layout import properties,query,set_plane_property
+
+
+_TX_HPD_PATH = Path("/sys/class/amhdmitx/amhdmitx0/hpd_state")
+_TX_READY_PATH = Path("/sys/class/amhdmitx/amhdmitx0/ready")
+_TX_CONFIG_PATH = Path("/sys/class/amhdmitx/amhdmitx0/config")
+_DRM_CONN_STATUS_PATH = Path("/sys/class/drm/card0-HDMI-A-1/status")
+
+
+def downstream_tx_disturbed():
+    try:
+        if _TX_HPD_PATH.exists() and _TX_HPD_PATH.read_text().strip() != "1":
+            return True
+    except OSError:
+        return True
+    try:
+        if _TX_READY_PATH.exists() and _TX_READY_PATH.read_text().strip() != "1":
+            return True
+    except OSError:
+        pass
+    try:
+        if _DRM_CONN_STATUS_PATH.exists() and _DRM_CONN_STATUS_PATH.read_text().strip() != "connected":
+            return True
+    except OSError:
+        pass
+    try:
+        if _TX_CONFIG_PATH.exists():
+            tx = fields(str(_TX_CONFIG_PATH))
+            vic = (tx.get("VIC") or "").strip()
+            if vic == "0" or vic.startswith("0 "):
+                return True
+    except OSError:
+        pass
+    return False
 
 
 @contextmanager
@@ -116,9 +150,15 @@ def fractional_timing(fd, directory, *, fractional=True, nominal=24):
             return
         try:
             policy.write_text(str(original))
-            apply(original)
+            try:
+                apply(original)
+            except OSError as exc:
+                print(f'NIGHT_ARC_FRAC_REVERT_WARN {exc}',flush=True)
         finally:
-            policy.write_text(old)
+            try:
+                policy.write_text(old)
+            except OSError:
+                pass
     try:
         info=vinfo_path.read_text()
         vinfo_hz=_parse_vinfo_hz(info)
@@ -340,18 +380,39 @@ def release_display_pool(drm_fd, queue, fbs, descriptors, remove_fb):
     with ExitStack() as resources:
         for fd in descriptors:
             resources.callback(os.close,fd)
+        detached = True
         if queue is not None:
             try:
                 queue.disable()
                 queue.wait(drm_fd,1)
-            except (OSError,ValueError,RuntimeError) as exc:
+            except (OSError,ValueError,RuntimeError,TimeoutError) as exc:
                 # A lost event cannot grant reuse. A successful blocking atomic
                 # disable serializes behind the old commit, without an event.
                 print("NIGHT_ARC_DETACH_RECOVERY",repr(exc),flush=True)
-                queue.submit.commit(None,0,0)
-        # Until detach succeeds, leave FB ownership on the native DRM file.
-        for fb in fbs:
-            resources.callback(remove_fb,drm_fd,fb)
+                try:
+                    queue.submit.commit(None,0,0)
+                except OSError as retry_exc:
+                    if getattr(queue.submit,"menu",None):
+                        menu_plane,menu_prop,old,active=queue.submit.menu
+                        if active!=old:
+                            set_plane_property(drm_fd,menu_plane,menu_prop,old)
+                    if downstream_tx_disturbed() or retry_exc.errno in (errno.EINVAL,errno.ENODEV):
+                        print("NIGHT_ARC_DETACH_OFFLINE_SKIP",repr(retry_exc),flush=True)
+                        detached = False
+                    else:
+                        raise
+        if detached:
+            # Until detach succeeds, leave FB ownership on the native DRM file.
+            for fb in fbs:
+                resources.callback(remove_fb,drm_fd,fb)
+        else:
+            for fb in fbs:
+                def _best_effort_rmfb(target_fb=fb):
+                    try:
+                        remove_fb(drm_fd,target_fb)
+                    except OSError as rm_exc:
+                        print("NIGHT_ARC_RMFB_OFFLINE_WARN",target_fb,repr(rm_exc),flush=True)
+                resources.callback(_best_effort_rmfb)
 
 
 def read_tx():
@@ -558,8 +619,13 @@ def serve(drm_fd,menu_fb,path):
                     except DisplayFileCleanupError as exc:
                         file_error=exc
                         print("NIGHT_ARC_PRESENT_ERROR",repr(exc),flush=True)
-                    except (OSError,ValueError,RuntimeError,StopIteration) as exc:
-                        print("NIGHT_ARC_PRESENT_ERROR",repr(exc),flush=True)
+                    except (OSError,ValueError,RuntimeError,TimeoutError,StopIteration) as exc:
+                        if downstream_tx_disturbed():
+                            if requested_ns is not None or mapping_requested():
+                                preserve_mapping_across_rehandshake(force=True)
+                            print("NIGHT_ARC_DOWNSTREAM_HPD_EXIT",repr(exc),flush=True)
+                        else:
+                            print("NIGHT_ARC_PRESENT_ERROR",repr(exc),flush=True)
                     finally:
                         try:
                             with ExitStack() as cleanup:

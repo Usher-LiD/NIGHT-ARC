@@ -8,4 +8,22 @@ if [ -f "$release/foreground-reader.py" ] && [ -f /sys/module/aml_media/paramete
     export NIGHT_ARC_SELECT_FILM=1
 fi
 touch /run/night-arc-shader-cache-test /run/night-arc-frac-trial
+if [ ! -f /run/nac-tee-hdcp.done ]; then
+    (
+        i=0
+        while [ "$i" -lt 60 ]; do
+            if [ -x /vendor/bin/tee_hdcp ] && [ -s /var/run/tee-supplicant.pid ] &&
+               kill -0 "$(cat /var/run/tee-supplicant.pid 2>/dev/null)" 2>/dev/null; then
+                sleep 1
+                if LD_LIBRARY_PATH=/vendor/lib:/system/lib /vendor/bin/tee_hdcp >/run/nac-tee-hdcp.log 2>&1; then
+                    cat /sys/class/hdmirx/hdmirx0/nac_hdcp_diag >/dev/null 2>&1 || :
+                    touch /run/nac-tee-hdcp.done
+                    break
+                fi
+            fi
+            i=$((i + 1))
+            sleep 0.5
+        done
+    ) &
+fi
 exec /usr/bin/python3 -u "$release/foreground.py"

@@ -58,6 +58,17 @@ def channel_order(marker):
     return axes if len(set(axes)) == 3 else None
 
 
+def _tx_offline():
+    for name in ("hpd_state", "ready"):
+        p = Path("/sys/class/amhdmitx/amhdmitx0") / name
+        try:
+            if p.exists() and p.read_text().strip() != "1":
+                return True
+        except OSError:
+            return True
+    return False
+
+
 @contextmanager
 def override(read,write,reg,value):
     original = read(reg)
@@ -67,9 +78,18 @@ def override(read,write,reg,value):
             raise RuntimeError(f"Register {reg:x} did not latch {value:x}")
         yield
     finally:
-        write(reg,original)
-        if read(reg) != original:
-            raise RuntimeError(f"Register {reg:x} did not restore {original:x}")
+        try:
+            write(reg,original)
+            if read(reg) != original:
+                if _tx_offline():
+                    print(f"NAC_SDR12_RESTORE_OFFLINE_SKIP reg={reg:x}", flush=True)
+                else:
+                    raise RuntimeError(f"Register {reg:x} did not restore {original:x}")
+        except (OSError, RuntimeError) as exc:
+            if _tx_offline():
+                print(f"NAC_SDR12_RESTORE_OFFLINE_SKIP reg={reg:x} err={exc}", flush=True)
+            else:
+                raise
 
 
 def set_up_carrier(scope, state, read, log, select, pixel):

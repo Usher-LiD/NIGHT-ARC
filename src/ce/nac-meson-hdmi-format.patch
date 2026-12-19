@@ -28,7 +28,7 @@
  	{HDMI_COLORSPACE_RESERVED6, COLORDEPTH_RESERVED}
  };
  
-@@ -296,16 +304,105 @@
+@@ -296,16 +304,122 @@
  	       mode != AMDV_OUTPUT_MODE_SDR8;
  }
  
@@ -128,7 +128,24 @@
 +		HDMI_COLORSPACE_YUV422,
 +		HDMI_COLORSPACE_YUV420,
 +	};
-+	static const int depth_order[] = {10, 8, 12};
++	static const int depth_order[] = {10, 12, 8};
++	static const struct {
++		enum hdmi_colorspace cs;
++		int depth;
++	} auto_order[] = {
++		{HDMI_COLORSPACE_YUV444, 10},
++		{HDMI_COLORSPACE_RGB, 10},
++		{HDMI_COLORSPACE_YUV422, 12},
++		{HDMI_COLORSPACE_YUV420, 10},
++		{HDMI_COLORSPACE_YUV444, 12},
++		{HDMI_COLORSPACE_RGB, 12},
++		{HDMI_COLORSPACE_YUV422, 10},
++		{HDMI_COLORSPACE_YUV420, 12},
++		{HDMI_COLORSPACE_YUV444, 8},
++		{HDMI_COLORSPACE_RGB, 8},
++		{HDMI_COLORSPACE_YUV422, 8},
++		{HDMI_COLORSPACE_YUV420, 8},
++	};
 +	bool force_cs, force_depth, matched = false;
 +	unsigned int i, j;
  
@@ -136,7 +153,7 @@
  	if (!outputmode) {
  		DRM_ERROR("%s current mode empty.\n", __func__);
  		return -EINVAL;
-@@ -317,107 +414,80 @@
+@@ -317,107 +431,77 @@
  		return -EINVAL;
  	}
  
@@ -265,27 +282,15 @@
 -					attr->bitdepth = colordepth_to_bitdepth(COLORDEPTH_24B);
 -					DRM_INFO("[%s]: display colourdepth is forced to %d bits because of current video information code %d\n", __func__,
 -						attr->bitdepth, vic);
-+	for (i = 0; !matched && i < ARRAY_SIZE(cs_order); i++) {
-+		if (force_depth) {
+-				}
++	if (!matched && force_depth) {
++		for (i = 0; i < ARRAY_SIZE(cs_order); i++) {
 +			if (meson_hdmitx_attr_supported(common, outputmode, vic,
 +					cs_order[i], fmt_attr.bitdepth)) {
 +				attr->colorformat = cs_order[i];
 +				attr->bitdepth = fmt_attr.bitdepth;
 +				matched = true;
 +				break;
-+			}
-+		} else {
-+			for (j = 0; j < ARRAY_SIZE(depth_order); j++) {
-+				int d = common->flag_3dfp ? 8 : depth_order[j];
-+				if (meson_hdmitx_attr_supported(common, outputmode, vic,
-+						cs_order[i], d)) {
-+					attr->colorformat = cs_order[i];
-+					attr->bitdepth = d;
-+					matched = true;
-+					break;
- 				}
-+				if (common->flag_3dfp)
-+					break;
  			}
 -			if (common->flag_3dfp) {
 -				attr->bitdepth = colordepth_to_bitdepth(COLORDEPTH_24B);
@@ -294,8 +299,63 @@
 -			} else
 -				DRM_INFO("[%s]: display colourdepth is auto set to %d bits\n", __func__,
 -					attr->bitdepth);
-+			if (matched)
-+				break;
++		}
++	}
++
++	for (i = 0; !matched && i < ARRAY_SIZE(auto_order); i++) {
++		if (common->flag_3dfp && auto_order[i].depth > 8)
++			continue;
++		if (meson_hdmitx_attr_supported(common, outputmode, vic,
++				auto_order[i].cs, auto_order[i].depth)) {
++			attr->colorformat = auto_order[i].cs;
++			attr->bitdepth = auto_order[i].depth;
++			matched = true;
++			break;
  		}
  	}
+ 
+@@ -1897,14 +1981,15 @@
+ 	}
+ 
+ 	if (hdmitx_state->color_force) {
+-		char attr_str[16];
+-
+-		build_hdmitx_attr_str(attr_str, attr->colorformat, attr->bitdepth);
+-		if (hdmitx_common_chk_mode_attr_sup(modename, attr_str)) {
+-			DRM_INFO("color property setting successfully\n");
++		if (!is_amdv_output_dv() &&
++		    meson_hdmitx_attr_supported(tx_comm, modename, vic,
++				attr->colorformat, attr->bitdepth)) {
++			DRM_INFO("color property setting successfully [%d-%d]\n",
++				 attr->colorformat, attr->bitdepth);
+ 		} else {
+ 			hdmitx_state->color_force = false;
+-			DRM_INFO("color property setting failed\n");
++			DRM_INFO("color property setting failed [%d-%d]\n",
++				 attr->colorformat, attr->bitdepth);
+ 		}
+ 	}
+ 
+@@ -2163,9 +2248,20 @@
+ 		hdmitx_state->frac_rate_policy = common->frac_rate_policy;
+ 	}
+ 
++	if (hdmitx_state->color_force) {
++		enum hdmi_vic chk_vic =
++			hdmitx_common_parse_vic_in_edid(common, modename);
++
++		if (is_amdv_output_dv() || chk_vic == HDMI_0_UNKNOWN ||
++		    !meson_hdmitx_attr_supported(common, modename, chk_vic,
++				attr->colorformat, attr->bitdepth))
++			hdmitx_state->color_force = false;
++	}
++
+ 	/*The recovery mode not have composer to set attr*/
+-	if ((!meson_crtc_state->uboot_mode_init && am_hdmi_info.recovery_mode) ||
+-	    (get_hdr_policy() == 1) || (get_amdv_policy() == AMDV_FORCE_OUTPUT_MODE))
++	if (!hdmitx_state->color_force &&
++	    ((!meson_crtc_state->uboot_mode_init && am_hdmi_info.recovery_mode) ||
++	     (get_hdr_policy() == 1) || (get_amdv_policy() == AMDV_FORCE_OUTPUT_MODE)))
+ 		meson_hdmitx_decide_color_attr(common, meson_crtc_state,
+ 						 attr, sequence_id);
  

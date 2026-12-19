@@ -163,9 +163,9 @@ static int nac_pick_tx_color(const struct drm_mode_modeinfo *mode, int *cs_out, 
     static const int order_lo[] = {2, 0, 1};
     const int *order = clock_khz > 300000U ? order_hi : order_lo;
     unsigned n = clock_khz > 300000U ? 4U : 3U;
-    static const int depths[] = {10, 8, 12};
-    for (unsigned i = 0; i < n; ++i) {
-        for (unsigned j = 0; j < 3U; ++j) {
+    static const int depths[] = {10, 12, 8};
+    for (unsigned j = 0; j < 3U; ++j) {
+        for (unsigned i = 0; i < n; ++i) {
             if (!nac_dc_cap_supports(dc_cap, order[i], depths[j])) continue;
             if (clock_khz && nac_tmds_khz(clock_khz, order[i], depths[j]) > max_tmds_khz) continue;
             *cs_out = order[i];
@@ -224,9 +224,101 @@ static int nac_apply_tx_color(int fd, uint32_t connector_id, const struct drm_mo
     return ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a);
 }
 
+static void nac_restore_primary_plane_alpha(int fd, uint32_t crtc_id, uint32_t primary_fb_id)
+{
+    struct drm_set_client_cap cap_univ = {.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1};
+    struct drm_set_client_cap cap_atom = {.capability = DRM_CLIENT_CAP_ATOMIC, .value = 1};
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap_univ) ||
+        ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap_atom))
+        return;
+    uint32_t plane_list[64] = {0};
+    struct drm_mode_get_plane_res pres = {
+        .count_planes = 64,
+        .plane_id_ptr = (uintptr_t)plane_list
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) ||
+        !pres.count_planes || pres.count_planes > 64)
+        return;
+    for (unsigned i = 0; i < pres.count_planes; ++i) {
+        struct drm_mode_get_plane pl = {.plane_id = plane_list[i]};
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl))
+            continue;
+        uint32_t ids[128] = {0};
+        uint64_t values[128] = {0};
+        struct drm_mode_obj_get_properties props = {
+            .obj_id = plane_list[i],
+            .obj_type = DRM_MODE_OBJECT_PLANE,
+            .count_props = 128,
+            .props_ptr = (uintptr_t)ids,
+            .prop_values_ptr = (uintptr_t)values
+        };
+        if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) || props.count_props > 128)
+            continue;
+        uint32_t pid_type = 0, pid_fb = 0, pid_crtc = 0, pid_alpha = 0;
+        uint64_t val_type = 99ULL, val_crtc = 0, val_alpha = 65535ULL;
+        for (unsigned j = 0; j < props.count_props; ++j) {
+            struct drm_mode_get_property p = {.prop_id = ids[j]};
+            if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &p))
+                break;
+            if (!strcmp(p.name, "type")) { pid_type = ids[j]; val_type = values[j]; }
+            else if (!strcmp(p.name, "FB_ID")) { pid_fb = ids[j]; }
+            else if (!strcmp(p.name, "CRTC_ID")) { pid_crtc = ids[j]; val_crtc = values[j]; }
+            else if (!strcmp(p.name, "alpha")) { pid_alpha = ids[j]; val_alpha = values[j]; }
+        }
+        int is_primary = (primary_fb_id && pl.fb_id == primary_fb_id && pl.crtc_id == crtc_id) ||
+                         (pid_type && val_type == 1ULL &&
+                          (pl.crtc_id == crtc_id || val_crtc == (uint64_t)crtc_id || (pl.possible_crtcs & 1U)));
+        if (is_primary) {
+            if (pid_alpha && val_alpha != 65535ULL) {
+                uint32_t obj = plane_list[i], cnt = 1, pid = pid_alpha;
+                uint64_t val = 65535ULL;
+                struct drm_mode_atomic a = {
+                    .count_objs = 1,
+                    .objs_ptr = (uintptr_t)&obj,
+                    .count_props_ptr = (uintptr_t)&cnt,
+                    .props_ptr = (uintptr_t)&pid,
+                    .prop_values_ptr = (uintptr_t)&val,
+                    .flags = 0
+                };
+                if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a)) {
+                    a.flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+                    if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a)) {
+                        struct drm_mode_obj_set_property sp = {
+                            .value = 65535ULL,
+                            .prop_id = pid_alpha,
+                            .obj_id = plane_list[i],
+                            .obj_type = DRM_MODE_OBJECT_PLANE
+                        };
+                        (void)ioctl(fd, DRM_IOCTL_MODE_OBJ_SETPROPERTY, &sp);
+                    }
+                }
+            }
+        } else if (pid_type && val_type == 0ULL && pid_fb && pid_crtc &&
+                   (pl.crtc_id == crtc_id || val_crtc == (uint64_t)crtc_id) &&
+                   (!primary_fb_id || pl.fb_id != primary_fb_id)) {
+            uint32_t obj = plane_list[i], cnt = 2;
+            uint32_t pids[2] = {pid_fb, pid_crtc};
+            uint64_t vals[2] = {0ULL, 0ULL};
+            struct drm_mode_atomic a = {
+                .count_objs = 1,
+                .objs_ptr = (uintptr_t)&obj,
+                .count_props_ptr = (uintptr_t)&cnt,
+                .props_ptr = (uintptr_t)pids,
+                .prop_values_ptr = (uintptr_t)vals,
+                .flags = 0
+            };
+            if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a)) {
+                a.flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+                (void)ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a);
+            }
+        }
+    }
+}
+
 int present_display(struct settings_surface *surface)
 {
     if (ioctl(surface->fd, DRM_IOCTL_MODE_SETCRTC, &surface->crtc)) return -1;
+    nac_restore_primary_plane_alpha(surface->fd, surface->crtc.crtc_id, surface->crtc.fb_id);
     return nac_apply_tx_color(surface->fd, surface->connector, &surface->crtc.mode);
 }
 

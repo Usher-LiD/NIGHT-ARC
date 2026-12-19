@@ -25,15 +25,26 @@ DOWNLOAD = threading.Lock()
 HDMI_RESET = threading.Lock()
 HANDSHAKE_PENDING = Path("/run/nac-hdmi-handshake.pending")
 EDID_ACTIONS = frozenset(("dv-edid-test", "hdr10", "hdr10plus", "restore-edid",
-                          "cec-lipsync", "bluray-1080p-hdr-compat"))
+                          "cec-lipsync", "bluray-1080p-hdr-compat",
+                          "vpp-low-latency", "vpp_low_latency_mode"))
 BT_ACTIONS = frozenset(("scan-bt", "bt-info", "pair", "connect-bt",
                         "disconnect-bt", "remove-bt", "bluetooth"))
 SESSION_KEYS = ("NIGHT_ARC_PRESENT_SOCKET", "NIGHT_ARC_MANUAL_TRIAL",
                 "NIGHT_ARC_FILM_ENTRY", "NIGHT_ARC_OSD_MAP_START", "NIGHT_ARC_SELECT_FILM",
-                "NIGHT_ARC_LL422_PLAYBACK","NIGHT_ARC_ATTACHED_PLANE")
+                "NIGHT_ARC_LL422_PLAYBACK", "NIGHT_ARC_ATTACHED_PLANE",
+                "NAC_NATIVE_SESSION", "NAC_VPP_ENGINE")
 ASSETS = {"/": ("console-live.html", "text/html"), "/console.css": ("console.css", "text/css"),
           "/console-curves.js": ("console-curves.js", "text/javascript"),
           "/console-live.js": ("console-live.js", "text/javascript")}
+VPP_LOW_LATENCY_OPTIONS = {"auto": "自动（81³ 优先）", "auto_allm": "自动（含 ALLM 游戏联动）", "force": "强制开启"}
+VPP_OUTPUT_RANGE_OPTIONS = {"sdr": "SDR（投影标准）", "hdr10_peak": "HDR10 限峰（电视高亮）"}
+VPP_HIGHLIGHT_COLOR_OPTIONS = {"vivid": "鲜艳保色", "natural": "电影自然", "film": "胶片通透"}
+VPP_ADAPT_SPEED_OPTIONS = {"normal": "标准", "calm": "沉稳防闪烁", "fast": "敏捷响应"}
+VPP_SCREEN_OPTIONS = {
+    "vpp_output_range": VPP_OUTPUT_RANGE_OPTIONS,
+    "vpp_highlight_color": VPP_HIGHLIGHT_COLOR_OPTIONS,
+    "vpp_adapt_speed": VPP_ADAPT_SPEED_OPTIONS,
+}
 
 
 def foreground():
@@ -194,6 +205,58 @@ def edid_test_status():
     return test
 
 
+def _backend_str(name, default=""):
+    fn = getattr(backend, name, None)
+    if callable(fn):
+        try:
+            val = fn()
+            if isinstance(val, str):
+                return val
+        except (OSError, ValueError):
+            pass
+    return default
+
+
+def _backend_bool(name, default=None):
+    fn = getattr(backend, name, None)
+    if callable(fn):
+        try:
+            val = fn()
+            if isinstance(val, bool):
+                return val
+        except (OSError, ValueError):
+            pass
+    return default
+
+
+def _sink_supports_hdr10_pq(signal=None):
+    if isinstance(signal, dict) and isinstance(signal.get("sink_hdr10_pq"), bool):
+        return signal["sink_hdr10_pq"]
+    val = _backend_bool("sink_supports_hdr10_pq", None)
+    if val is not None:
+        return val
+    try:
+        caps = backend.sink_capabilities(backend.downstream_edid())
+        if isinstance(caps, (set, frozenset, list, tuple)):
+            return "PQ" in caps
+    except (OSError, ValueError, TypeError):
+        pass
+    return False
+
+
+def _effective_vpp_output_range(screen, stored, pq_ok):
+    if screen is not None:
+        fn = getattr(backend, "effective_vpp_output_range", None)
+        if callable(fn):
+            try:
+                val = fn(screen)
+                if isinstance(val, str) and val in VPP_OUTPUT_RANGE_OPTIONS:
+                    return val
+            except (OSError, ValueError):
+                pass
+    return "hdr10_peak" if (stored == "hdr10_peak" and pq_ok) else "sdr"
+
+
 def snapshot():
     attached=session()
     signal=dict(backend.status())
@@ -203,6 +266,11 @@ def snapshot():
     try:
         screen=backend.calibration_path()
         values={key:backend.calibration_value(screen,key) for key in OPTIONS if key not in ("curve_choice","ordinary_curve","hdr10plus_choice","curve","gamma","hdr10plus_curve")}
+        for key in VPP_SCREEN_OPTIONS:
+            if key not in values:
+                val=backend.calibration_value(screen,key)
+                if isinstance(val,str):
+                    values[key]=val
         if "curve_choice" in OPTIONS:
             curves=backend.curve_settings(screen)
             values["curve_choice"]=curves[0]
@@ -216,6 +284,29 @@ def snapshot():
                 values["hdr10plus_curve"]=backend.hdr10plus_curve_mode(screen)
     except (OSError,ValueError):
         screen,values=None,{}
+    vpp_mode=signal.get("vpp_mode") if isinstance(signal.get("vpp_mode"),str) else _backend_str("vpp_low_latency_mode","auto")
+    if vpp_mode not in VPP_LOW_LATENCY_OPTIONS:
+        vpp_mode="auto"
+    vpp_active=signal.get("vpp_active") if isinstance(signal.get("vpp_active"),bool) else _backend_bool("vpp_engine_active",None)
+    if vpp_active is None:
+        vpp_active=(route=="VPP 映射")
+    engine=signal.get("engine") if isinstance(signal.get("engine"),str) else ("vpp" if vpp_active else ("gpu" if route=="81³ 映射" else "passthrough"))
+    hdcp=signal.get("hdcp") if isinstance(signal.get("hdcp"),str) else (_backend_str("hdcp_status_text","") or "—")
+    allm=signal.get("allm") if isinstance(signal.get("allm"),bool) else False
+    vpp_genlock=_backend_bool("vpp_genlock_enabled",True)
+    vpp_genlock_status=signal.get("vpp_genlock_status") if isinstance(signal.get("vpp_genlock_status"),str) else _backend_str("vpp_genlock_status_text","")
+    sink_hdr10_pq=_sink_supports_hdr10_pq(signal)
+    raw_range=values.get("vpp_output_range") if isinstance(values.get("vpp_output_range"),str) else ""
+    vpp_output_range=raw_range if raw_range in VPP_OUTPUT_RANGE_OPTIONS else "sdr"
+    effective_range=_effective_vpp_output_range(screen,vpp_output_range,sink_hdr10_pq)
+    raw_hl=values.get("vpp_highlight_color") if isinstance(values.get("vpp_highlight_color"),str) else ""
+    vpp_highlight_color=raw_hl if raw_hl in VPP_HIGHLIGHT_COLOR_OPTIONS else "natural"
+    raw_adapt=values.get("vpp_adapt_speed") if isinstance(values.get("vpp_adapt_speed"),str) else ""
+    vpp_adapt_speed=raw_adapt if raw_adapt in VPP_ADAPT_SPEED_OPTIONS else "normal"
+    options_payload=dict(OPTIONS)
+    options_payload.setdefault("vpp_low_latency_mode",VPP_LOW_LATENCY_OPTIONS)
+    for key,mapping in VPP_SCREEN_OPTIONS.items():
+        options_payload.setdefault(key,mapping)
     test=edid_test_status()
     with USAGE_LOCK:
         usage_sample=resources.sample()
@@ -226,7 +317,12 @@ def snapshot():
                 bluray1080pHdrCompat=backend.bluray_1080p_hdr_compat_enabled(),
                 dvEdidTest=test["phase"], dvEdid=test, busy=current_busy(),
                 requested=backend.mapping_requested(), screen=screen.name if screen else None,
-                values=values, options=OPTIONS, curveKey=curve_key, release=RELEASE.name)
+                values=values, options=options_payload, curveKey=curve_key, release=RELEASE.name,
+                vpp_mode=vpp_mode, vpp_active=vpp_active, engine=engine, hdcp=hdcp, allm=allm,
+                vpp_genlock=vpp_genlock, vpp_genlock_status=vpp_genlock_status,
+                sink_hdr10_pq=sink_hdr10_pq, vpp_output_range=vpp_output_range,
+                effective_vpp_output_range=effective_range, vpp_highlight_color=vpp_highlight_color,
+                vpp_adapt_speed=vpp_adapt_speed)
 
 
 def system_info():
@@ -342,11 +438,33 @@ def apply(data):
         finally:
             backend._upstream_cache=(None,0,None)
             _manual_edid_cache=(None,0,"unknown")
-    elif name in OPTIONS:
+    elif name in ("vpp-low-latency","vpp_low_latency_mode"):
+        if value not in VPP_LOW_LATENCY_OPTIONS:
+            raise ValueError("无效的 VPP 低延迟模式")
+        fn=getattr(backend,"set_vpp_low_latency_mode",None)
+        if not callable(fn):
+            raise ValueError("当前固件不支持 VPP 低延迟模式")
+        try:
+            fn(value)
+        finally:
+            _manual_edid_cache=(None,0,"unknown")
+    elif name in ("vpp-genlock","vpp_genlock"):
+        if value in ("on","off"):
+            value=(value=="on")
+        if type(value) is not bool:
+            raise ValueError("无效开关")
+        fn=getattr(backend,"set_vpp_genlock",None)
+        if not callable(fn):
+            raise ValueError("当前固件不支持 Genlock 设置")
+        fn(value)
+    elif name in OPTIONS or name in VPP_SCREEN_OPTIONS:
         path=backend.calibration_path()
+        valid_choices=OPTIONS.get(name,VPP_SCREEN_OPTIONS.get(name,()))
         reset = name in ("peak","black") and value==""
-        if data.get("screen")!=path.name or (not reset and value not in OPTIONS[name]):
+        if data.get("screen")!=path.name or (not reset and value not in valid_choices):
             raise ValueError("显示设备或标定选项已变化，请刷新")
+        if name=="vpp_output_range" and value=="hdr10_peak" and not _sink_supports_hdr10_pq():
+            raise ValueError("当前显示设备不支持 HDR10 PQ，已锁定 SDR")
         backend.save_calibration(path,name,value)
     elif name=="mapping":
         if not isinstance(value,bool) or not session() or not backend.set_mapping_requested(value):
@@ -465,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
                 result=system_info()
             elif method=="POST" and data.get("action") in EDID_ACTIONS:
                 with EDID_LOCK:
-                    if data.get("action")=="cec-lipsync":
+                    if data.get("action") in ("cec-lipsync","bluray-1080p-hdr-compat","vpp-low-latency","vpp_low_latency_mode"):
                         active_release()
                     result=apply(data)
             elif method=="POST" and data.get("action") in BT_ACTIONS:
@@ -508,6 +626,7 @@ if __name__=="__main__":
     if hasattr(backend,"CURVE_CHOICES"):
         OPTIONS["curve_choice"]=backend.CURVE_CHOICES
         OPTIONS.update(hdr10plus_choice=backend.CURVE_CHOICES,ordinary_curve=backend.TONE_CURVES)
+    OPTIONS.update(VPP_SCREEN_OPTIONS)
     NETWORKS=[ipaddress.ip_network(n) for n in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")]
     server=ThreadingHTTPServer(("0.0.0.0",PORT),Handler)
     threading.Thread(target=follow_display,daemon=True,name="follow-hdr-edid").start()

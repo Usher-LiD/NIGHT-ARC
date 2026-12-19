@@ -722,6 +722,7 @@ def build_upstream_edid(
     dv_block: bytes | None = None,
     mapping_enabled: bool = True,
     lipsync_enabled: bool = True,
+    vpp_low_latency_mode: str = "auto",
 ) -> bytes:
     """Build a 256-byte layered upstream EDID following sink geometry/timings and NAC HDR/latency policies."""
     info = parse_sink_edid(sink_edid)
@@ -876,7 +877,7 @@ def build_upstream_edid(
         total_video_ms = max(0, int(video_latency_ms))
     elif lipsync_enabled:
         sink_video_ms = info["video_latency_ms"] if info["video_latency_ms"] is not None else 0
-        nac_base = 175 if (mapping_enabled and any_inj) else 60
+        nac_base = (15 if vpp_low_latency_mode == "force" else 175) if (mapping_enabled and any_inj) else 60
         total_video_ms = nac_base + sink_video_ms
     else:
         total_video_ms = None
@@ -1363,6 +1364,7 @@ def effective_banks(originals, state):
         inject_hdr10plus = bool(state.get("hdr10plus"))
         compat = bool(state.get("bluray_1080p_hdr_compat"))
         lipsync = state.get("cec_lipsync", True)
+        vpp_mode = state.get("vpp_low_latency_mode", "auto")
         block = bytes.fromhex(state.get("dv_block", "")) or None
         if mode == "422" and not block:
             payload = dolby_payload(originals[0]) or LAB_TARGET
@@ -1375,6 +1377,7 @@ def effective_banks(originals, state):
             bluray_1080p_hdr_compat=compat,
             dv_block=block,
             lipsync_enabled=bool(lipsync),
+            vpp_low_latency_mode=vpp_mode,
         )
         return [upstream for _ in originals]
     profiles = originals
@@ -1392,18 +1395,31 @@ def effective_banks(originals, state):
 def _runtime_flags():
     compat = False
     lipsync = True
+    vpp_mode = "auto"
     try:
         import backend
         if hasattr(backend, "bluray_1080p_hdr_compat_enabled"):
             compat = bool(backend.bluray_1080p_hdr_compat_enabled())
         if hasattr(backend, "cec_lipsync_enabled"):
             lipsync = bool(backend.cec_lipsync_enabled())
+        if hasattr(backend, "vpp_low_latency_mode"):
+            mode = backend.vpp_low_latency_mode()
+            if mode in ("auto", "auto_allm", "force"):
+                vpp_mode = mode
     except ImportError:
         pass
-    return compat, lipsync
+    return compat, lipsync, vpp_mode
 
 
-def update_override(kind, value, read_sink, *, bluray_1080p_hdr_compat=None, lipsync_enabled=None):
+def update_override(
+    kind,
+    value,
+    read_sink,
+    *,
+    bluray_1080p_hdr_compat=None,
+    lipsync_enabled=None,
+    vpp_low_latency_mode=None,
+):
     previous = read_state()
     if previous and previous["phase"] != "on":
         if kind == "reset" or value == "off" or value is False:
@@ -1427,10 +1443,11 @@ def update_override(kind, value, read_sink, *, bluray_1080p_hdr_compat=None, lip
                 if kind == flag and value is True:
                     raise ValueError("显示设备已支持")
                 state.pop(flag, None)
-    default_compat, default_lipsync = _runtime_flags()
+    default_compat, default_lipsync, default_vpp_mode = _runtime_flags()
     if sink is not None or "sink_edid" in state:
         state["bluray_1080p_hdr_compat"] = default_compat if bluray_1080p_hdr_compat is None else bool(bluray_1080p_hdr_compat)
         state["cec_lipsync"] = default_lipsync if lipsync_enabled is None else bool(lipsync_enabled)
+        state["vpp_low_latency_mode"] = default_vpp_mode if vpp_low_latency_mode is None else vpp_low_latency_mode
     if kind == "dv" and value == "ll422" and previous_mode != value:
         if sink is None:
             raise ValueError("等待识别显示设备和输入口 EDID")

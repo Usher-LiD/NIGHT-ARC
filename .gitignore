@@ -3,6 +3,7 @@ __pycache__/
 *.so
 *.ko
 *.img
+*.dtb
 *.squashfs
 /src/ce/appliance/native
 /src/ce/appliance/native-capture-trial

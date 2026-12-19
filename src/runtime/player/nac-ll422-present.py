@@ -192,9 +192,15 @@ def sdr_policy():
                     policy.write_text("2")
             else:
                 try:
-                    policy.write_text(saved[1])
+                    try:
+                        policy.write_text(saved[1])
+                    except OSError:
+                        pass
                 finally:
-                    force.write_text(saved[0])
+                    try:
+                        force.write_text(saved[0])
+                    except OSError:
+                        pass
                 applied = None
         stack.callback(switch, False)
         yield switch
@@ -359,7 +365,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                 for key in (0x2800,0x2801):
                     api("glTexParameteri",None,U,U,I)(0x0de1,key,0x2600)
                 warm_x=47 if W<3840 else 95
-                warm_y=708 if H==1080 else 1068 if H==1440 else 1416
+                warm_y=504 if H==1080 else 864 if H==1440 else 1008
                 bind_panel(m,api,warm_ui.value,(warm_x,warm_y,1,1),width=W,height=H)
             raw=(args.preflight or HERE/"ordinary-same.raw").read_bytes()
             if len(raw)!=184320:
@@ -553,18 +559,38 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                 os.close(fd)
             return row
         if args.playback:
-            from backend import MAPPING_REQUEST, mapping_requested
+            from backend import (
+                MAPPING_REQUEST,
+                PRESERVE_MAPPING_UNTIL,
+                hdcp_diag,
+                latch_hdcp_session,
+                mapping_requested,
+                preserve_mapping_across_rehandshake,
+                vpp_low_latency_mode,
+            )
+            from display_owner import downstream_tx_disturbed
             from hdmi_source import legacy_avi
+            import errno
             ready = endpoint.with_suffix(".switchable")
             route = endpoint.with_suffix(".route")
             report.update(delivered=0, presented=0, toggles=0)
             mapped = False
+            tearing_down = False
+            saw_tx_disturbance = False
+            def _check_tx_disturbed():
+                nonlocal saw_tx_disturbance
+                if downstream_tx_disturbed():
+                    saw_tx_disturbance = True
+                return saw_tx_disturbance
             active_reassert_carrier = None
+            carrier_watch_frames = 0
             def on_gamut_wire_change(wire):
+                nonlocal carrier_watch_frames
                 if mapped:
                     switch(True, gamut=1 if wire=="bt709" else 2)
+                    carrier_watch_frames = 36
                     if active_reassert_carrier is not None:
-                        active_reassert_carrier()
+                        active_reassert_carrier(check_tx=True)
             m.on_wire_primaries_change = on_gamut_wire_change
             output_route=ExitStack()
             pending_audit=None
@@ -622,6 +648,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                 for delay in (0, .035, .045, .055):
                     if delay:
                         time.sleep(delay)
+                    _check_tx_disturbed()
                     rx = fields('/sys/class/hdmirx/hdmirx0/info')
                     if rx.get('HDCP14 state') != '0' or rx.get('HDCP22 state') != '0':
                         return False
@@ -636,6 +663,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                 lost_since=None
                 reason=None
                 while time.monotonic()-start<.9:
+                    _check_tx_disturbed()
                     header=live["VDIN"].read_text().splitlines()[0].split()
                     if "active=0" in header or any(x.startswith("epoch=") and x!=f"epoch={epoch}" for x in header):
                         reason="pool retired"
@@ -662,21 +690,32 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                     return "input ended before claim"
                 return None
             def show_native():
-                nonlocal last_status, active_reassert_carrier
+                nonlocal last_status, active_reassert_carrier, carrier_watch_frames
                 active_reassert_carrier = None
+                carrier_watch_frames = 0
                 try:
                     try:
                         queue.wait(drm, 1)
-                    except TimeoutError:
+                    except (TimeoutError, OSError):
                         pass
-                    queue.detach()
                     try:
-                        queue.wait(drm, 1)
-                    except TimeoutError:
-                        pass
+                        queue.detach()
+                    except OSError as exc:
+                        if not (tearing_down or _check_tx_disturbed() or exc.errno in (errno.EINVAL, errno.ENODEV)):
+                            raise
+                        print("NAC_LL422_DETACH_SKIP", repr(exc), flush=True)
+                    else:
+                        try:
+                            queue.wait(drm, 1)
+                        except (TimeoutError, OSError):
+                            pass
                 finally:
                     try:
                         output_route.close()
+                    except (OSError, RuntimeError) as exc:
+                        if not (tearing_down or _check_tx_disturbed()):
+                            raise
+                        print("NAC_LL422_ROUTE_CLOSE_WARN", repr(exc), flush=True)
                     finally:
                         try:
                             switch(False)
@@ -746,167 +785,215 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                             queue.rendering.remove(slot)
                             queue.free.add(slot)
                         startup_slots.discard(slot)
+            selected = False
             try:
-                while True:
-                    count = report["delivered"]
-                    if args.audit_dir and not mapped:
-                        drain_crc()
-                        if not rows:
-                            crc_chunks.clear()
-                    if count % 12 == 0 and not source_valid():
-                        report["end"] = "input changed"
-                        break
-                    if panel_child.poll() is not None:
-                        raise RuntimeError("Playback panel exited")
-                    selected = mapping_requested()
-                    request_seen=clock() if selected and not mapped else None
-                    arm=early_setup and not selected and not mapped and armed_slot is None
-                    if selected and stages:
-                        stages.begin(report["presented"])
-                    try:
-                        if prefetched is None:
-                            row=import_frame(count,with_stats=selected or arm)
-                            report["delivered"]+=1
-                        else:
-                            row,prefetched=prefetched,None
-                            if not selected and m.peak_pending:
-                                m.finish_frame_stats()
-                    except RetiredInputNotice:
-                        reason = classify_input_interruption(from_retired_claim=True)
-                        if not reason:
-                            raise
-                        report["end"] = reason
-                        break
-                    except (OSError, TimeoutError):
-                        reason = classify_input_interruption(from_retired_claim=False)
-                        if not reason:
-                            raise
-                        report["end"] = reason
-                        break
-                    if arm:
-                        # Prepare one real picture before advertising a switch. It remains
-                        # private until the first requested frame has its own output fence.
-                        armed_slot=queue.acquire()
-                        if armed_slot is None:
-                            raise RuntimeError("No output available for native prearm")
-                        startup_slots.add(armed_slot)
-                        _,armed_at=render(armed_slot)
-                        report["prearmed_real_frame"]={"seq":row["seq"],"fence_ns":armed_at}
-                        m.reset(m.ctx)
-                        m.scene_key=None
-                    if not count:
-                        ready.touch()
-                    if selected:
-                        if request_seen is not None and args.audit_dir:
-                            row["request_seen_ns"]=request_seen
-                            report.setdefault("requested_sequences",[row["seq"]])
-                        out = queue.acquire()
-                        if out is None:
-                            raise RuntimeError("No retired output buffer")
-                        setup=None
-                        if not mapped and armed_slot is not None:
-                            row["setup_requested_ns"]=clock()
-                            setup=begin_transport(setup_worker)
-                        signal,seen=render(out,row)
-                        if armed_slot is not None:
-                            queue.rendering.remove(armed_slot)
-                            queue.free.add(armed_slot)
-                            startup_slots.discard(armed_slot)
-                            armed_slot=None
-                        if (((read_before_flip and mapped) or "startup_stats_flushed_ns" in row)
-                                and queue.pending is not None and prefetched is None and
-                                poll.poll(0)==[(ctl.fileno(),select.POLLIN)]):
-                            # This output fence also completes all reads of the private input.
-                            # Unpack one already waiting notice before waiting for the prior flip.
-                            try:
-                                prefetched=import_frame(report["delivered"])
-                            except (RetiredInputNotice, OSError, TimeoutError) as exc:
-                                reason=classify_input_interruption(from_retired_claim=isinstance(exc, RetiredInputNotice))
-                                if not reason:
-                                    raise
-                                # This completed output has never been handed to KMS.
-                                queue.rendering.remove(out)
-                                queue.free.add(out)
-                                report["end"]=reason
+                try:
+                    while True:
+                        count = report["delivered"]
+                        if args.audit_dir and not mapped:
+                            drain_crc()
+                            if not rows:
+                                crc_chunks.clear()
+                        if count % 8 == 0:
+                            diag = hdcp_diag()
+                            vpp_mode = vpp_low_latency_mode()
+                            hdcp_triggered = bool(diag.get("hdcp_sts") or diag.get("handshake_active"))
+                            vpp_triggered = (vpp_mode == "force") or (vpp_mode == "auto_allm" and bool(diag.get("allm")))
+                            if hdcp_triggered or vpp_triggered:
+                                preserve_mapping_across_rehandshake()
+                                if hdcp_triggered:
+                                    latch_hdcp_session()
+                                report["end"] = "hdcp handoff to vpp" if hdcp_triggered else "vpp policy handoff"
+                                print(f"NAC_LL422_HANDOFF_VPP reason={report['end']} count={count}", flush=True)
                                 break
-                            report["delivered"]+=1
-                            row["next_input_released_ns"]=clock()
-                            if read_before_flip:
-                                start_flush()
-                        if queue.pending is not None:
-                            audit_flip(pending_audit if pending_audit is not None else {})
-                            pending_audit=None
-                        trace=args.audit_dir and len(rows)<args.frames
-                        if trace:
-                            row.update(out_slot=out,gpu_fence_ns=signal,gpu_observed_ns=seen,
-                                       rebuilt=bool(m.table_rebuilt),submit_ns=clock())
-                            if stages:
-                                stages.record(row)
-                        buffered=[]
-                        if not mapped and args.startup_overlap:
-                            buffered=prepare_startup(out,row,setup)
-                            if queue.current!=out:
-                                output_route.close()
-                                if "end" in report or not source_valid():
-                                    report.setdefault("end","input changed during HDMI setup")
+                        if count % 12 == 0:
+                            _check_tx_disturbed()
+                        if count % 12 == 0 and not source_valid():
+                            rx_chk = fields('/sys/class/hdmirx/hdmirx0/info')
+                            if rx_chk.get('HDCP14 state', '0') != '0' or rx_chk.get('HDCP22 state', '0') != '0':
+                                preserve_mapping_across_rehandshake()
+                                latch_hdcp_session()
+                                report["end"] = "hdcp handoff to vpp"
+                            else:
+                                report["end"] = "input changed"
+                            break
+                        if panel_child.poll() is not None:
+                            raise RuntimeError("Playback panel exited")
+                        selected = mapping_requested()
+                        request_seen=clock() if selected and not mapped else None
+                        arm=early_setup and not selected and not mapped and armed_slot is None
+                        if selected and stages:
+                            stages.begin(report["presented"])
+                        try:
+                            if prefetched is None:
+                                row=import_frame(count,with_stats=selected or arm)
+                                report["delivered"]+=1
+                            else:
+                                row,prefetched=prefetched,None
+                                if not selected and m.peak_pending:
+                                    m.finish_frame_stats()
+                        except RetiredInputNotice:
+                            _check_tx_disturbed()
+                            reason = classify_input_interruption(from_retired_claim=True)
+                            if not reason:
+                                raise
+                            report["end"] = reason
+                            break
+                        except (OSError, TimeoutError):
+                            _check_tx_disturbed()
+                            reason = classify_input_interruption(from_retired_claim=False)
+                            if not reason:
+                                raise
+                            report["end"] = reason
+                            break
+                        if arm:
+                            # Prepare one real picture before advertising a switch. It remains
+                            # private until the first requested frame has its own output fence.
+                            armed_slot=queue.acquire()
+                            if armed_slot is None:
+                                raise RuntimeError("No output available for native prearm")
+                            startup_slots.add(armed_slot)
+                            _,armed_at=render(armed_slot)
+                            report["prearmed_real_frame"]={"seq":row["seq"],"fence_ns":armed_at}
+                            m.reset(m.ctx)
+                            m.scene_key=None
+                        if not count:
+                            ready.touch()
+                        if selected:
+                            if request_seen is not None and args.audit_dir:
+                                row["request_seen_ns"]=request_seen
+                                report.setdefault("requested_sequences",[row["seq"]])
+                            out = queue.acquire()
+                            if out is None:
+                                raise RuntimeError("No retired output buffer")
+                            setup=None
+                            if not mapped and armed_slot is not None:
+                                row["setup_requested_ns"]=clock()
+                                setup=begin_transport(setup_worker)
+                            signal,seen=render(out,row)
+                            if armed_slot is not None:
+                                queue.rendering.remove(armed_slot)
+                                queue.free.add(armed_slot)
+                                startup_slots.discard(armed_slot)
+                                armed_slot=None
+                            if (((read_before_flip and mapped) or "startup_stats_flushed_ns" in row)
+                                    and queue.pending is not None and prefetched is None and
+                                    poll.poll(0)==[(ctl.fileno(),select.POLLIN)]):
+                                # This output fence also completes all reads of the private input.
+                                # Unpack one already waiting notice before waiting for the prior flip.
+                                try:
+                                    prefetched=import_frame(report["delivered"])
+                                except (RetiredInputNotice, OSError, TimeoutError) as exc:
+                                    reason=classify_input_interruption(from_retired_claim=isinstance(exc, RetiredInputNotice))
+                                    if not reason:
+                                        raise
+                                    # This completed output has never been handed to KMS.
+                                    queue.rendering.remove(out)
+                                    queue.free.add(out)
+                                    report["end"]=reason
                                     break
-                                continue
-                        elif not mapped and args.wire12:
-                            verify=first_carrier_flip(output_route,transport(drm,live_switch,report["transport12"],live_wire,out_w=OUT_W,out_h=OUT_H,hz_tag=HZ_TAG),
-                                                      queue,drm,out)
-                            active_reassert_carrier=getattr(verify,"reassert_carrier",None)
-                        else:
+                                report["delivered"]+=1
+                                row["next_input_released_ns"]=clock()
+                                if read_before_flip:
+                                    start_flush()
+                            if queue.pending is not None:
+                                audit_flip(pending_audit if pending_audit is not None else {})
+                                pending_audit=None
+                            trace=args.audit_dir and len(rows)<args.frames
+                            if trace:
+                                row.update(out_slot=out,gpu_fence_ns=signal,gpu_observed_ns=seen,
+                                           rebuilt=bool(m.table_rebuilt),submit_ns=clock())
+                                if stages:
+                                    stages.record(row)
+                            buffered=[]
+                            if not mapped and args.startup_overlap:
+                                buffered=prepare_startup(out,row,setup)
+                                if queue.current!=out:
+                                    output_route.close()
+                                    if "end" in report or not source_valid():
+                                        report.setdefault("end","input changed during HDMI setup")
+                                        break
+                                    continue
+                            elif not mapped and args.wire12:
+                                verify=first_carrier_flip(output_route,transport(drm,live_switch,report["transport12"],live_wire,out_w=OUT_W,out_h=OUT_H,hz_tag=HZ_TAG),
+                                                          queue,drm,out)
+                                active_reassert_carrier=getattr(verify,"reassert_carrier",None)
+                            else:
+                                if not mapped:
+                                    if os.environ.get("NAC_LL422_OUTPUT_DEPTH") in ("8","10"):
+                                        from nac_ll422_transport import ten_bit_output
+                                        output_route.enter_context(ten_bit_output(drm,live_switch,current_wire=live_wire,out_w=OUT_W,out_h=OUT_H,hz_tag=HZ_TAG))
+                                    else:
+                                        live_switch()
+                                if mapped and active_reassert_carrier is not None:
+                                    active_reassert_carrier(check_tx=(carrier_watch_frames > 0 and carrier_watch_frames % 4 == 1))
+                                    if carrier_watch_frames > 0:
+                                        carrier_watch_frames -= 1
+                                queue.ready(out)
                             if not mapped:
-                                if os.environ.get("NAC_LL422_OUTPUT_DEPTH") in ("8","10"):
-                                    from nac_ll422_transport import ten_bit_output
-                                    output_route.enter_context(ten_bit_output(drm,live_switch,current_wire=live_wire,out_w=OUT_W,out_h=OUT_H,hz_tag=HZ_TAG))
-                                else:
-                                    live_switch()
-                            queue.ready(out)
-                        if not mapped:
-                            marks = {} if args.audit_dir and not report.get("audit_started") else None
-                            audit_flip(row if trace or latency_socket is not None else {}, marks)
-                            if args.audit_dir and not report.get("audit_started"):
-                                report["audit_started"]=True
-                                report["first_mapped_seq"]=row["seq"]
-                                audit_start.set()
-                                marks["sampler_signalled"]=clock()
-                                report["first_flip_work_ns"]=marks
-                            for slot,item in buffered:
-                                if queue.pending is not None:
-                                    audit_flip(pending_audit if pending_audit is not None else {})
-                                item["submit_ns"]=clock()
-                                queue.ready(slot)
-                                item["submit_return_ns"]=clock()
-                                startup_slots.discard(slot)
-                                pending_audit=item if trace or latency_socket is not None else None
-                                report["presented"]+=1
-                        elif trace or latency_socket is not None:
-                            pending_audit=row
-                        if args.audit_dir and len(rows)==args.frames and not crc_closed:
-                            if queue.last_flip[0]-rows[-1]["vblank"]>=3:
-                                drain_crc()
-                                stop_tx.set()
-                                crc_closed=True
-                        report["presented"] += 1
-                    elif mapped:
-                        show_native()
-                    if selected != mapped:
-                        report["toggles"] += 1
-                        if not (selected and args.audit_dir and report["toggles"]==1):
-                            print("NAC_LL422_ROUTE", "mapped" if selected else "native",
-                                  row["seq"], flush=True)
-                    mapped = selected
+                                marks = {} if args.audit_dir and not report.get("audit_started") else None
+                                audit_flip(row if trace or latency_socket is not None else {}, marks)
+                                if args.audit_dir and not report.get("audit_started"):
+                                    report["audit_started"]=True
+                                    report["first_mapped_seq"]=row["seq"]
+                                    audit_start.set()
+                                    marks["sampler_signalled"]=clock()
+                                    report["first_flip_work_ns"]=marks
+                                for slot,item in buffered:
+                                    if queue.pending is not None:
+                                        audit_flip(pending_audit if pending_audit is not None else {})
+                                    item["submit_ns"]=clock()
+                                    queue.ready(slot)
+                                    item["submit_return_ns"]=clock()
+                                    startup_slots.discard(slot)
+                                    pending_audit=item if trace or latency_socket is not None else None
+                                    report["presented"]+=1
+                            elif trace or latency_socket is not None:
+                                pending_audit=row
+                            if args.audit_dir and len(rows)==args.frames and not crc_closed:
+                                if queue.last_flip[0]-rows[-1]["vblank"]>=3:
+                                    drain_crc()
+                                    stop_tx.set()
+                                    crc_closed=True
+                            report["presented"] += 1
+                        elif mapped:
+                            show_native()
+                        if selected != mapped:
+                            report["toggles"] += 1
+                            if not (selected and args.audit_dir and report["toggles"]==1):
+                                print("NAC_LL422_ROUTE", "mapped" if selected else "native",
+                                      row["seq"], flush=True)
+                        mapped = selected
+                except (OSError, TimeoutError, RuntimeError) as exc:
+                    if _check_tx_disturbed():
+                        report["end"] = "downstream hpd lost"
+                        print(f"NAC_LL422_DOWNSTREAM_HPD_EXIT count={report['delivered']} err={exc!r}", flush=True)
+                    else:
+                        raise
+                _check_tx_disturbed()
+                if (mapped or selected or MAPPING_REQUEST.is_file()) and (
+                    saw_tx_disturbance or report.get("end") in ("input rehandshook", "downstream hpd lost")
+                ):
+                    preserve_mapping_across_rehandshake(force=True)
+                    print(f"NAC_LL422_PRESERVE_MAPPING reason={report.get('end')} tx_disturbed={saw_tx_disturbance}", flush=True)
             finally:
+                tearing_down = True
                 if setup_worker is not None:
                     setup_worker.shutdown(wait=True)
-                for slot in startup_slots & queue.rendering:
+                for slot in list(queue.rendering):
                     queue.rendering.remove(slot)
                     queue.free.add(slot)
+                startup_slots.clear()
                 ready.unlink(missing_ok=True)
-                MAPPING_REQUEST.unlink(missing_ok=True)
-                try: show_native()
-                finally: output_route.close()
+                if not PRESERVE_MAPPING_UNTIL.is_file():
+                    MAPPING_REQUEST.unlink(missing_ok=True)
+                try:
+                    show_native()
+                finally:
+                    try:
+                        output_route.close()
+                    except (OSError, RuntimeError) as exc:
+                        print("NAC_LL422_ROUTE_CLOSE_WARN", repr(exc), flush=True)
             return
         for idx in range(args.frames):
             row=import_frame(idx)

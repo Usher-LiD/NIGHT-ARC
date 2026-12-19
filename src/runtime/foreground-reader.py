@@ -1957,6 +1957,13 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
         reference = {signature(samples):n for n,samples in enumerate(ref['frames'])}
     images = {}
     count = 0
+    handoff_to_vpp = False
+    _backend = None
+    if PLAYBACK:
+        try:
+            import backend as _backend
+        except ImportError:
+            _backend = None
     try:
         # A bounded trial fits in this buffer. Flush on close, including on error,
         # so normal telemetry writes do not wait on USB between HDMI frames.
@@ -1977,6 +1984,18 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
             update_source=pending_source.append if mapping and hasattr(mapping,'source_record') else None
             notices = queue_notices(ctl,queue_timing,output[2] if output else None,update_source) if sys.argv[3:] == ['queue'] else log_notices()
             for slot,seq,irq_ns in notices:
+                if PLAYBACK and _backend is not None and count % 8 == 0:
+                    diag = _backend.hdcp_diag()
+                    vpp_mode = _backend.vpp_low_latency_mode()
+                    hdcp_triggered = bool(diag.get('hdcp_sts') or diag.get('handshake_active'))
+                    vpp_triggered = (vpp_mode == 'force') or (vpp_mode == 'auto_allm' and bool(diag.get('allm')))
+                    if hdcp_triggered or vpp_triggered:
+                        _backend.preserve_mapping_across_rehandshake()
+                        if hdcp_triggered:
+                            _backend.latch_hdcp_session()
+                        print(f"NAC_GPU_HANDOFF_VPP reason={'hdcp' if hdcp_triggered else 'vpp_policy'} epoch={EPOCH} count={count}", flush=True)
+                        handoff_to_vpp = True
+                        break
                 acquired_start = clock()
                 id3 = (EPOCH,slot,seq)
                 fd = fcntl.ioctl(ctl,0x40204c75,bytearray(struct.pack('=4Q',*id3,0)),True)
@@ -2047,6 +2066,8 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
                     map_timing['sample_end_ns'] = clock()
                 frames.write(json.dumps(dict(**mapped,**map_timing,**queue_timing,slot=slot,seq=seq,ref=fid,irq_ns=irq_ns,acquire_ns=acquired_start,submit_ns=submit,fence_ns=signaled,observed_ns=observed,return_ns=returned,readback_ns=readback_end,unmatched=None if fid is not None else codes))+'\n')
             print('frames',count,flush=True)
+            if handoff_to_vpp:
+                return
             if PLAYBACK or count != COUNT: raise RuntimeError('Capture stalled or incomplete')
     except ConnectionError as exc:
         if not PLAYBACK or output is None:

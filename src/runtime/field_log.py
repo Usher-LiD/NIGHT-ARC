@@ -25,12 +25,14 @@ JOURNAL_READY = RUN / "nac-field-log/journal-ready"
 TX = Path("/sys/class/amhdmitx/amhdmitx0")
 RX = Path("/sys/class/hdmirx/hdmirx0")
 VIDEO = Path("/sys/class/video")
+VPP = Path("/sys/class/amvecm")
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 LIMIT = 2 * 1024 * 1024
 FILES = 8
 HEARTBEAT = 60
-JOURNAL_PATTERN = (r"NIGHT_ARC_(FIRST_FLIP|SDR_(READY|REQUEST)|PRESENT_ERROR)|NAC_(LL422_ROUTE|OWNER_)|"
+JOURNAL_PATTERN = (r"NIGHT_ARC_(FIRST_FLIP|SDR_(READY|REQUEST)|PRESENT_ERROR)|NAC_(LL422_ROUTE|OWNER_|(?:GPU|LL422)_HANDOFF_VPP)|"
                    r"NAC_HDMI_RECOVERY|V13D1_(ABORT_STALE_MUTE|CONFIRMED|STOP_DEC_RC|CLOSE_VDIN_RC|EXIT_RC|FAIL_|MODE_MATCH)|"
+                   r"nac_vpp|nac_hdcp|"
                    r"observed_ms|timeout|timed out|fail|error|retire|quarantin|reboot|"
                    r"irq .*nobody cared|disabling irq|watchdog|kernel panic|out of memory|oom-kill|"
                    r"Oops|Call trace|Unable to handle|BUG:|hotplug|hdmi.*(hpd|unlock)|"
@@ -162,7 +164,11 @@ def sample():
                                 mapped_route_published=(p / "present.route").is_file()) for k, p in presenters],
                 requested=backend.mapping_requested(), panel_open=(RUN / "night-arc-panel.json").exists()
                 and not (RUN / "night-arc-panel.hidden").exists(), cec_enabled=backend.cec_lipsync_enabled(),
-                cec_status=read(RUN / "nac-lipsync/status"))
+                cec_status=read(RUN / "nac-lipsync/status"),
+                engine=backend.active_mapping_engine(rx),
+                vpp_mode=backend.vpp_low_latency_mode(),
+                vpp_genlock=backend.vpp_genlock_enabled(),
+                hdcp_ver=backend.hdcp_diag().get("hdcp_ver", 0))
 
 
 def signature(state):
@@ -181,7 +187,8 @@ def context():
                        capabilities=sorted(backend.sink_capabilities(edid)))
         screen = backend.CONFIG_DIR / "screens" / digest
         display["settings"] = {key: backend.calibration_value(screen, key) for key in
-                               ("peak", "black", "gamma", "ordinary_curve", "hdr10plus_choice", "lldv_depth","sdr_gamut")}
+                               ("peak", "black", "gamma", "ordinary_curve", "hdr10plus_choice", "lldv_depth",
+                                "sdr_gamut", "vpp_output_range", "vpp_highlight_color", "vpp_adapt_speed")}
     except (ValueError, OSError) as exc:
         display = {"unavailable": str(exc)[:120]}
     try:
@@ -202,6 +209,10 @@ def context():
                                   "GCP.set_avmute:", "VSIF.", "DV."))][:32],
                 video_layer1=read(VIDEO / "video_layer1_state"), rx_hw=read(RX / "hw_info"),
                 rx_phy_diag=read(RX / "nac_phy_diag", 4096), rx_phy_bw4_eq=read(RX / "nac_phy_bw4_eq"),
+                nac_hdcp_diag=read(RX / "nac_hdcp_diag", 4096) or None,
+                nac_vpp_status=read(VPP / "nac_vpp_status", 4096) or None,
+                vpp_policy_env=read(RUN / "night-arc/vpp-policy.env", 4096) or None,
+                hdcp_session_latched=read(RUN / "night-arc/hdcp-session-latched", 256) or None,
                 dma_buf=dict(objects=int(totals[1]), bytes=int(totals[2])) if totals else None,
                 cec_physical_address=read("/sys/class/aocec/physical_addr"))
 

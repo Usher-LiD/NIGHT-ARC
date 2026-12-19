@@ -221,9 +221,9 @@ for width,height in ((1920,1080),(3840,2160)):
                 assert ui.fb[sample-3:sample+1]==ui.fb[sample-740*z*4-3:sample-740*z*4+1]
                 ui.key(106)
                 screen=Path(scratch)/'screen'
-                with patch.object(settings,'mapping_available',return_value=True), patch.object(backend,'mapping_available',return_value=True), patch.object(settings,'calibration_path',return_value=screen), patch.object(backend,'calibration_path',return_value=screen), patch.object(backend,'MAPPING_REQUEST',Path(scratch)/'map'), patch.object(settings,'display_route',return_value='原生直通'), patch.object(backend,'input_hdr_text',return_value='HDR10+（PQ）') as hdr:
+                with patch.object(settings,'mapping_available',return_value=True), patch.object(backend,'mapping_available',return_value=True), patch.object(settings,'calibration_path',return_value=screen), patch.object(backend,'calibration_path',return_value=screen), patch.object(backend,'MAPPING_REQUEST',Path(scratch)/'map'), patch.object(settings,'display_route',return_value='原生直通'), patch.object(settings,'vpp_engine_active_value',return_value=False), patch.object(backend,'vpp_engine_active',return_value=False), patch.object(backend,'input_hdr_text',return_value='HDR10+（PQ）') as hdr:
                     ui.reload()
-                    assert [row[0] for row in ui.rows]==['映射开关','映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.BD_COMPAT_SWITCH,settings.SYNC_SWITCH]
+                    assert [row[0] for row in ui.rows]==['映射开关',settings.VPP_LOW_LATENCY_SWITCH,'映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.BD_COMPAT_SWITCH,settings.SYNC_SWITCH]
                     with patch.object(backend,"CONFIG_DIR",Path(scratch)/"cec-settings"):
                         ui.key(108)
                         while ui.rows[ui.index][0]!=settings.BD_COMPAT_SWITCH: ui.key(108)
@@ -258,8 +258,9 @@ for width,height in ((1920,1080),(3840,2160)):
                         ui.draw()
                         pixels=Image.frombytes("RGBA",(width,height),ui.fb[:],"raw","BGRA")
                         left=ui.x+(720+22)*z
-                        height_per_row=min(27,244//len(ui.rows))
-                        for j in range(len(ui.rows)):
+                        height_per_row=27
+                        shown=len(ui.rows)
+                        for j in range(shown):
                             y=ui.y+(46+j*height_per_row)*z
                             cell=pixels.crop((left-3*z,y,left+75*z,y+(height_per_row-1)*z))
                             box=cell.getchannel("A").point(lambda a:255 if a>205 else 0).getbbox()
@@ -378,9 +379,24 @@ for width,height in ((1920,1080),(3840,2160)):
                     ui.key(352)
                     assert ui.in_list and ui.index==0
                     ui.key(108)
-                    assert ui.index==1 and ui.rows[ui.index][0]=="映射曲线"
+                    assert ui.index==1 and ui.rows[ui.index][0]==settings.VPP_LOW_LATENCY_SWITCH
+                    for loc in ("zh-CN","en"):
+                        ui.locale=loc
+                        for vmode in ("auto","auto_allm","force"):
+                            with patch.object(overlay_mod if "overlay_mod" in globals() else __import__("overlay"),"vpp_low_latency_mode_value",return_value=vmode):
+                                ui.draw()
+                                hlines=getattr(ui,"_last_hint_lines",[])
+                                assert 1<=len(hlines)<=2 and all("…" not in ln for ln in hlines),(loc,vmode,hlines)
+                                if vmode=="auto":
+                                    assert len(hlines)==2,(loc,hlines)
+                                    tail="低延迟处理" if loc=="zh-CN" else "VPP hardware."
+                                    assert hlines[-1].endswith(tail),(loc,hlines)
+                    ui.locale="zh-CN"
+                    ui.draw()
+                    ui.key(108)
+                    assert ui.index==2 and ui.rows[ui.index][0]=="映射曲线"
                     ui.key(103)
-                    assert ui.index==0
+                    assert ui.index==1
                     for key,setting in [('hdr10plus_choice','bt2390'),('gamma','1.10'),('peak','48'),('black','0.005')]:
                         ui.key(108)
                         ui.key(352)

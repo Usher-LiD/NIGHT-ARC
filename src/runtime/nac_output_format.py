@@ -313,7 +313,8 @@ def negotiate_passthrough_format(
 
     dv = str(rx.get("Dolby Vision", "0")).strip()
     hdr_status = str(rx.get("hdmi_hdr_status", "")).strip()
-    if dv == "1" and hdr_status != "DolbyVision-Lowlatency":
+    rx_cs = RX_COLORSPACE_MAP.get(str(rx.get("Color Space", "")).strip())
+    if dv == "1" and hdr_status != "DolbyVision-Lowlatency" and rx_cs != "y422":
         return OutputFormat(
             color_space="rgb",
             bit_depth=8,
@@ -322,23 +323,16 @@ def negotiate_passthrough_format(
             tmds_clock_mhz=calc_tmds_clock_mhz(pclk, "rgb", 8),
             max_tmds_clock_mhz=max_tmds,
         )
-    if dv == "2" or (dv == "1" and hdr_status == "DolbyVision-Lowlatency"):
-        # Keep existing native LLDV passthrough without blocking or color conversion.
-        hdr = sink_info.get("hdr") or {}
-        if hdr.get("dv_lldv") or hdr.get("dv"):
-            lldv_order = ["y422", "y444", "rgb"]
-            if pclk > 300.0:
-                lldv_order.append("y420")
-            picked = _select_first_valid(
-                lldv_order, (12, 10, 8), sink_info, dc_caps, width, height, hz, pclk, max_tmds
-            )
-        else:
-            rx_cs = RX_COLORSPACE_MAP.get(str(rx.get("Color Space", "")).strip())
-            order = ["y444", "rgb", "y422"] + (["y420"] if pclk > 300.0 else [])
-            candidates = ([rx_cs] if rx_cs else []) + [c for c in order if c != rx_cs]
-            picked = _select_first_valid(
-                candidates, (12, 10, 8), sink_info, dc_caps, width, height, hz, pclk, max_tmds
-            )
+    if dv == "2" or (dv == "1" and (hdr_status == "DolbyVision-Lowlatency" or rx_cs == "y422")):
+        # Keep existing native LLDV passthrough in YUV 4:2:2 12-bit when supported by the sink.
+        lldv_order = ["y422", "y444", "rgb"]
+        if pclk > 300.0:
+            lldv_order.append("y420")
+        if rx_cs and rx_cs != "y422":
+            lldv_order = [rx_cs] + [c for c in lldv_order if c != rx_cs]
+        picked = _select_first_valid(
+            lldv_order, (12, 10, 8), sink_info, dc_caps, width, height, hz, pclk, max_tmds
+        )
         cs, depth = picked if picked else ("rgb", 8)
         return OutputFormat(
             color_space=cs,
@@ -349,11 +343,25 @@ def negotiate_passthrough_format(
             max_tmds_clock_mhz=max_tmds,
         )
 
-    preferred = RX_COLORSPACE_MAP.get(str(rx.get("Color Space", "")).strip())
+    preferred = rx_cs
     fallback_order = ["y444", "rgb", "y422"] + (["y420"] if pclk > 300.0 else [])
     candidates = ([preferred] if preferred else []) + [c for c in fallback_order if c != preferred]
+    rx_eotf = str(rx.get("HDR EOTF", "")).strip()
+    rx_depth = str(rx.get("Color Depth", "")).strip()
+    use_depth_first = pclk > 300.0 and (
+        preferred is None or rx_eotf in ("SMPTE_ST_2048", "HLG") or rx_depth in ("10", "12")
+    )
     picked = _select_first_valid(
-        candidates, (12, 10, 8), sink_info, dc_caps, width, height, hz, pclk, max_tmds
+        candidates,
+        (12, 10, 8),
+        sink_info,
+        dc_caps,
+        width,
+        height,
+        hz,
+        pclk,
+        max_tmds,
+        depth_first=use_depth_first,
     )
     cs, depth = picked if picked else ("rgb", 8)
     return OutputFormat(
@@ -446,19 +454,35 @@ def negotiate_mapped_format(
             )
 
     candidates = ["y444", "rgb", "y422"]
-    picked = _select_first_valid(
-        candidates, (10, 8), sink_info, dc_caps, width, height, hz, pclk, max_tmds, depth_first=True
-    )
-    if picked is None and pclk > 300.0:
+    if pclk > 300.0:
         picked = _select_first_valid(
-            ["y420"], (10, 8), sink_info, dc_caps, width, height, hz, pclk, max_tmds, depth_first=True
+            candidates, (10,), sink_info, dc_caps, width, height, hz, pclk, max_tmds, depth_first=True
+        )
+        if picked == ("y422", 10) and lldv_depth_pref != "10":
+            if 12 in _supported_depths(sink_info, dc_caps, "y422", width, height, hz, pclk, max_tmds):
+                picked = ("y422", 12)
+        if picked is None:
+            picked = _select_first_valid(
+                ["y422"], (12, 10), sink_info, dc_caps, width, height, hz, pclk, max_tmds, depth_first=True
+            )
+        if picked is None:
+            picked = _select_first_valid(
+                ["y420"], (10, 12), sink_info, dc_caps, width, height, hz, pclk, max_tmds, depth_first=True
+            )
+        if picked is None:
+            picked = _select_first_valid(
+                candidates + ["y420"], (8,), sink_info, dc_caps, width, height, hz, pclk, max_tmds, depth_first=True
+            )
+    else:
+        picked = _select_first_valid(
+            candidates, (10, 8), sink_info, dc_caps, width, height, hz, pclk, max_tmds, depth_first=True
         )
     cs, depth = picked if picked else ("rgb", 8)
     gamut_mode, wire_primaries = resolve_sdr_gamut(sink_info, cs, sdr_gamut_pref)
     return OutputFormat(
         color_space=cs,
         bit_depth=depth,
-        wire12=False,
+        wire12=(cs == "y422" and depth == 12),
         dither_8bit=(depth == 8),
         wire_primaries=wire_primaries,
         gamut_mode=gamut_mode,

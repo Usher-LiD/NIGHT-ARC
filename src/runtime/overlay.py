@@ -9,8 +9,21 @@ from ui_status import network_status, ResourceUsage, set_panel_visible
 from ui_language import translate
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
-from settings import ROOT, TABS, SYSTEM_PAGES, Settings, EDIT_LABELS, ENTER, BACK, VIDEO_SWITCHES, DEPTH_SWITCH, option_text, CURVE_CHOICES
+from settings import (ROOT, TABS, SYSTEM_PAGES, Settings, EDIT_LABELS, ENTER, BACK,
+                      VIDEO_SWITCHES, DEPTH_SWITCH, GAMUT_SWITCH, option_text, CURVE_CHOICES,
+                      VPP_LOW_LATENCY_SWITCH, VPP_OUTPUT_RANGE_SWITCH, VPP_HIGHLIGHT_COLOR_SWITCH,
+                      VPP_ADAPT_SPEED_SWITCH, VPP_GENLOCK_SWITCH, VPP_LOW_LATENCY_OPTIONS,
+                      VPP_LOW_LATENCY_HINTS, VPP_OUTPUT_RANGE_OPTIONS, VPP_HIGHLIGHT_COLOR_OPTIONS,
+                      VPP_ADAPT_SPEED_OPTIONS, vpp_low_latency_mode_value, vpp_engine_active_value)
 from backend import display_route, fields, SDR_GAMUT_OPTIONS
+
+_PICKER_OPTIONS={
+    "sdr_gamut":SDR_GAMUT_OPTIONS,
+    "vpp_low_latency_mode":VPP_LOW_LATENCY_OPTIONS,
+    "vpp_output_range":VPP_OUTPUT_RANGE_OPTIONS,
+    "vpp_highlight_color":VPP_HIGHLIGHT_COLOR_OPTIONS,
+    "vpp_adapt_speed":VPP_ADAPT_SPEED_OPTIONS,
+}
 
 
 def output_ink():
@@ -22,7 +35,7 @@ def output_ink():
 
 
 class Overlay(Settings):
-    usage_top = 256
+    usage_top = 452
     usage_row_height = 22
 
     def prepare_refresh(self):
@@ -90,7 +103,7 @@ class Overlay(Settings):
         self.web_hidden=bool(self.panel_path and self.panel_path.with_suffix(".hidden").exists())
         self.scale=2 if width>=3840 else 1
         self.pitch=pitch
-        self.w,self.h=1440*self.scale,324*self.scale
+        self.w,self.h=1632*self.scale,528*self.scale
         self.x=min(48*self.scale,max(0,width-720*self.scale))
         self.paint_width=min(self.w,width-self.x)
         self.y=height-self.h-48*self.scale
@@ -113,10 +126,24 @@ class Overlay(Settings):
         self.init_navigation()
         if self.web_hidden: self.clear_panel()
 
+    def _video_viewport_first(self,visible=None):
+        if visible is None:
+            visible=max(16,len(self.rows))
+        max_first=max(0,len(self.rows)-visible)
+        scroll=getattr(self,"video_scroll",0)
+        if self.index<scroll:
+            scroll=self.index
+        elif self.index>=scroll+visible:
+            scroll=self.index-(visible-1)
+        scroll=max(0,min(scroll,max_first))
+        self.video_scroll=scroll
+        return scroll
+
     def status_rows(self):
         rows=[("处理方式",display_route(),None) if k=="当前画面" else (k,v,a)
               for k,v,a in super().status_rows()]
-        gamut="--" if rows[0][1]=="等待信号" else self.input_gamut(202).decode("ascii")
+        hdmi_in=next((v for k,v,_ in rows if k=="HDMI 输入"),"等待信号")
+        gamut="--" if hdmi_in=="等待信号" else self.input_gamut(202).decode("ascii")
         rows.insert(2,("输入色域","未声明或未锁定" if gamut=="--" else gamut,None))
         rows.append(("局域网",network_status(),None))
         return rows
@@ -216,48 +243,96 @@ class Overlay(Settings):
                 while value and f.getlength(value+"…")>limit*z: value=value[:-1]
                 value+="…"
             d.text(((origin_x+x)*z,y*z),value,font=f,fill=ink.get(color,color))
+        def wrap_hint_lines(value,width,size=16):
+            full=tr(str(value)).strip()
+            if not full:
+                return []
+            f=self.font[size]
+            max_px=max(1,width*z)
+            if f.getlength(full)<=max_px:
+                return [full]
+            cut=len(full)
+            while cut>1 and f.getlength(full[:cut])>max_px:
+                cut-=1
+            # Prefer a natural clause/word break where BOTH line 1 and line 2 fit in max_px.
+            seps=(("；",True),("; ",True),(" · ",False),("，",True),(", ",True),("、",True),(" ",False))
+            for require_both_fit in (True,False):
+                min_pos=1 if require_both_fit else max(1,cut*60//100)
+                for sep,keep_sep in seps:
+                    search_end=min(len(full),cut+(0 if keep_sep else len(sep)))
+                    pos=full.rfind(sep,min_pos,search_end+1)
+                    while pos>=min_pos:
+                        end1=pos+(len(sep.rstrip()) if keep_sep else 0)
+                        l1=full[:end1].rstrip()
+                        l2=full[pos+len(sep):].lstrip(" ·")
+                        if l1 and f.getlength(l1)<=max_px and (not require_both_fit or f.getlength(l2)<=max_px):
+                            if f.getlength(l2)>max_px:
+                                while l2 and f.getlength(l2+"…")>max_px:
+                                    l2=l2[:-1]
+                                l2+="…"
+                            return [l1,l2] if l2 else [l1]
+                        pos=full.rfind(sep,min_pos,pos)
+            l1=full[:cut].rstrip()
+            l2=full[cut:].lstrip()
+            if f.getlength(l2)>max_px:
+                while l2 and f.getlength(l2+"…")>max_px:
+                    l2=l2[:-1]
+                l2+="…"
+            return [l1,l2] if l2 else [l1]
+        def draw_hint(x,value,width,color="#97dbff"):
+            lines=wrap_hint_lines(value,width,16)
+            self._last_hint_lines=lines
+            if len(lines)==1:
+                d.text(((origin_x+x)*z,492*z),lines[0],font=self.font[16],fill=ink.get(color,color))
+            elif len(lines)>=2:
+                d.text(((origin_x+x)*z,482*z),lines[0],font=self.font[16],fill=ink.get(color,color))
+                d.text(((origin_x+x)*z,502*z),lines[1],font=self.font[16],fill=ink.get(color,color))
+            return len(lines)
         def rect(x,y,w,h,color):
             d.rectangle(((origin_x+x)*z,y*z,(origin_x+x+w)*z-1,(y+h)*z-1),fill=color)
         def measure(label,size=19,raw=False):
             return int(self.font[size].getlength(str(label) if raw else tr(str(label)))/z+1)
         def cell_text(x,y,w,h,label,size=19,color="#e7f0fb",raw=False,left=False):
             if not label: return
-            if not raw: label=tr(label)
+            text_val=str(label) if raw else tr(label)
             font=self.font[size]
-            a,b,r,base=font.getbbox(str(label))
+            max_px=max(1,(w-4)*z)
+            if font.getlength(text_val)>max_px:
+                while text_val and font.getlength(text_val+"…")>max_px:
+                    text_val=text_val[:-1]
+                text_val+="…"
+            a,b,r,base=font.getbbox(text_val)
             glyph=Image.new("RGBA",(max(1,r-a),max(1,base-b)))
-            ImageDraw.Draw(glyph).text((-a,-b),str(label),font=font,fill=ink.get(color,color))
+            ImageDraw.Draw(glyph).text((-a,-b),text_val,font=font,fill=ink.get(color,color))
             bounds=glyph.getchannel("A").getbbox()
             if not bounds: return
             glyph=glyph.crop(bounds)
-            if glyph.width>(w-4)*z:
-                scale=(w-4)*z/glyph.width
-                glyph=glyph.resize(((w-4)*z,max(1,round(glyph.height*scale))),Image.Resampling.LANCZOS)
-            offset=0 if left else (w*z-glyph.width)//2
+            offset=0 if left else max(0,(w*z-glyph.width)//2)
             im.alpha_composite(glyph,((origin_x+x)*z+offset,y*z+(h*z-glyph.height)//2))
         pane=286
         if self.tab:
             system=TABS[self.tab]=="系统设置"
             content_x=30+max(map(measure,SYSTEM_PAGES))+16 if system else 0
-            names=min(260,max((measure(k,raw=isinstance(act,tuple) and act[0] in ("wifi","bt"))+12 for k,_,act in self.rows),default=80))
+            row_font_size=19 if system else 18
+            names=min(320,max((measure(k,size=row_font_size,raw=isinstance(act,tuple) and act[0] in ("wifi","bt"))+14 for k,_,act in self.rows),default=80))
             controls=content_x+22+names+10
             options_width=0
             for name,v,action in self.rows:
                 if TABS[self.tab]=="画面处理" and name in VIDEO_SWITCHES and action not in (None,"edid_restore"):
-                    required=2*(max(map(measure,VIDEO_SWITCHES[name]))+18)+4
+                    required=2*(max(measure(opt,size=18) for opt in VIDEO_SWITCHES[name])+18)+6
                 else:
-                    required=measure(v)+18
-                    if action in ("peak","black"): required+=62
-                    if action=="sdr_gamut":
-                        required=max(measure(option_text(action,key)) for key in SDR_GAMUT_OPTIONS)+30
+                    required=measure(v,size=row_font_size)+20
+                    if action in ("peak","black"): required+=64
+                    if action in _PICKER_OPTIONS:
+                        required=max(required,max(measure(option_text(action,key),size=18) for key in _PICKER_OPTIONS[action])+34)
                     if action in ("ordinary_curve","hdr10plus_choice"):
-                        required=max(measure(option_text(action,key)) for key in CURVE_CHOICES if key!="source" or action=="hdr10plus_choice")+30
+                        required=max(required,max(measure(option_text(action,key),size=18) for key in CURVE_CHOICES if key!="source" or action=="hdr10plus_choice")+34)
                 options_width=max(options_width,required)
-            pane=min(720,max(content_x+pane,controls+options_width+22))
+            pane=min(900,max(content_x+pane,controls+options_width+24))
             if self.pending or self.edit: pane=max(pane,360)
             val_width=pane-controls-22
-        rect(0,0,720+pane,324,(20,27,35,160))
-        rect(0,0,3,324,ink.get("#7bd1ff","#7bd1ff"))
+        rect(0,0,720+pane,528,(20,27,35,160))
+        rect(0,0,3,528,ink.get("#7bd1ff","#7bd1ff"))
         im.paste(ink.get("#7bd1ff","#7bd1ff"),(18*z,24*z-self.arc.height//2,
                  18*z+self.arc.width,24*z-self.arc.height//2+self.arc.height),self.arc)
         text(62,10,"NIGHT ARC",22)
@@ -275,53 +350,100 @@ class Overlay(Settings):
         values={k:str(v) for k,v,_ in (self.rows if self.tab==0 else self.overview_rows())}
         def value(key):
             return values.get(key,"—")
+        vpp_active=vpp_engine_active_value()
+        pic_lines=["当前处理  "+value("画面处理"),
+                   "HDCP 状态  "+value("HDCP 状态")]
+        if vpp_active:
+            pic_lines.append("锁相与延迟  "+value("锁相与延迟"))
+        pic_lines.append("建议前端音频延迟  "+value("建议前端音频延迟"))
+        if "幕面亮度峰值" in values or "幕面黑位亮度" in values:
+            if len(pic_lines)>=4:
+                pic_lines.append("幕面标定  "+value("幕面亮度峰值")+" / "+value("幕面黑位亮度"))
+            else:
+                pic_lines.extend(k+"  "+value(k) for k in ("幕面亮度峰值","幕面黑位亮度") if k in values)
         groups=[
             (("HDMI 输入",[value("HDMI 输入"),value("输入格式"),"色域  "+value("输入色域")]),
              ("HDMI 输出",[value("HDMI 输出"),value("输出格式"),"色域  "+value("输出色域")])),
             (("EDID",[value("EDID"),"显示设备声明  "+value("显示设备声明"),
                           "输入口声明  "+value("输入口声明"),"手动注入  "+value("手动注入")]),
-             ("画面处理",["当前处理  "+value("画面处理"),
-                          "建议前端音频延迟  "+value("建议前端音频延迟")]+
-                         [k+"  "+value(k) for k in ("幕面亮度峰值","幕面黑位亮度") if k in values]))]
+             ("画面处理",pic_lines))]
         groups=[[(tr(title),[tr(line) for line in lines]) for title,lines in row] for row in groups]
         font=self.font[16]
-        top=43
-        for row,sections in enumerate(groups):
-            needed=[max(font.getlength(line) for line in lines)/z+3 for _,lines in sections]
-            # Keep equal columns until one needs some of its neighbour's space.
-            left=max(190,min(484,round(337+max(0,needed[0]-337)-max(0,needed[1]-337))))
-            bottom=top
-            for (title,lines),x,width in zip(sections,(18,33+left),(left,674-left)):
-                text(x+(width-self.font[19].getlength(title)/z)/2,top,title,19,"#97dbff")
-                y=top+23
-                for line in lines:
-                    pixels=int(font.getlength(line))+2*z
-                    if pixels<=width*z:
-                        text(x,y,line,16)
-                        y+=19
+        def wrap_status_lines(raw_lines,width):
+            max_px=width*z
+            out=[]
+            for line in raw_lines:
+                if font.getlength(line)<=max_px:
+                    out.append(line)
+                    continue
+                if "  " in line:
+                    head,tail=line.split("  ",1)
+                    if head and font.getlength(head)<=max_px:
+                        out.append(head)
+                        rem="  "+tail
+                        while rem and font.getlength(rem)>max_px:
+                            cut=len(rem)
+                            while cut>3 and font.getlength(rem[:cut])>max_px:
+                                cut-=1
+                            sep=max(rem.rfind(" · ",3,cut),rem.rfind(", ",3,cut),rem.rfind(" ",3,cut))
+                            if sep>2:
+                                out.append(rem[:sep].rstrip(","))
+                                rem="  "+rem[sep:].lstrip(" ·,")
+                            else:
+                                out.append(rem[:cut])
+                                rem="  "+rem[cut:].lstrip()
+                        if rem.strip():
+                            out.append(rem)
+                        continue
+                rem=line
+                indent=""
+                while rem and font.getlength(indent+rem)>max_px:
+                    full=indent+rem
+                    cut=len(full)
+                    while cut>len(indent)+2 and font.getlength(full[:cut])>max_px:
+                        cut-=1
+                    sep=max(full.rfind(" · ",len(indent)+1,cut),full.rfind(", ",len(indent)+1,cut),full.rfind(" ",len(indent)+1,cut))
+                    if sep>len(indent)+1:
+                        out.append(full[:sep].rstrip(","))
+                        rem=full[sep:].lstrip(" ·,")
                     else:
-                        height=max(1,round(22*z*width*z/pixels))
-                        strip=Image.new("RGBA",(pixels,22*z))
-                        ImageDraw.Draw(strip).text((0,0),line,font=font,fill=ink.get("#e7f0fb","#e7f0fb"))
-                        im.alpha_composite(strip.resize((width*z,height),Image.Resampling.LANCZOS),
-                                           (x*z,y*z))
-                        y+=(height+z-1)//z
-                bottom=max(bottom,y)
-            rect(23+left,top+3,1,bottom-top,"#304452")
+                        out.append(full[:cut])
+                        rem=full[cut:].lstrip()
+                    indent="  "
+                if rem:
+                    out.append(indent+rem)
+            return out
+        row_tops=(46,172)
+        row_limits=(160,414)
+        left=337
+        line_step=21
+        for row,sections in enumerate(groups):
+            top=row_tops[row]
+            limit_y=row_limits[row]
+            for (title,lines),x,width in zip(sections,(18,33+left),(left-6,674-left)):
+                text(x+(width-self.font[19].getlength(title)/z)/2,top,title,19,"#97dbff")
+                y=top+24
+                for line in wrap_status_lines(lines,width):
+                    if y+16>limit_y:
+                        break
+                    text(x,y,line,16,limit=width)
+                    y+=line_step
+            rect(23+left,top+3,1,limit_y-top-3,"#304452")
             if row==0:
-                rect(16,bottom+3,688,1,"#304452")
-            top=bottom+7
-        rect(16,232,688,1,"#304452")
-        text(18,234,"局域网",16,"#97dbff")
-        text(94,234,value("局域网"),16,limit=610)
+                rect(16,164,688,1,"#304452")
+        rect(16,418,688,1,"#304452")
+        text(18,423,"局域网",16,"#97dbff")
+        text(94,423,value("局域网"),16,limit=610)
         usage=self.usage_rows()
         for i,values_in_row in enumerate(usage):
             im.paste(self.usage_row(*values_in_row,ink),(0,(self.usage_top+i*self.usage_row_height)*z))
         origin_x=720
         if TABS[self.tab]=="画面处理":
-            row_height=min(27,244//max(1,len(self.rows)))
-            for j,(name,value,action) in enumerate(self.rows):
-                y=47+row_height*j
+            row_height=27
+            first=self._video_viewport_first()
+            visible=len(self.rows)-first
+            for j,(name,value,action) in enumerate(self.rows[first:first+visible],first):
+                y=47+row_height*(j-first)
                 if self.in_list and self.index==j: rect(12,y-1,pane-24,row_height-1,(48,76,96,215))
                 cell_text(22,y-1,names,row_height-1,name,18,left=True)
                 if name in VIDEO_SWITCHES and action not in (None,"edid_restore"):
@@ -338,26 +460,43 @@ class Overlay(Settings):
                     cell_text(controls,y-1,val_width-18,row_height-1,value+(" cd/m²" if action in ("peak","black") and value!="未标定" else ""),18,"#b7d3e4" if action else "#66727d")
                     if action and action!="edid_restore": cell_text(controls+val_width-18,y-1,18,row_height-1,"▾")
             hint=self.message
-            if self.in_list and self.rows and self.rows[self.index][0]==DEPTH_SWITCH and hint in ("","操作完成"):
-                hint="下次播放 LLDV 时生效"
-            if self.in_list and self.rows and self.rows[self.index][0]=="映射输出色域" and hint in ("","操作完成"):
-                hint="观影中实时生效"
-            if self.in_list and self.rows and self.rows[self.index][2]=="cec-lipsync" and hint in ("","操作完成"):
-                from backend import cec_lipsync_status, suggested_audio_delay_text
-                hint=f"{cec_lipsync_status()} · 建议前端音频延迟 {suggested_audio_delay_text()}"
-            if self.in_list and self.rows and self.rows[self.index][2]=="bluray-1080p-hdr-compat" and hint in ("","操作完成"):
-                hint="非 4K 设备开启 HDR/DV 时追加 2160p24"
-            if self.in_list and self.rows and self.rows[self.index][0] in ("EDID 注入 HDR10","EDID 注入 HDR10+") and hint in ("","操作完成"):
-                hint="HDR10+ 注入包含基础 HDR10"
-            text(20,294,hint,16,"#97dbff",limit=pane-40)
+            if self.picker and self.picker[1]=="vpp_low_latency_mode" and hint in ("","操作完成"):
+                hint=VPP_LOW_LATENCY_HINTS.get(self.picker[2][self.choice],"")
+            elif self.in_list and self.rows and hint in ("","操作完成"):
+                row_name,_,row_act=self.rows[self.index]
+                if row_name==VPP_LOW_LATENCY_SWITCH:
+                    hint=VPP_LOW_LATENCY_HINTS.get(vpp_low_latency_mode_value(),"")
+                elif row_name==VPP_OUTPUT_RANGE_SWITCH:
+                    hint="当前显示设备不支持 HDR10 PQ，已锁定 SDR" if row_act is None else "SDR 为投影标准输出；HDR10 限峰适配支持 PQ 的电视"
+                elif row_name==GAMUT_SWITCH:
+                    hint="HDR10 限峰模式下容器固定为 BT.2020" if row_act is None else "观影中实时生效"
+                elif row_name==VPP_HIGHLIGHT_COLOR_SWITCH:
+                    hint="控制 VPP 高光饱和度滚降，仅 VPP 模式生效"
+                elif row_name==VPP_ADAPT_SPEED_SWITCH:
+                    hint="控制 VPP 帧间亮度平滑响应速度"
+                elif row_name==VPP_GENLOCK_SWITCH:
+                    hint="微调像素时钟相位防止帧重复或丢帧"
+                elif row_name==DEPTH_SWITCH:
+                    hint="下次播放 LLDV 时生效"
+                elif row_act=="cec-lipsync":
+                    from backend import cec_lipsync_status, suggested_audio_delay_text
+                    hint=f"{cec_lipsync_status()} · 建议前端音频延迟 {suggested_audio_delay_text()}"
+                elif row_act=="bluray-1080p-hdr-compat":
+                    hint="非 4K 设备开启 HDR/DV 时追加 2160p24"
+                elif row_name in ("EDID 注入 HDR10","EDID 注入 HDR10+"):
+                    hint="HDR10+ 注入包含基础 HDR10"
+            hint_lines=draw_hint(20,hint,pane-40,"#97dbff")
             if self.picker:
                 _,key,options=self.picker
-                first=min(max(0,self.choice-1),len(options)-3)
-                top=47+self.index*row_height+row_height-1
-                if top+84>320: top-=115
-                rect(controls,top,val_width,84,(29,47,60,250))
-                for i,item in enumerate(options[first:first+3],first):
-                    y=top+(i-first)*27
+                shown_opts=min(5,len(options))
+                first_opt=max(0,min(self.choice-shown_opts//2,len(options)-shown_opts))
+                picker_h=shown_opts*27+3
+                top=47+(self.index-first)*row_height+row_height-1
+                picker_limit=479 if hint_lines>1 else 486
+                if top+picker_h>picker_limit: top=max(46,47+(self.index-first)*row_height-picker_h)
+                rect(controls,top,val_width,picker_h,(29,47,60,250))
+                for i,item in enumerate(options[first_opt:first_opt+shown_opts],first_opt):
+                    y=top+(i-first_opt)*27
                     if i==self.choice: rect(controls+2,y,val_width-4,26,(51,91,116,245))
                     cell_text(controls,y,val_width,26,option_text(key,item),16)
         elif TABS[self.tab]=="系统设置":
@@ -368,24 +507,26 @@ class Overlay(Settings):
                     if self.in_list and not self.detail: rect(10,y-2,content_x-14,32,(48,76,96,215))
                     rect(10,y+4,2,20,ink.get("#7bd1ff","#7bd1ff"))
                 cell_text(15,y-2,content_x-23,32,name,19,"#97dbff" if name==section else "#c3d0da")
-            rect(content_x,54,1,len(SYSTEM_PAGES)*37,"#304452")
+            rect(content_x,54,1,max(len(SYSTEM_PAGES)*37,410),"#304452")
             device=self.detail and self.detail[0] in ("wifi","bt")
             if device: cell_text(content_x+12,44,pane-content_x-24,24,self.detail[1],16,"#97dbff",raw=True)
-            first=max(0,self.index-4) if self.detail else 0
-            for j,(k,v,act) in enumerate(self.rows[first:first+5],first):
+            sys_visible=10
+            first=max(0,min(self.index-(sys_visible-1),max(0,len(self.rows)-sys_visible))) if self.detail else 0
+            for j,(k,v,act) in enumerate(self.rows[first:first+sys_visible],first):
                 y=(74 if device else 60)+(j-first)*37
                 if self.detail and j==self.index: rect(content_x+8,y-2,pane-content_x-20,32,(48,76,96,215))
                 cell_text(content_x+14,y-2,names+8 if v else pane-content_x-28,32,k,raw=isinstance(act,tuple) and act[0] in ("wifi","bt"))
                 if v: cell_text(controls,y-2,val_width,32,v,19,"#b7d3e4")
-            if len(self.rows)>5:
-                height=185*5//len(self.rows)
-                y=(74 if device else 60)+first*(185-height)//(len(self.rows)-5)
+            if len(self.rows)>sys_visible:
+                track=37*sys_visible
+                height=max(24,track*sys_visible//len(self.rows))
+                y=(74 if device else 60)+first*(track-height)//(len(self.rows)-sys_visible)
                 rect(pane-7,y,2,height,ink.get("#7bd1ff","#7bd1ff"))
             if self.pending or self.edit:
-                rect(content_x+8,90,pane-content_x-20,108,(40,68,90,235))
-                cell_text(content_x+14,96,pane-content_x-32,40,self.pending[0] if self.pending else EDIT_LABELS[self.edit],22)
-                cell_text(content_x+14,143,pane-content_x-32,40,"确定 / 返回" if self.pending else ("•"*len(self.value) if self.edit=="password" else self.value))
-            text(19,264,self.message,16,"#97dbff",limit=pane-40)
+                rect(content_x+8,150,pane-content_x-20,108,(40,68,90,235))
+                cell_text(content_x+14,156,pane-content_x-32,40,self.pending[0] if self.pending else EDIT_LABELS[self.edit],22)
+                cell_text(content_x+14,203,pane-content_x-32,40,"确定 / 返回" if self.pending else ("•"*len(self.value) if self.edit=="password" else self.value))
+            draw_hint(19,self.message,pane-40,"#97dbff")
         self.paint(im)
         self.painted_usage,self.painted_usage_ink=usage,ink
         if os.environ.get("NIGHT_ARC_OUTPUT_PROFILE")=="sdr-bt2020":

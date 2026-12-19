@@ -9,7 +9,7 @@ def shadow_geometry(width=None, height=None):
     if height is None:
         height = int(os.environ.get("NAC_OUTPUT_HEIGHT") or os.environ.get("NAC_FRAME_HEIGHT") or "2160")
     scale = 2 if width >= 3840 else 1
-    w, h = 1440 * scale, 324 * scale
+    w, h = 1632 * scale, 528 * scale
     x = min(48 * scale, max(0, width - 720 * scale))
     w = min(w, width - x)
     y = height - h - 48 * scale
@@ -21,7 +21,7 @@ TW, TH = 192, 32
 COLS = (W + TW - 1) // TW
 ROWS = (H + TH - 1) // TH
 VERSIONS = struct.Struct(f"={COLS*ROWS}Q")
-PIXELS = 4096
+PIXELS = 8192
 SIZE = PIXELS + 4 * W * H
 
 

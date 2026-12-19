@@ -156,9 +156,9 @@ static int nac_pick_tx_color(const struct drm_mode_modeinfo *mode, int *cs_out, 
     static const int order_lo[] = {2, 0, 1};
     const int *order = clock_khz > 300000U ? order_hi : order_lo;
     unsigned n = clock_khz > 300000U ? 4U : 3U;
-    static const int depths[] = {10, 8, 12};
-    for (unsigned i = 0; i < n; ++i) {
-        for (unsigned j = 0; j < 3U; ++j) {
+    static const int depths[] = {10, 12, 8};
+    for (unsigned j = 0; j < 3U; ++j) {
+        for (unsigned i = 0; i < n; ++i) {
             if (!nac_dc_cap_supports(dc_cap, order[i], depths[j])) continue;
             if (clock_khz && nac_tmds_khz(clock_khz, order[i], depths[j]) > max_tmds_khz) continue;
             *cs_out = order[i];
@@ -399,6 +399,72 @@ static int nac_atomic_present_display(struct settings_surface *surface, int frac
     return -1;
 }
 
+static void nac_restore_primary_plane_alpha(int fd, uint32_t crtc_id, uint32_t primary_fb_id)
+{
+    struct drm_set_client_cap cap_univ = {.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1};
+    struct drm_set_client_cap cap_atom = {.capability = DRM_CLIENT_CAP_ATOMIC, .value = 1};
+    if (ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap_univ) ||
+        ioctl(fd, DRM_IOCTL_SET_CLIENT_CAP, &cap_atom))
+        return;
+    uint32_t plane_list[64] = {0};
+    struct drm_mode_get_plane_res pres = {
+        .count_planes = 64,
+        .plane_id_ptr = (uintptr_t)plane_list
+    };
+    if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) ||
+        !pres.count_planes || pres.count_planes > 64)
+        return;
+    static const char *const plane_names[] = {"type", "FB_ID", "CRTC_ID", "alpha"};
+    for (unsigned i = 0; i < pres.count_planes; ++i) {
+        struct drm_mode_get_plane pl = {.plane_id = plane_list[i]};
+        if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &pl))
+            continue;
+        uint32_t pids[4] = {0};
+        uint64_t pvals[4] = {99ULL, 0ULL, 0ULL, 65535ULL};
+        if (nac_find_prop_id(fd, plane_list[i], DRM_MODE_OBJECT_PLANE, plane_names, 4, pids, pvals))
+            continue;
+        int is_primary = (primary_fb_id && pl.fb_id == primary_fb_id && pl.crtc_id == crtc_id) ||
+                         (pids[0] && pvals[0] == 1ULL &&
+                          (pl.crtc_id == crtc_id || pvals[2] == (uint64_t)crtc_id || (pl.possible_crtcs & 1U)));
+        if (is_primary) {
+            if (pids[3] && pvals[3] != 65535ULL) {
+                uint32_t obj = plane_list[i], cnt = 1, pid = pids[3];
+                uint64_t val = 65535ULL;
+                struct drm_mode_atomic a = {
+                    .count_objs = 1,
+                    .objs_ptr = (uintptr_t)&obj,
+                    .count_props_ptr = (uintptr_t)&cnt,
+                    .props_ptr = (uintptr_t)&pid,
+                    .prop_values_ptr = (uintptr_t)&val,
+                    .flags = 0
+                };
+                if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a)) {
+                    a.flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+                    (void)ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a);
+                }
+            }
+        } else if (pids[0] && pvals[0] == 0ULL && pids[1] && pids[2] &&
+                   (pl.crtc_id == crtc_id || pvals[2] == (uint64_t)crtc_id) &&
+                   (!primary_fb_id || pl.fb_id != primary_fb_id)) {
+            uint32_t obj = plane_list[i], cnt = 2;
+            uint32_t clear_pids[2] = {pids[1], pids[2]};
+            uint64_t clear_vals[2] = {0ULL, 0ULL};
+            struct drm_mode_atomic a = {
+                .count_objs = 1,
+                .objs_ptr = (uintptr_t)&obj,
+                .count_props_ptr = (uintptr_t)&cnt,
+                .props_ptr = (uintptr_t)clear_pids,
+                .prop_values_ptr = (uintptr_t)clear_vals,
+                .flags = 0
+            };
+            if (ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a)) {
+                a.flags = DRM_MODE_ATOMIC_ALLOW_MODESET;
+                (void)ioctl(fd, DRM_IOCTL_MODE_ATOMIC, &a);
+            }
+        }
+    }
+}
+
 int present_display(struct settings_surface *surface)
 {
     int frac_want = -1;
@@ -407,6 +473,7 @@ int present_display(struct settings_surface *surface)
             return 0;
     }
     if (ioctl(surface->fd, DRM_IOCTL_MODE_SETCRTC, &surface->crtc)) return -1;
+    nac_restore_primary_plane_alpha(surface->fd, surface->crtc.crtc_id, surface->crtc.fb_id);
     return nac_apply_tx_color(surface->fd, surface->connector, &surface->crtc.mode);
 }
 

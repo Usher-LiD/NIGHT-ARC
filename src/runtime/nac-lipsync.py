@@ -18,6 +18,7 @@ import time
 from typing import NamedTuple, Optional
 
 from dv_edid import cta_blocks
+import backend
 from backend import CONFIG_DIR, cec_lipsync_enabled
 
 
@@ -25,6 +26,7 @@ VIDEO = Path("/sys/class/video")
 TX = Path("/sys/class/amhdmitx/amhdmitx0")
 CEC = Path("/sys/class/aocec")
 POLICY = Path("/sys/module/aml_media/parameters/hdr_policy")
+VPP_STATUS = Path("/sys/class/amvecm/nac_vpp_status")
 RUNDIR = Path("/run/nac-lipsync")
 LIPSYNC_STATUS = Path("/run/nac-lipsync.json")
 SAMPLE = struct.Struct("=5Q")
@@ -118,8 +120,29 @@ class LatestFlip:
             self.sample = (epoch, seq, irq, vblank, flip, route)
 
 
+def _read_vpp_status():
+    data = {"active": 0, "walk_delay_ms": 0, "frames": 0}
+    try:
+        text = read(VPP_STATUS)
+    except OSError:
+        return data
+    for token in text.replace("\n", " ").split():
+        if "=" in token:
+            k, v = token.split("=", 1)
+            k = k.strip()
+            if k in data:
+                try:
+                    data[k] = int(v.strip(), 0)
+                except ValueError:
+                    pass
+    return data
+
+
 def observation(output, flip):
-    policy = read(POLICY)
+    try:
+        policy = read(POLICY)
+    except OSError:
+        policy = ""
     rx_fields = dict(line.split(": ", 1) for line in
                      read(Path("/sys/class/hdmirx/hdmirx0/info")).splitlines() if ": " in line)
     rate = rx_fields.get("Frame Rate", "")
@@ -130,17 +153,49 @@ def observation(output, flip):
         epoch, seq, irq, vblank, stamp, route = flip
         if time.monotonic_ns() - stamp < 700_000_000:
             return (route, epoch), (seq, vblank), (stamp - irq) / 1_000_000
-    if policy != "1":
+    vpp = _read_vpp_status()
+    vpp_active = vpp["active"] == 1
+    if policy not in ("1", "2") and not vpp_active:
         return None
-    routes = read(Path("/sys/class/vfm/map"))
+    try:
+        routes = read(Path("/sys/class/vfm/map"))
+    except OSError:
+        routes = ""
     match = re.search(r"(dvhdmiin|cube3_v12d1)\s*\{\s*(?:dv_vdin|vdin0)\(1\)\s+amvideo\s*\}", routes)
-    if not match:
+    if not match and not vpp_active:
         return None
-    address = read(VIDEO / "frame_addr").split("-")[0]
-    walk = int(read(VIDEO / "vframe_walk_delay"))
-    if int(address, 16) and 0 <= walk <= 500:
-        return ("native-" + match[1], 0), address, walk
-    return None
+    try:
+        address = read(VIDEO / "frame_addr").split("-")[0]
+        addr_val = int(address, 16)
+    except (OSError, ValueError):
+        address = "0"
+        addr_val = 0
+    if not addr_val and not (vpp_active and vpp["frames"] > 0):
+        return None
+    frame_id = address if addr_val else f"vpp-{vpp['frames']}"
+    walk = None
+    try:
+        walk = int(read(VIDEO / "vframe_walk_delay"))
+    except (OSError, ValueError):
+        if vpp_active:
+            walk = vpp["walk_delay_ms"]
+    if walk is None or not (0 <= walk <= 500):
+        return None
+    if policy == "2" and not vpp_active and walk <= 0:
+        return None
+    vpp_mapped = vpp_active
+    if not vpp_mapped and policy == "2":
+        try:
+            vpp_mapped = backend.mapping_requested() and backend.active_mapping_engine() == "vpp"
+        except (OSError, ValueError):
+            vpp_mapped = False
+    if vpp_mapped:
+        route_name = "mapped-vpp"
+    elif match:
+        route_name = "native-" + match[1]
+    else:
+        route_name = "passthrough"
+    return (route_name, 0), frame_id, walk
 
 
 class StableWindow:
@@ -239,9 +294,24 @@ def write_lipsync_status(payload, path=LIPSYNC_STATUS):
 
 
 def _baseline_cube_ms():
+    vpp = _read_vpp_status()
+    if vpp["active"] == 1:
+        walk = vpp["walk_delay_ms"]
+        return walk if 0 < walk <= 500 else 15
+    vpp_mode = "auto"
+    engine = "none"
+    mapped_req = False
+    try:
+        vpp_mode = backend.vpp_low_latency_mode()
+        engine = backend.active_mapping_engine()
+        mapped_req = backend.mapping_requested()
+    except (OSError, ValueError):
+        pass
+    if vpp_mode == "force" or (engine == "vpp" and mapped_req):
+        return 15
     try:
         if read(POLICY) == "2":
-            return 175
+            return 15 if engine == "vpp" else 175
     except OSError:
         pass
     try:
@@ -250,7 +320,7 @@ def _baseline_cube_ms():
         if state.get("phase") == "on" and (
             state.get("profile", "off") != "off" or state.get("hdr10") or state.get("hdr10plus")
         ):
-            return 175
+            return 15 if vpp_mode == "force" else 175
     except (OSError, ValueError, ImportError):
         pass
     return 60

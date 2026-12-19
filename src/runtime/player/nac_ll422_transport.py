@@ -91,9 +91,14 @@ def _check_signal_for_mode(depth, space, wire, req_w=None, req_h=None, req_hz=No
 
 @contextmanager
 def connector_signal(drm, saved, set_connector, switch, mark=lambda name:None, *, depth=12, space="422", current_wire=None, out_w=None, out_h=None, hz_tag=None):
+    def _restore_connector():
+        try:
+            set_connector(drm,*saved)
+        except (OSError,RuntimeError) as exc:
+            print(f"NAC_LL422_CONNECTOR_RESTORE_WARN {exc}",flush=True)
     with ExitStack() as stack:
         stack.callback(switch,False)
-        stack.callback(set_connector,drm,*saved)
+        stack.callback(_restore_connector)
         # Under follow-source policy the CE encoder chooses its own depth in
         # atomic_check. Stage forced SDR/709 for the modeset, then let VPP send
         # the real SDR/2020 transition on the newly configured connector.
@@ -243,15 +248,19 @@ def transport(drm, switch, report, current_wire=None, out_w=None, out_h=None, hz
             mark("registers_confirmed")
             route["setup_ns"]=times
             report.append(route)
-            def reassert_carrier():
+            def reassert_carrier(check_tx=True):
                 drifted=[]
                 for label,get,put,r,v in (("matrix",read,write,0x38db,0),
-                                          ("fmt",read,write,0x2743,0x800008),
-                                          ("selector",selector,write_selector,0xb44,0x88)):
+                                          ("fmt",read,write,0x2743,0x800008)):
                     cur=get(r)
                     if cur!=v:
                         put(r,v)
                         drifted.append((label,hex(cur),hex(v)))
+                if drifted or check_tx:
+                    cur=selector(0xb44)
+                    if cur!=0x88:
+                        write_selector(0xb44,0x88)
+                        drifted.append(("selector",hex(cur),hex(0x88)))
                 if drifted:
                     route.setdefault("reasserts",[]).append(drifted)
                     print("NAC_LL422_CARRIER_REASSERT",drifted,flush=True)

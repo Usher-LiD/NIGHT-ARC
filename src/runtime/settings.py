@@ -38,7 +38,7 @@ SHIFT=str.maketrans("1234567890-=[];'/,.\x60\\","!@#$%^&*()_+{}:\"?<>~|")
 EVENT=struct.Struct("llHHi")
 
 CALIBRATION_STEPS={
-    "peak": "25 35 48 60 75 85 100 120 150 200 250 300 400".split(),
+    "peak": "25 35 48 60 75 85 100 120 150 200 250 300 400 500 600 800 1000 1500".split(),
     "black": "0 0.001 0.002 0.003 0.005 0.008 0.01 0.02 0.03 0.05 0.1 0.2 0.5".split(),
 }
 EDID_SWITCH="EDID 注入 DV（LLDV）"
@@ -47,9 +47,25 @@ DEPTH_SWITCH="LLDV 映射输出位深"
 GAMUT_SWITCH="映射输出色域"
 BD_COMPAT_SWITCH="碟机 1080p HDR 兼容"
 SYNC_SWITCH="音画同步（CEC+EDID）"
+VPP_LOW_LATENCY_SWITCH="VPP 低延迟模式"
+VPP_OUTPUT_RANGE_SWITCH="VPP 输出动态范围"
+VPP_HIGHLIGHT_COLOR_SWITCH="高光色彩倾向"
+VPP_ADAPT_SPEED_SWITCH="动态适应速度"
+VPP_GENLOCK_SWITCH="帧率同步锁相 (Genlock)"
+VPP_LOW_LATENCY_OPTIONS={"auto":"自动（81³ 优先）","auto_allm":"自动（含 ALLM 游戏联动）","force":"强制开启"}
+VPP_LOW_LATENCY_HINTS={
+    "auto":"非加密 ≤30p 电影走 Mali 81³ 精算；高帧率 50/60p、HDCP 加密、HLG 等自动切换 VPP 硬件低延迟处理",
+    "auto_allm":"除自动兜底外，识别主机/PC 游戏 ALLM 信号时自动切入 ~8ms VPP 超低延迟模式",
+    "force":"所有格式强制走 VPP 硬件引擎，零 GPU 负载、超低延迟",
+}
+VPP_OUTPUT_RANGE_OPTIONS={"sdr":"SDR（投影标准）","hdr10_peak":"HDR10 限峰（电视高亮）"}
+VPP_HIGHLIGHT_COLOR_OPTIONS={"vivid":"鲜艳保色","natural":"电影自然","film":"胶片通透"}
+VPP_ADAPT_SPEED_OPTIONS={"normal":"标准","calm":"沉稳防闪烁","fast":"敏捷响应"}
+_STATUS_META_KEYS=frozenset({"engine","vpp_active","vpp_mode","hdcp","allm","vpp_genlock_status","sink_hdr10_pq"})
 VIDEO_SWITCHES={"映射开关":("逐帧映射","原生直通"),EDID_SWITCH:("开启","关闭"),
                 BD_COMPAT_SWITCH:("开启","关闭"),
                 SYNC_SWITCH:("开启","关闭"),
+                VPP_GENLOCK_SWITCH:("开启","关闭"),
                 **{name:("开启","关闭") for name in HDR_SWITCHES},
                 DEPTH_SWITCH:tuple(LLDV_DEPTH_OPTIONS.values())}
 VIDEO_OPTIONS=(("curve_choice","映射曲线"),("gamma","Gamma 修正"),("peak","幕面亮度峰值"),("black","幕面黑位亮度"))
@@ -62,18 +78,111 @@ CURVE_HINTS={
     "linearlight":"按实际亮度缩放", "clip":"超限直接截断",
 }
 
+def _backend_str(name,default=""):
+    fn=getattr(backend,name,None)
+    if callable(fn):
+        try:
+            val=fn()
+            if isinstance(val,str): return val
+        except (OSError,ValueError):
+            pass
+    return default
+
+def _backend_bool(name,default=False):
+    fn=getattr(backend,name,None)
+    if callable(fn):
+        try:
+            val=fn()
+            if isinstance(val,bool): return val
+        except (OSError,ValueError):
+            pass
+    return default
+
+def vpp_low_latency_mode_value():
+    val=_backend_str("vpp_low_latency_mode","auto")
+    return val if val in VPP_LOW_LATENCY_OPTIONS else "auto"
+
+def set_vpp_low_latency_mode_value(mode):
+    fn=getattr(backend,"set_vpp_low_latency_mode",None)
+    if not callable(fn): raise ValueError("当前固件不支持 VPP 低延迟模式")
+    return fn(mode)
+
+def vpp_genlock_value():
+    return _backend_bool("vpp_genlock_enabled",True)
+
+def set_vpp_genlock_value(enabled):
+    fn=getattr(backend,"set_vpp_genlock",None)
+    if not callable(fn): raise ValueError("当前固件不支持 Genlock 设置")
+    return fn(enabled)
+
+def vpp_engine_active_value():
+    fn=getattr(backend,"vpp_engine_active",None)
+    if callable(fn):
+        try:
+            val=fn()
+            if isinstance(val,bool): return val
+        except (OSError,ValueError):
+            pass
+    return display_route()=="VPP 映射"
+
+def sink_supports_hdr10_pq_value():
+    fn=getattr(backend,"sink_supports_hdr10_pq",None)
+    if callable(fn):
+        try:
+            val=fn()
+            if isinstance(val,bool): return val
+        except (OSError,ValueError):
+            pass
+    try:
+        return "PQ" in backend.sink_capabilities(backend.downstream_edid())
+    except (OSError,ValueError):
+        return False
+
+def effective_vpp_output_range_value(screen):
+    fn=getattr(backend,"effective_vpp_output_range",None)
+    if callable(fn):
+        try:
+            val=fn(screen)
+            if isinstance(val,str) and val in VPP_OUTPUT_RANGE_OPTIONS: return val
+        except (OSError,ValueError):
+            pass
+    raw=calibration_value(screen,"vpp_output_range") or "sdr"
+    if raw=="hdr10_peak" and sink_supports_hdr10_pq_value():
+        return "hdr10_peak"
+    return "sdr"
+
+def save_vpp_output_range(screen,value):
+    if value=="hdr10_peak" and not sink_supports_hdr10_pq_value():
+        raise ValueError("当前显示设备不支持 HDR10 PQ，已锁定 SDR")
+    return save_calibration(screen,"vpp_output_range",value)
+
+def hdcp_status_value():
+    return _backend_str("hdcp_status_text","") or "—"
+
+def vpp_genlock_status_value():
+    return _backend_str("vpp_genlock_status_text","") or "—"
+
 def option_text(key,value):
     if key=="hdr10plus_choice" and value=="source": return CURVE_CHOICES[value]
     if key in ("ordinary_curve","hdr10plus_choice") and value in CURVE_HINTS:
         return f"{TONE_CURVES[value]} · {CURVE_HINTS[value]}"
     if key=="sdr_gamut": return SDR_GAMUT_OPTIONS.get(value,value)
+    if key=="vpp_low_latency_mode": return VPP_LOW_LATENCY_OPTIONS.get(value,value)
+    if key=="vpp_output_range": return VPP_OUTPUT_RANGE_OPTIONS.get(value,value)
+    if key=="vpp_highlight_color": return VPP_HIGHLIGHT_COLOR_OPTIONS.get(value,value)
+    if key=="vpp_adapt_speed": return VPP_ADAPT_SPEED_OPTIONS.get(value,value)
     if key in CALIBRATION_STEPS: return value+" cd/m²" if value else "未标定"
     return value
 EDIT_LABELS={"password":"Wi-Fi 密码","dns":"DNS 服务器","ipv4":"IPv4 地址、子网掩码、网关"}
 
 def video_rows():
     available=mapping_available()
-    rows=[("映射开关","逐帧映射" if available and mapping_requested() and not native_mapping_start() else "原生直通","mapping_request" if available else "bypass_only")]
+    vpp_active=vpp_engine_active_value()
+    vpp_mode=vpp_low_latency_mode_value()
+    rows=[
+        ("映射开关","逐帧映射" if available and mapping_requested() and (vpp_active or not native_mapping_start()) else "原生直通","mapping_request" if available else "bypass_only"),
+        (VPP_LOW_LATENCY_SWITCH,VPP_LOW_LATENCY_OPTIONS.get(vpp_mode,VPP_LOW_LATENCY_OPTIONS["auto"]),"vpp_low_latency_mode"),
+    ]
     try:
         screen=calibration_path()
         curve_key=input_curve_key()
@@ -81,13 +190,39 @@ def video_rows():
         for key,label in VIDEO_OPTIONS:
             if key=="curve_choice": key=curve_key
             rows.append((label,values[key] if key in values else calibration_value(screen,key) or "未标定",key))
-        depth=calibration_value(screen,"lldv_depth") or "auto"
-        rows.append((DEPTH_SWITCH,LLDV_DEPTH_OPTIONS.get(depth,LLDV_DEPTH_OPTIONS["10"]),("lldv_depth",screen)))
-        gamut=calibration_value(screen,"sdr_gamut") or "auto"
-        rows.append((GAMUT_SWITCH,SDR_GAMUT_OPTIONS.get(gamut,SDR_GAMUT_OPTIONS["auto"]),"sdr_gamut"))
+        gamut_locked=False
+        if vpp_active:
+            pq_ok=sink_supports_hdr10_pq_value()
+            eff_range=effective_vpp_output_range_value(screen)
+            rows.append((VPP_OUTPUT_RANGE_SWITCH,VPP_OUTPUT_RANGE_OPTIONS.get(eff_range,VPP_OUTPUT_RANGE_OPTIONS["sdr"]),"vpp_output_range" if pq_ok else None))
+            hl_color=calibration_value(screen,"vpp_highlight_color") or "natural"
+            rows.append((VPP_HIGHLIGHT_COLOR_SWITCH,VPP_HIGHLIGHT_COLOR_OPTIONS.get(hl_color,VPP_HIGHLIGHT_COLOR_OPTIONS["natural"]),"vpp_highlight_color"))
+            adapt=calibration_value(screen,"vpp_adapt_speed") or "normal"
+            rows.append((VPP_ADAPT_SPEED_SWITCH,VPP_ADAPT_SPEED_OPTIONS.get(adapt,VPP_ADAPT_SPEED_OPTIONS["normal"]),"vpp_adapt_speed"))
+            rows.append((VPP_GENLOCK_SWITCH,"开启" if vpp_genlock_value() else "关闭","vpp_genlock"))
+            gamut_locked=(eff_range=="hdr10_peak")
+        else:
+            depth=calibration_value(screen,"lldv_depth") or "auto"
+            rows.append((DEPTH_SWITCH,LLDV_DEPTH_OPTIONS.get(depth,LLDV_DEPTH_OPTIONS["10"]),("lldv_depth",screen)))
+        if gamut_locked:
+            rows.append((GAMUT_SWITCH,"BT.2020（HDR10 固定）",None))
+        else:
+            gamut=calibration_value(screen,"sdr_gamut") or "auto"
+            rows.append((GAMUT_SWITCH,SDR_GAMUT_OPTIONS.get(gamut,SDR_GAMUT_OPTIONS["auto"]),"sdr_gamut"))
     except (OSError,ValueError):
         labels=[label for _,label in VIDEO_OPTIONS]
-        return rows[:1]+[(label,"等待EDID",None) for label in [*labels,DEPTH_SWITCH,GAMUT_SWITCH]]
+        fallback=[(label,"等待EDID",None) for label in labels]
+        if vpp_active:
+            fallback.extend([
+                (VPP_OUTPUT_RANGE_SWITCH,"等待EDID",None),
+                (VPP_HIGHLIGHT_COLOR_SWITCH,"等待EDID",None),
+                (VPP_ADAPT_SPEED_SWITCH,"等待EDID",None),
+                (VPP_GENLOCK_SWITCH,"开启" if vpp_genlock_value() else "关闭","vpp_genlock"),
+            ])
+        else:
+            fallback.append((DEPTH_SWITCH,"等待EDID",None))
+        fallback.append((GAMUT_SWITCH,"等待EDID",None))
+        return rows+fallback
     return rows
 
 def command(*args):
@@ -159,13 +294,25 @@ def set_cec_lipsync_request(enabled):
         set_cec_lipsync(enabled)
         return {"ok": True}
 
+def set_vpp_low_latency_request(mode):
+    if backend.CONFIG_DIR != _DEFAULT_CONFIG_DIR:
+        set_vpp_low_latency_mode_value(mode)
+        return {"ok": True}
+    try:
+        return edid_request(("vpp-low-latency", mode))
+    except OSError:
+        set_vpp_low_latency_mode_value(mode)
+        return {"ok": True}
+
 def toggle_power():
     powered="Powered: yes" in run("bluetoothctl","show")
     return ("蓝牙电源","开启" if powered else "关闭",command("bluetoothctl","power","off" if powered else "on"))
 
 class Settings:
     def status_rows(self):
-        return [(a,b,None) for a,b in status()]
+        raw=status()
+        items=raw.items() if isinstance(raw,dict) else raw
+        return [(a,b,None) for a,b in items if a not in _STATUS_META_KEYS]
 
     def __init__(self,fd,w,h,pitch,offset):
         self.w,self.h,self.pitch=w,h,pitch
@@ -202,14 +349,18 @@ class Settings:
         summary={k:v for k,v,_ in edid_status()}
         signal={k:v for k,v,_ in rows}
         route=display_route()
-        mapped=route=="81³ 映射"
+        mapped=route in ("81³ 映射","VPP 映射","逐帧映射")
+        vpp_active=vpp_engine_active_value()
         first=[("HDMI 输入",signal.get("HDMI 输入","—"),None),
                ("HDMI 输出",signal.get("HDMI 输出","—"),None),
-               ("画面处理","逐帧映射" if mapped else route,None),
+               ("画面处理",route,None),
                ("EDID"," · ".join(summary[k] for k in ("末端设备","EDID") if k in summary),None)]
         shown={k for k,_,_ in first}|{"当前画面","处理方式"}
         rows=first+[row for row in rows if row[0] not in shown]
         rows.extend((k,summary[k],None) for k in ("显示设备声明","输入口声明","手动注入","DV 配置") if k in summary)
+        rows.append(("HDCP 状态",hdcp_status_value(),None))
+        if vpp_active:
+            rows.append(("锁相与延迟",vpp_genlock_status_value(),None))
         rows.append(("建议前端音频延迟",suggested_audio_delay_text(),None))
         if mapped:
             rows.extend((k,v,None) for k,v in zip(("幕面亮度峰值","幕面黑位亮度"),mapped_display_status()))
@@ -296,7 +447,9 @@ class Settings:
         except Exception as exc: self.message=str(exc)
         self.rows=rows
         if not categories: self.index=max(0,min(self.index,max(len(rows)-1,0)))
-        if self.picker and self.picker[1] in ("ordinary_curve","hdr10plus_choice","sdr_gamut"):
+        if self.picker and self.picker[1] in ("ordinary_curve","hdr10plus_choice","sdr_gamut",
+                                              "vpp_low_latency_mode","vpp_output_range",
+                                              "vpp_highlight_color","vpp_adapt_speed"):
             if not rows or rows[self.index][2]!=self.picker[1]:
                 self.picker=None
         if categories or not rows or not rows[self.index][2] or rows[self.index][2]=="bypass_only":
@@ -342,14 +495,15 @@ class Settings:
                     label(x,y,item,23,"#66727d" if i==0 and action in (None,"bypass_only") else "#e7f0fb")
             else:
                 unit=" cd/m²" if action in ("peak","black") and value!="未标定" else ""
-                label(690,y,str(value)[:36]+unit,23,"#a0c5da")
+                label(690,y,str(value)[:36]+unit,23,"#a0c5da" if action else "#66727d")
         if self.picker:
             _,key,options=self.picker
-            first=min(max(0,self.choice-1),len(options)-3)
-            top=min(197+self.index*64+42,510)
-            box((680,top,1050,top+112),6,fill="#233c50")
-            for j,item in enumerate(options[first:first+3],first):
-                y=top+(j-first)*36
+            shown_opts=min(3,len(options))
+            first_opt=max(0,min(self.choice-1,len(options)-shown_opts))
+            top=min(197+(self.index-first)*64+42,510)
+            box((680,top,1050,top+shown_opts*36+4),6,fill="#233c50")
+            for j,item in enumerate(options[first_opt:first_opt+shown_opts],first_opt):
+                y=top+(j-first_opt)*36
                 if j==self.choice: box((682,y,1048,y+35),4,fill="#335b74")
                 label(698,y,option_text(key,item),23)
         if self.pending or self.edit:
@@ -373,7 +527,12 @@ class Settings:
             if k in (103,108):
                 self.choice=max(0,min(len(options)-1,self.choice+(1 if k==108 else -1)))
             elif k in ENTER:
-                self.start(functools.partial(save_calibration,screen,key,options[self.choice]))
+                if key=="vpp_low_latency_mode":
+                    self.start(functools.partial(set_vpp_low_latency_request,options[self.choice]))
+                elif key=="vpp_output_range":
+                    self.start(functools.partial(save_vpp_output_range,screen,options[self.choice]))
+                else:
+                    self.start(functools.partial(save_calibration,screen,key,options[self.choice]))
                 self.picker=None
             elif k in BACK:
                 self.picker=None
@@ -505,6 +664,10 @@ class Settings:
                     if self.switch_choice and self.switch_choice!=val:
                         self.start(functools.partial(set_cec_lipsync_request,self.switch_choice=="开启"))
                     self.switch_choice=None
+                elif act=="vpp_genlock":
+                    if self.switch_choice and self.switch_choice!=val:
+                        self.start(functools.partial(set_vpp_genlock_value,self.switch_choice=="开启"))
+                    self.switch_choice=None
                 elif name==EDID_SWITCH:
                     choice=self.switch_choice
                     if act=="edid_restore" or (act=="edid_switch" and choice and choice!=val):
@@ -518,7 +681,13 @@ class Settings:
                     if act in ("mapping_request","bypass_only") and (not enabled or (act=="mapping_request" and mapping_available())) and (mapping_requested()!=enabled or (enabled and native_mapping_start())):
                         self.start(functools.partial(set_mapping_requested,enabled))
                     self.switch_choice=None
-                elif act in ("peak","black","ordinary_curve","hdr10plus_choice","gamma","sdr_gamut"):
+                elif act=="vpp_low_latency_mode":
+                    options=list(VPP_LOW_LATENCY_OPTIONS)
+                    current=vpp_low_latency_mode_value()
+                    self.choice=options.index(current)
+                    self.picker=None,act,options
+                elif act in ("peak","black","ordinary_curve","hdr10plus_choice","gamma","sdr_gamut",
+                             "vpp_output_range","vpp_highlight_color","vpp_adapt_speed"):
                     try:
                         screen=calibration_path()
                         if act in ("ordinary_curve","hdr10plus_choice"):
@@ -531,6 +700,21 @@ class Settings:
                             options=list(SDR_GAMUT_OPTIONS)
                             current=calibration_value(screen,"sdr_gamut") or "auto"
                             if current not in options: current="auto"
+                        elif act=="vpp_output_range":
+                            if not sink_supports_hdr10_pq_value():
+                                self.message="当前显示设备不支持 HDR10 PQ，已锁定 SDR"
+                                return True
+                            options=list(VPP_OUTPUT_RANGE_OPTIONS)
+                            current=effective_vpp_output_range_value(screen)
+                            if current not in options: current="sdr"
+                        elif act=="vpp_highlight_color":
+                            options=list(VPP_HIGHLIGHT_COLOR_OPTIONS)
+                            current=calibration_value(screen,"vpp_highlight_color") or "natural"
+                            if current not in options: current="natural"
+                        elif act=="vpp_adapt_speed":
+                            options=list(VPP_ADAPT_SPEED_OPTIONS)
+                            current=calibration_value(screen,"vpp_adapt_speed") or "normal"
+                            if current not in options: current="normal"
                         else:
                             current=calibration_value(screen,act)
                             options=list(CALIBRATION_STEPS[act])

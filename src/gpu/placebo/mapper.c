@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <math.h>
 
 struct mapper {
     pl_log log;
@@ -520,3 +522,346 @@ int night_arc_save_shader_cache(struct mapper *m, const char *path)
     int ok = !ferror(f);
     return fclose(f) == 0 && ok ? objects : 0;
 }
+
+#ifdef PL_TONE_MAP_CONSTANTS
+#define NAC_VPP_BLOB_MAGIC    0x38505056U
+#define NAC_VPP_BLOB_VERSION  1U
+#define NAC_VPP_PEAK_BINS     16
+#define NAC_VPP_AVG_BINS      8
+#define NAC_VPP_HLG_PEAK_BINS 8
+#define NAC_VPP_HLG_AVG_BINS  4
+#define NAC_VPP_OE_POINTS     149
+#define NAC_VPP_CGAIN_POINTS  65
+
+struct nac_vpp_blob {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t peak_nits;
+    uint32_t black_microluma;
+    uint32_t output_range;
+    uint32_t highlight_color;
+    uint32_t gamut_mode;
+    uint32_t flags;
+    int32_t  gmut_coef[9];
+    uint16_t peak_anchors_nits[NAC_VPP_PEAK_BINS];
+    uint16_t avg_anchors_nits[NAC_VPP_AVG_BINS];
+    uint16_t ogain_pq[NAC_VPP_PEAK_BINS][NAC_VPP_AVG_BINS][NAC_VPP_OE_POINTS];
+    uint16_t ogain_hlg[NAC_VPP_HLG_PEAK_BINS][NAC_VPP_HLG_AVG_BINS][NAC_VPP_OE_POINTS];
+    uint16_t oetf_lut[NAC_VPP_OE_POINTS];
+    uint16_t cgain_lut[NAC_VPP_CGAIN_POINTS];
+};
+
+static void nac_vpp_gen_oe_x(uint64_t oe_x[NAC_VPP_OE_POINTS])
+{
+    int bin_num = 0;
+    oe_x[0] = 0;
+    for (int i = 1; i < 8; i++) {
+        bin_num++;
+        oe_x[i] = 1ULL << ((i - 1) + 4);
+    }
+    for (int j = 11; j < 20; j++) {
+        for (int i = 0; i < 4; i++) {
+            bin_num++;
+            oe_x[bin_num] = (1ULL << (j - 2)) * (uint64_t)i + (1ULL << j);
+        }
+    }
+    for (int j = 20; j < 31; j++) {
+        for (int i = 0; i < 8; i++) {
+            bin_num++;
+            oe_x[bin_num] = (1ULL << (j - 3)) * (uint64_t)i + (1ULL << j);
+        }
+    }
+    for (int i = 0; i < 16; i++) {
+        bin_num++;
+        oe_x[bin_num] = (1ULL << 27) * (uint64_t)i + (1ULL << 31);
+    }
+    oe_x[NAC_VPP_OE_POINTS - 1] = 0xffffffffULL;
+}
+
+#ifdef __aarch64__
+static inline void nac_pl_tone_map_infer(struct pl_tone_map_params *tm)
+{
+    pl_tone_map_params_infer(tm);
+}
+
+static inline float nac_pl_tone_map_eval(float in_pq, const struct pl_tone_map_params *tm)
+{
+    return pl_tone_map_sample(in_pq, tm);
+}
+#else
+__attribute__((weak)) void pl_tone_map_params_infer(struct pl_tone_map_params *params);
+__attribute__((weak)) float pl_tone_map_sample(float x, const struct pl_tone_map_params *params);
+
+static inline void nac_pl_tone_map_infer(struct pl_tone_map_params *tm)
+{
+    if (pl_tone_map_params_infer)
+        pl_tone_map_params_infer(tm);
+}
+
+static inline float nac_pl_tone_map_eval(float in_pq, const struct pl_tone_map_params *tm)
+{
+    return pl_tone_map_sample ? pl_tone_map_sample(in_pq, tm) : in_pq;
+}
+#endif
+
+static uint16_t nac_vpp_eval_ogain_point(const struct pl_tone_map_params *tm,
+                                         double x_norm, double full_nits,
+                                         double black_nits, double peak_nits,
+                                         double exposure_k, int output_range,
+                                         double unity_gain)
+{
+    double in_nits = x_norm * full_nits;
+    if (in_nits < 1e-6)
+        in_nits = 1e-6;
+    float in_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, (float)in_nits);
+    float out_pq = nac_pl_tone_map_eval(in_pq, tm);
+    double out_nits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, out_pq);
+    if (out_nits < black_nits)
+        out_nits = black_nits;
+    if (out_nits > peak_nits)
+        out_nits = peak_nits;
+    double y_norm;
+    if (output_range == 1) {
+        y_norm = peak_nits > 0.0 ? (out_nits / peak_nits) : 0.0;
+    } else {
+        double span = peak_nits - black_nits;
+        y_norm = span > 1e-6 ? ((out_nits - black_nits) / span) : 0.0;
+    }
+    if (y_norm < 0.0) y_norm = 0.0;
+    if (y_norm > 1.0) y_norm = 1.0;
+    double u = y_norm / exposure_k;
+    double gain = (x_norm > 1e-9) ? (unity_gain * (u / x_norm)) : (unity_gain * (1.0 / exposure_k));
+    if (gain < 1.0) gain = 1.0;
+    if (gain > 4095.0) gain = 4095.0;
+    return (uint16_t)llround(gain);
+}
+
+/* Pure-CPU VPP hardware LUT generator powered 100% by native libplacebo math.
+ * Returns sizeof(struct nac_vpp_blob) on success, 0 on invalid arguments. */
+int nac_vpp_build_blob(const char *curve_name, double peak_nits, double black_nits,
+                       double gamma_value, int output_range, int highlight_color,
+                       int gamut_mode, void *out_buf, size_t out_cap)
+{
+    if (!out_buf || out_cap < sizeof(struct nac_vpp_blob))
+        return 0;
+    const char *cname = (curve_name && *curve_name) ? curve_name : "spline";
+    const struct pl_tone_map_function *fn = pl_find_tone_map_function(cname);
+    if (!fn)
+        fn = pl_find_tone_map_function("spline");
+    if (!fn)
+        return 0;
+
+    if (!(peak_nits >= 20.0 && peak_nits <= 10000.0))
+        peak_nits = 100.0;
+    if (!(black_nits >= 0.0 && black_nits < peak_nits))
+        black_nits = 0.005;
+    double adj_gamma = gamma_value;
+    if (adj_gamma > 1.6 && adj_gamma <= 3.2)
+        adj_gamma = adj_gamma / 2.2;
+    if (!(adj_gamma >= 0.8 && adj_gamma <= 1.2))
+        adj_gamma = 1.0;
+    if (output_range != 0 && output_range != 1)
+        output_range = 0;
+    if (highlight_color < 0 || highlight_color > 2)
+        highlight_color = 1;
+    if (gamut_mode < 0 || gamut_mode > 2)
+        gamut_mode = 0;
+    if (output_range == 1)
+        gamut_mode = 0; /* HDR10 container always uses native BT.2020 */
+
+    struct nac_vpp_blob *b = (struct nac_vpp_blob *)out_buf;
+    memset(b, 0, sizeof(*b));
+    b->magic = NAC_VPP_BLOB_MAGIC;
+    b->version = NAC_VPP_BLOB_VERSION;
+    b->peak_nits = (uint32_t)llround(peak_nits);
+    b->black_microluma = (uint32_t)llround(black_nits * 1000000.0);
+    b->output_range = (uint32_t)output_range;
+    b->highlight_color = (uint32_t)highlight_color;
+    b->gamut_mode = (uint32_t)gamut_mode;
+
+    /* 1. Pre-Blend 3x3 Gamut Matrix via native libplacebo (2048 = 1.0) */
+    enum pl_color_primaries dst_prim = PL_COLOR_PRIM_BT_2020;
+    if (gamut_mode == 1)
+        dst_prim = PL_COLOR_PRIM_BT_709;
+    else if (gamut_mode == 2)
+        dst_prim = PL_COLOR_PRIM_DISPLAY_P3;
+
+    if (dst_prim == PL_COLOR_PRIM_BT_2020) {
+        b->gmut_coef[0] = 2048;
+        b->gmut_coef[4] = 2048;
+        b->gmut_coef[8] = 2048;
+    } else {
+        pl_matrix3x3 mat = pl_get_color_mapping_matrix(
+            pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020),
+            pl_raw_primaries_get(dst_prim),
+            PL_INTENT_RELATIVE_COLORIMETRIC);
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3; c++) {
+                long v = lround((double)mat.m[r][c] * 2048.0);
+                if (v < -8192) v = -8192;
+                if (v > 8191)  v = 8191;
+                b->gmut_coef[r * 3 + c] = (int32_t)v;
+            }
+        }
+    }
+
+    /* 2. Exposure factor K avoids 12-bit OGAIN ceiling (4095/64 = 63.98x) on
+     * low-nit projectors (< 160 nits) while preserving full log-knot density. */
+    double exposure_k = (peak_nits < 200.0) ? (200.0 / peak_nits) : 1.0;
+    if (exposure_k > 8.0)
+        exposure_k = 8.0;
+
+    uint64_t oe_x[NAC_VPP_OE_POINTS];
+    nac_vpp_gen_oe_x(oe_x);
+
+    static const uint16_t pq_peaks[NAC_VPP_PEAK_BINS] = {
+        100, 150, 200, 300, 400, 600, 800, 1000,
+        1250, 1600, 2000, 2600, 3400, 4500, 6500, 10000
+    };
+    static const uint16_t pq_avgs[NAC_VPP_AVG_BINS] = {
+        5, 12, 25, 50, 90, 150, 250, 400
+    };
+    static const uint16_t hlg_peaks[NAC_VPP_HLG_PEAK_BINS] = {
+        100, 180, 280, 400, 550, 700, 850, 1000
+    };
+    static const uint16_t hlg_avgs[NAC_VPP_HLG_AVG_BINS] = {
+        10, 40, 110, 250
+    };
+    memcpy(b->peak_anchors_nits, pq_peaks, sizeof(pq_peaks));
+    memcpy(b->avg_anchors_nits, pq_avgs, sizeof(pq_avgs));
+
+    float eff_black = (float)(black_nits <= 0.0 ? PL_COLOR_HDR_BLACK : black_nits);
+    float out_min_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, eff_black);
+    float out_max_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, (float)peak_nits);
+    float in_min_pq  = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, 0.005f);
+
+    /* 3. PQ 2D Tone-Mapping OGAIN Family (64 = 1.0x) */
+    for (int pi = 0; pi < NAC_VPP_PEAK_BINS; pi++) {
+        float src_max_nits = (float)pq_peaks[pi];
+        if (src_max_nits < (float)peak_nits)
+            src_max_nits = (float)peak_nits;
+        float in_max_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, src_max_nits);
+
+        for (int ai = 0; ai < NAC_VPP_AVG_BINS; ai++) {
+            float src_avg_nits = (float)pq_avgs[ai];
+            if (src_avg_nits > src_max_nits * 0.85f)
+                src_avg_nits = src_max_nits * 0.85f;
+            float in_avg_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, src_avg_nits);
+
+            struct pl_tone_map_params tm = {
+                .function = fn,
+                .constants = { PL_TONE_MAP_CONSTANTS },
+                .input_scaling = PL_HDR_PQ,
+                .output_scaling = PL_HDR_PQ,
+                .input_min = in_min_pq,
+                .input_max = in_max_pq,
+                .input_avg = in_avg_pq,
+                .output_min = out_min_pq,
+                .output_max = out_max_pq,
+            };
+            nac_pl_tone_map_infer(&tm);
+
+            for (int k = 0; k < NAC_VPP_OE_POINTS; k++) {
+                double x_norm = (double)oe_x[k] / 4294967295.0;
+                if (k == 0)
+                    x_norm = (double)oe_x[1] / 4294967295.0;
+                b->ogain_pq[pi][ai][k] = nac_vpp_eval_ogain_point(
+                    &tm, x_norm, 10000.0, black_nits, peak_nits,
+                    exposure_k, output_range, 64.0);
+            }
+        }
+    }
+
+    /* 4. HLG 2D Tone-Mapping OGAIN Family (512 = 1.0x, 1.0 = 1000 nits) */
+    for (int pi = 0; pi < NAC_VPP_HLG_PEAK_BINS; pi++) {
+        float src_max_nits = (float)hlg_peaks[pi];
+        if (src_max_nits < (float)peak_nits)
+            src_max_nits = (float)peak_nits;
+        float in_max_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, src_max_nits);
+
+        for (int ai = 0; ai < NAC_VPP_HLG_AVG_BINS; ai++) {
+            float src_avg_nits = (float)hlg_avgs[ai];
+            if (src_avg_nits > src_max_nits * 0.85f)
+                src_avg_nits = src_max_nits * 0.85f;
+            float in_avg_pq = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, src_avg_nits);
+
+            struct pl_tone_map_params tm = {
+                .function = fn,
+                .constants = { PL_TONE_MAP_CONSTANTS },
+                .input_scaling = PL_HDR_PQ,
+                .output_scaling = PL_HDR_PQ,
+                .input_min = in_min_pq,
+                .input_max = in_max_pq,
+                .input_avg = in_avg_pq,
+                .output_min = out_min_pq,
+                .output_max = out_max_pq,
+            };
+            nac_pl_tone_map_infer(&tm);
+
+            for (int k = 0; k < NAC_VPP_OE_POINTS; k++) {
+                double x_norm = (double)oe_x[k] / 4294967295.0;
+                if (k == 0)
+                    x_norm = (double)oe_x[1] / 4294967295.0;
+                b->ogain_hlg[pi][ai][k] = nac_vpp_eval_ogain_point(
+                    &tm, x_norm, 1000.0, black_nits, peak_nits,
+                    exposure_k, output_range, 512.0);
+            }
+        }
+    }
+
+    /* 5. 149-point 12-bit OETF LUT (ITU-R BT.1886 SDR + libplacebo gamma, or HDR10 Peak PQ) */
+    double lw_g = pow(peak_nits, 1.0 / 2.4);
+    double lb_g = black_nits > 0.0 ? pow(black_nits, 1.0 / 2.4) : 0.0;
+    double denom = (lw_g - lb_g) > 1e-9 ? (lw_g - lb_g) : 1.0;
+    double bt1886_a = pow(denom, 2.4);
+    double bt1886_b = lb_g / denom;
+
+    for (int k = 0; k < NAC_VPP_OE_POINTS; k++) {
+        double u = (double)oe_x[k] / 4294967295.0;
+        double y = u * exposure_k;
+        if (y < 0.0) y = 0.0;
+        if (y > 1.0) y = 1.0;
+
+        double code_01;
+        if (output_range == 1) {
+            double y_adj = (adj_gamma != 1.0 && y > 0.0) ? pow(y, 1.0 / adj_gamma) : y;
+            double luma = y_adj * peak_nits;
+            code_01 = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, (float)luma);
+        } else {
+            double luma = black_nits + y * (peak_nits - black_nits);
+            double v = pow(fmax(luma, black_nits) / bt1886_a, 1.0 / 2.4) - bt1886_b;
+            if (v < 0.0) v = 0.0;
+            if (v > 1.0) v = 1.0;
+            code_01 = (adj_gamma != 1.0 && v > 0.0) ? pow(v, 1.0 / adj_gamma) : v;
+        }
+        if (code_01 < 0.0) code_01 = 0.0;
+        if (code_01 > 1.0) code_01 = 1.0;
+        long cv = lround(code_01 * 4095.0);
+        if (cv < 0) cv = 0;
+        if (cv > 4095) cv = 4095;
+        b->oetf_lut[k] = (uint16_t)cv;
+    }
+
+    /* 6. 65-point CGAIN LUT driven by libplacebo film_strength (0.0 / 0.3 / 0.7).
+     * Below knee (~0.5 encoded luma): exact 1.0x (1024) chromaticity preservation;
+     * above knee: smooth physiological highlight convergence toward white. */
+    static const double film_strengths[3] = { 0.0, 0.3, 0.7 };
+    double fstr = film_strengths[highlight_color];
+    for (int i = 0; i < NAC_VPP_CGAIN_POINTS; i++) {
+        double t = (double)i / (double)(NAC_VPP_CGAIN_POINTS - 1);
+        double cg = 1.0;
+        if (fstr > 0.0 && t > 0.50) {
+            double h = (t - 0.50) / 0.50;
+            /* Smooth Hermite roll-off matching film highlight convergence */
+            double roll = h * h * (3.0 - 2.0 * h);
+            cg = 1.0 - 0.52 * fstr * roll;
+        }
+        long cv = lround(cg * 1024.0);
+        if (cv < 256) cv = 256;
+        if (cv > 2048) cv = 2048;
+        b->cgain_lut[i] = (uint16_t)cv;
+    }
+
+    return (int)sizeof(*b);
+}
+#endif /* PL_TONE_MAP_CONSTANTS */

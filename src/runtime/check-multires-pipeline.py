@@ -565,9 +565,9 @@ int main(void) {
 
             # Panel buffer accepts 1080p, 2K, 4K with exact out_w * 4 pitch and computes valid rects
             for out_w, out_h, exp_rect in (
-                (1920, 1080, (48, 708, 1440, 324)),
-                (2560, 1440, (48, 1068, 1440, 324)),
-                (3840, 2160, (96, 1416, 2880, 648)),
+                (1920, 1080, (48, 504, 1632, 528)),
+                (2560, 1440, (48, 864, 1632, 528)),
+                (3840, 2160, (96, 1008, 3264, 1056)),
             ):
                 primary = t / f"primary_{out_w}.bin"
                 primary.write_bytes(b"\x00")
