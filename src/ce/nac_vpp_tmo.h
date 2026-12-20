@@ -37,6 +37,7 @@ struct nac_vpp_blob {
 void nac_vpp_tmo_init(void);
 bool nac_vpp_dtm_enabled(void);
 bool nac_vpp_lldv_dtm_enabled(void);
+bool nac_vpp_ll422_carrier_active(void);
 bool nac_vpp_consume_policy_dirty(void);
 int  nac_vpp_output_range_mode(void); /* 0 = SDR, 1 = HDR10_PEAK */
 int  nac_vpp_gamut_mode_get(void);    /* 0 = bt2020, 1 = bt709, 2 = p3_d65 */

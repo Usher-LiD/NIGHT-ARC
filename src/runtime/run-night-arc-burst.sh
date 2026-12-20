@@ -17,6 +17,9 @@ if [ "$playback" = 1 ]; then
     mkdir -p "$dir"
 fi
 if [ "${2:-}" = restore ]; then
+    if [ -w /sys/class/amvecm/nac_vpp_cfg ]; then
+        printf 'll422_carrier=0\n' > /sys/class/amvecm/nac_vpp_cfg 2>/dev/null || :
+    fi
     if [ -f "$dir/restore-hdr-policy" ]; then
         read -r old_policy old_target < "$dir/restore-hdr-policy"
         echo "$old_policy" > "$policy"

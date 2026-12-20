@@ -116,8 +116,11 @@ def update_fat16_boot_files(stream, boot_origin, boot_bytes, boot_changes):
     sector, spc, reserved, num_fats, root_entries, tot16, _, fat_secs = struct.unpack_from("<HBHBHHBH", bpb, 11)
     tot32 = struct.unpack_from("<I", bpb, 32)[0]
     total_secs = tot16 or tot32
-    if sector != 512 or bpb[54:62] != b"FAT16   " or total_secs * sector != boot_bytes:
+    if (sector != 512 or bpb[54:62] != b"FAT16   " or not total_secs
+            or total_secs * sector > boot_bytes
+            or boot_bytes - total_secs * sector >= sector * spc):
         raise ValueError("Unexpected FAT16 BPB geometry")
+    fs_bytes = total_secs * sector
     cluster_size = sector * spc
     fat_bytes = fat_secs * sector
     fat_start = boot_origin + reserved * sector
@@ -132,7 +135,7 @@ def update_fat16_boot_files(stream, boot_origin, boot_bytes, boot_changes):
     stream.seek(root_start)
     root_buf = bytearray(stream.read(root_bytes))
     data_start = root_start + root_bytes
-    total_clusters = (boot_origin + boot_bytes - data_start) // cluster_size
+    total_clusters = (boot_origin + fs_bytes - data_start) // cluster_size
     max_cluster = min(len(table), 2 + total_clusters)
 
     root_map = {}

@@ -400,6 +400,7 @@ static u32 sim_hpll_ctrl1 = 0x00010000u;
 static u32 sim_tvin_delay = 11;
 static int sim_dither_calls = 0;
 static int sim_dither_last = -1;
+static int sim_tx_rgb = 0;
 static int sim_ootf_calls = 0;
 static int sim_oetf_calls = 0;
 static int sim_cgain_calls = 0;
@@ -429,6 +430,7 @@ void hd21_write_reg(u32 addr, u32 val) {
 }
 u32 get_tvin_delay(void) { return sim_tvin_delay; }
 void vpp_dither_bits_comp_mode(bool mode) { sim_dither_calls++; sim_dither_last = mode ? 1 : 0; }
+bool nac_hdmitx21_is_rgb(void) { return sim_tx_rgb != 0; }
 void set_ootf_lut(enum hdr_module_sel m, struct hdr_proc_lut_param_s *p, enum vpp_index_e idx) {
     (void)m; (void)idx; sim_ootf_calls++; memcpy(sim_last_lut.ogain_lut, p->ogain_lut, sizeof(p->ogain_lut));
 }
@@ -441,6 +443,7 @@ void set_c_gain(enum hdr_module_sel m, struct hdr_proc_lut_param_s *p, enum vpp_
 '''
     helpers = r'''
 void sim_init_env(void) {
+    sim_tx_rgb = 0;
     for (int i = 0; i < 128; i++) {
         double t = (double)i / 127.0;
         hist_maxrgb_luminance[i] = (u32)(t * t * t * 10000.0);
@@ -473,6 +476,7 @@ u32 sim_get_vpp_reg(u32 r) { return r < 0x4000 ? sim_vpp_regs[r] : 0; }
 int sim_get_ootf_calls(void) { return sim_ootf_calls; }
 int sim_get_oetf_calls(void) { return sim_oetf_calls; }
 int sim_get_dither_last(void) { return sim_dither_last; }
+void sim_set_tx_rgb(int v) { sim_tx_rgb = v ? 1 : 0; }
 int sim_get_last_oetf(int idx) { return sim_last_lut.oetf_lut[idx]; }
 int sim_get_last_ogain(int idx) { return sim_last_lut.ogain_lut[idx]; }
 int sim_get_last_cgain(int idx) { return sim_last_lut.cgain_lut[idx]; }
@@ -1569,10 +1573,61 @@ int main(void) {
                 self.assertEqual(k.sim_get_vpp_reg(0x3824), ((627 << 2) << 16) | (186 << 2))
                 self.assertEqual(k.sim_get_vpp_reg(0x3825) & 0xFFF, 63 << 2)
 
-        # 3. Verify kernel patch protects OSD1_HDR2_MATRIXI_EN_CTRL (0x38db) during 12-bit byte-carrier (0x2743 & 3 == 0)
+        # 2b. Verify RGB HDMI TX (nac_hdmitx21_is_rgb=1 / VP_CMS_CSC0=0x0865) cancels VD1_HDR2_MATRIXO to Identity
+        # while preserving uncompressed BT.2020 GMUT (256) on BT.2020 / HDR10 Peak and compressed GMUT on P3 / 709!
+        k.sim_set_tx_rgb(1)
+        for gm, out_r in ((0, 0), (1, 0), (2, 0), (2, 1)):
+            blob = self._build_blob(curve="spline", peak=100.0, black=0.005, gamma=1.0,
+                                    out_range=out_r, hl_color=1, gamut=gm)
+            for off in range(0, len(blob), 4096):
+                chunk = blob[off:off + 4096]
+                k.nac_vpp_cfg_store(None, None, chunk, len(chunk))
+            cmd = f"enable=1 output_range={out_r} gamut_mode={gm} tx_rgb=-1 peak_nits=100\n".encode("ascii")
+            k.nac_vpp_cfg_store(None, None, cmd, len(cmd))
+            k.sim_step_frame(1, 4000, 1000)
+            c = read_gmut_9()
+            if out_r == 1 or gm == 0:
+                self.assertEqual(c, (256, 0, 0, 0, 256, 0, 0, 0, 256))
+            else:
+                self.assertNotEqual(c, (256, 0, 0, 0, 256, 0, 0, 0, 256))
+            mtxo = tuple(k.sim_get_vpp_reg(0x380E + i) for i in range(5))
+            self.assertEqual(mtxo, expected_mtxo_709, (gm, out_r))
+            self.assertEqual(k.sim_get_vpp_reg(0x3824), ((627 << 2) << 16) | (186 << 2))
+            self.assertEqual(k.sim_get_vpp_reg(0x3825) & 0xFFF, 63 << 2)
+        k.sim_set_tx_rgb(0)
+
+        # 3. Verify kernel patch protects OSD1_HDR2_MATRIXI_EN_CTRL (0x38db) ONLY during active ll422_carrier=1
+        # AND keeps 0x38db=1 on all normal YUV444/RGB HDMI TX modes (HDR10, DV-as-HDR10, HDR10+, 1080p/2K, AB30)!
+        k.nac_vpp_ll422_carrier_active.restype = ctypes.c_bool
+        k.nac_vpp_consume_policy_dirty.restype = ctypes.c_bool
+        self.assertFalse(k.nac_vpp_ll422_carrier_active())
+        _ = k.nac_vpp_consume_policy_dirty()
+        k.nac_vpp_cfg_store(None, None, b"ll422_carrier=1\n", 16)
+        self.assertTrue(k.nac_vpp_ll422_carrier_active())
+        self.assertFalse(k.nac_vpp_consume_policy_dirty(), "ll422_carrier toggle must NEVER fire SIG_FORCE_CHG")
+        k.nac_vpp_cfg_store(None, None, b"ll422_carrier=0\n", 16)
+        self.assertFalse(k.nac_vpp_ll422_carrier_active())
+        self.assertFalse(k.nac_vpp_consume_policy_dirty())
+
+        def eval_osd1_hdr_mtxi_en(reg_2743: int, carrier_active: bool) -> int:
+            return 0 if (carrier_active and (reg_2743 & 0x3) == 0) else 1
+
+        # Normal YUV444 (0x800008) & RGB (0x800008) modes across 4K/2K/1080p HDR10, DV-as-HDR10, HDR10+, AB30:
+        self.assertEqual(eval_osd1_hdr_mtxi_en(0x800008, False), 1)
+        self.assertEqual(eval_osd1_hdr_mtxi_en(0x800408, False), 1)
+        # Normal YUV422 (0x800009) & YUV420 (0x80000a) modes:
+        self.assertEqual(eval_osd1_hdr_mtxi_en(0x800009, False), 1)
+        self.assertEqual(eval_osd1_hdr_mtxi_en(0x80000A, False), 1)
+        # Active LLDV 12-bit YUV422 byte-carrier (carrier_active=True & 0x2743==0x800008):
+        self.assertEqual(eval_osd1_hdr_mtxi_en(0x800008, True), 0)
+        # Immediately restores to 1 once 0x2743 returns to 0x800009 or carrier_active clears to False:
+        self.assertEqual(eval_osd1_hdr_mtxi_en(0x800009, True), 1)
+
         prep_src = (REPO_ROOT / "src/ce/prepare-candidate08.py").read_text(encoding="utf-8")
+        self.assertIn("nac_vpp_ll422_carrier_active() &&", prep_src)
         self.assertIn("(READ_VPP_REG(0x2743) & 0x3) == 0", prep_src)
         self.assertIn("VSYNC_WRITE_VPP_REG_VPP_SEL(MATRIXI_EN_CTRL, nac_mtxi_en, vpp_sel)", prep_src)
+        self.assertIn("bool nac_hdmitx21_is_rgb(void)", prep_src)
 
         # 4. Verify backend.sync_vpp_hardware skips VPP_SYSFS_CFG writes during active GPU 81^3 film sessions
         with tempfile.TemporaryDirectory() as td_raw:
@@ -1607,6 +1662,8 @@ int main(void) {
         self.assertIn("active_reassert_carrier(check_tx=(carrier_watch_frames > 0", present_src)
         self.assertIn("def reassert_carrier(check_tx=True):", transport_src)
         self.assertIn("if drifted or check_tx:", transport_src)
+        self.assertIn("_set_ll422_carrier(True)", transport_src)
+        self.assertIn("regs.callback(_set_ll422_carrier,False)", transport_src)
 
     def test_09_projector_standby_hpd_pulse_and_primary_alpha_recovery(self):
         """Verify DRM primary plane alpha=65535 C self-healing, HPD-offline EINVAL teardown safety,

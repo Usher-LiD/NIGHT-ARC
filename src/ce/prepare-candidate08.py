@@ -146,18 +146,25 @@ def main() -> None:
     )
     replace_once(
         amvecm / "set_hdr2_v0.c",
+        '#include "set_hdr2_v0.h"\n',
+        '#include "set_hdr2_v0.h"\n#include "nac_vpp_tmo.h"\n',
+    )
+    replace_once(
+        amvecm / "set_hdr2_v0.c",
         "\t\tif (hdr_mtx_param->mtx_only == MTX_ONLY &&\n"
         "\t\t    !hdr_mtx_param->mtx_on)\n"
         "\t\t\tVSYNC_WRITE_VPP_REG_VPP_SEL(MATRIXI_EN_CTRL, 1, vpp_sel);\n",
         "\t\tif (hdr_mtx_param->mtx_only == MTX_ONLY &&\n"
         "\t\t    !hdr_mtx_param->mtx_on) {\n"
         "\t\t\tu32 nac_mtxi_en = 1;\n\n"
-        "\t\t\t/* Preserve OSD1_HDR2_MATRIXI_EN_CTRL=0 during active T7 12-bit\n"
-        "\t\t\t * YUV422 byte-carrier transport (0x2743 == 0x800008) so async\n"
-        "\t\t\t * force_output colorimetry updates never clobber 0x38db.\n"
+        "\t\t\t/* Preserve OSD1_HDR2_MATRIXI_EN_CTRL=0 ONLY during active T7\n"
+        "\t\t\t * 12-bit YUV422 byte-carrier transport (ll422_carrier=1 and\n"
+        "\t\t\t * 0x2743 == 0x800008). Normal YUV444 and RGB HDMI TX modes also\n"
+        "\t\t\t * have (0x2743 & 0x3) == 0 and MUST keep MATRIXI_EN_CTRL=1!\n"
         "\t\t\t */\n"
         "\t\t\tif (module_sel == OSD1_HDR &&\n"
         "\t\t\t    get_cpu_type() == MESON_CPU_MAJOR_ID_T7 &&\n"
+        "\t\t\t    nac_vpp_ll422_carrier_active() &&\n"
         "\t\t\t    (READ_VPP_REG(0x2743) & 0x3) == 0)\n"
         "\t\t\t\tnac_mtxi_en = 0;\n"
         "\t\t\tVSYNC_WRITE_VPP_REG_VPP_SEL(MATRIXI_EN_CTRL, nac_mtxi_en, vpp_sel);\n"
@@ -322,7 +329,15 @@ def main() -> None:
         "\t*rpt_rdy = p_hdcp->rpt_ready ? 1 : 0;\n"
         "\t*reauth_cnt = nac_tx_reauth_cnt;\n"
         "}\n"
-        "EXPORT_SYMBOL(nac_hdmitx_get_hdcp_diag);\n",
+        "EXPORT_SYMBOL(nac_hdmitx_get_hdcp_diag);\n\n"
+        "bool nac_hdmitx21_is_rgb(void)\n"
+        "{\n"
+        "\tstruct hdmitx_dev *hdev = get_hdmitx21_device();\n\n"
+        "\treturn hdev &&\n"
+        "\t       hdev->tx_comm.fmt_para.cs == HDMI_COLORSPACE_RGB &&\n"
+        "\t       hdev->tx_comm.hdmi_current_eotf_type != EOTF_T_DOLBYVISION;\n"
+        "}\n"
+        "EXPORT_SYMBOL(nac_hdmitx21_is_rgb);\n",
     )
     replace_once(
         hdmitx21 / "hdmi_tx_main.c",
@@ -539,6 +554,8 @@ def main() -> None:
         "}\n\n"
         "static void nac_sync_t7_hdcp22_rx_ctrl(u8 port)\n"
         "{\n"
+        "\tif (hdcp22_on && (hdmirx_rd_cor(RX_HDCP2x_CTRL_PWD_IVCRX, port) & 0x1))\n"
+        "\t\treturn;\n"
         "\tif (is_rx_hdcp22key_loaded_t7() && is_rx_hdcp22key_crc0_pass()) {\n"
         "\t\thdcp22_on = 1;\n"
         "\t\tif (!(hdmirx_rd_cor(RX_HDCP2x_CTRL_PWD_IVCRX, port) & 0x1))\n"

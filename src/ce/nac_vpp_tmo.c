@@ -37,6 +37,7 @@ extern u32 hd21_read_reg(u32 vaddr);
 extern void hd21_write_reg(u32 vaddr, u32 val);
 extern u32 get_tvin_delay(void);
 extern void vpp_dither_bits_comp_mode(bool mode);
+extern bool nac_hdmitx21_is_rgb(void);
 
 #define NAC_HPLL_CTRL0          ((5u << 24) + (0x70u << 2))
 #define NAC_HPLL_CTRL1          ((5u << 24) + (0x71u << 2))
@@ -58,6 +59,8 @@ static struct {
 	int genlock_en;    /* 1 = on (default), 0 = off */
 	int dither_8bit;   /* 0 = 10/12-bit, 1 = 8-bit VPP dither */
 	int gamut_mode;    /* 0 = bt2020, 1 = bt709, 2 = p3_d65 */
+	int ll422_carrier; /* 1 only during active GPU 81³ 12-bit YUV422 byte-carrier */
+	int tx_rgb;        /* -1 = auto from live hdmitx21, 0 = YUV TX, 1 = RGB TX */
 	int policy_dirty;
 	u32 peak_nits;
 } nac_cfg = {
@@ -69,6 +72,8 @@ static struct {
 	.genlock_en = 1,
 	.dither_8bit = 0,
 	.gamut_mode = 0,
+	.ll422_carrier = 0,
+	.tx_rgb = -1,
 	.peak_nits = 100,
 };
 
@@ -286,6 +291,21 @@ bool nac_vpp_lldv_dtm_enabled(void)
 }
 EXPORT_SYMBOL(nac_vpp_lldv_dtm_enabled);
 
+bool nac_vpp_ll422_carrier_active(void)
+{
+	return READ_ONCE(nac_cfg.ll422_carrier) != 0;
+}
+EXPORT_SYMBOL(nac_vpp_ll422_carrier_active);
+
+static bool nac_effective_tx_rgb(void)
+{
+	int cfg = READ_ONCE(nac_cfg.tx_rgb);
+
+	if (cfg >= 0)
+		return cfg != 0;
+	return nac_hdmitx21_is_rgb();
+}
+
 bool nac_vpp_consume_policy_dirty(void)
 {
 	if (!READ_ONCE(nac_cfg.policy_dirty))
@@ -354,7 +374,8 @@ static void nac_find_bracket(const u16 *anchors, int n, u32 val,
 }
 
 static void nac_program_preblend_gamut(const s32 coef[9], int gamut_mode,
-				       int output_range, int vpp_index)
+				       int output_range, bool tx_rgb,
+				       int vpp_index)
 {
 	static const s32 ycbcr_2020[9] = {
 		230, 594, 52,
@@ -366,13 +387,18 @@ static void nac_program_preblend_gamut(const s32 coef[9], int gamut_mode,
 		-103, -345, 448,
 		448, -407, -41
 	};
-	bool bt2020_wire = (output_range == 1 || gamut_mode == 0);
-	const s32 *m = bt2020_wire ? ycbcr_2020 : ycbcr_709;
+	/* Keep 3x3 GMUT primaries uncompressed for BT.2020 / HDR10 Peak, while
+	 * selecting Rec.709 RGB->YCbCr whenever HDMI TX is outputting RGB so
+	 * T7 hdmitx21's fixed Rec.709 VP_CMS_CSC0 (0x0865) cancels to Identity.
+	 */
+	bool bt2020_gamut = (output_range == 1 || gamut_mode == 0);
+	bool bt2020_ycc = !tx_rgb && bt2020_gamut;
+	const s32 *m = bt2020_ycc ? ycbcr_2020 : ycbcr_709;
 	int vpp_sel = vpp_index;
 	s32 c[9];
 	int i, r;
 
-	if (bt2020_wire) {
+	if (bt2020_gamut) {
 		memset(c, 0, sizeof(c));
 		c[0] = 256;
 		c[4] = 256;
@@ -637,7 +663,8 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 
 	set_oetf_lut(VD1_HDR, &lut_param, vpp_index);
 	set_c_gain(VD1_HDR, &lut_param, vpp_index);
-	nac_program_preblend_gamut(b->gmut_coef, gamut_mode, out_range, vpp_index);
+	nac_program_preblend_gamut(b->gmut_coef, gamut_mode, out_range,
+				   nac_effective_tx_rgb(), vpp_index);
 
 	/* Keep OSD1_HDR in bypass under HDR10 Peak output so overlay.py's
 	 * PQ-attenuated output_ink() displays at ~115 nits without double LUTs. */
@@ -728,6 +755,13 @@ static void nac_parse_kv_config(const char *buf, size_t count)
 			if (nv != READ_ONCE(nac_cfg.gamut_mode))
 				policy_changed = true;
 			WRITE_ONCE(nac_cfg.gamut_mode, nv);
+		} else if (!strcmp(line, "ll422_carrier")) {
+			WRITE_ONCE(nac_cfg.ll422_carrier, val ? 1 : 0);
+		} else if (!strcmp(line, "tx_rgb")) {
+			nv = clamp(val, -1, 1);
+			if (nv != READ_ONCE(nac_cfg.tx_rgb))
+				policy_changed = true;
+			WRITE_ONCE(nac_cfg.tx_rgb, nv);
 		} else if (!strcmp(line, "peak_nits")) {
 			u32 pv = (u32)clamp(val, 20, 10000);
 
@@ -778,6 +812,7 @@ ssize_t nac_vpp_cfg_show(struct class *cla, struct class_attribute *attr, char *
 	return scnprintf(buf, PAGE_SIZE,
 		"enable=%d\nlldv_dtm=%d\nhdr10p_mode=%d\noutput_range=%d\n"
 		"adapt_speed=%d\ngenlock=%d\ndither_8bit=%d\ngamut_mode=%d\n"
+		"ll422_carrier=%d\ntx_rgb=%d\n"
 		"peak_nits=%u\nblob_ready=%d\nblob_size=%zu\n",
 		READ_ONCE(nac_cfg.enable),
 		READ_ONCE(nac_cfg.lldv_dtm),
@@ -787,6 +822,8 @@ ssize_t nac_vpp_cfg_show(struct class *cla, struct class_attribute *attr, char *
 		READ_ONCE(nac_cfg.genlock_en),
 		READ_ONCE(nac_cfg.dither_8bit),
 		READ_ONCE(nac_cfg.gamut_mode),
+		READ_ONCE(nac_cfg.ll422_carrier),
+		READ_ONCE(nac_cfg.tx_rgb),
 		READ_ONCE(nac_cfg.peak_nits),
 		READ_ONCE(nac_vpp_active_slot) >= 0 ? 1 : 0,
 		sizeof(struct nac_vpp_blob));

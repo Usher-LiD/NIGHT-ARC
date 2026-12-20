@@ -33,8 +33,8 @@
    - **帧率同步锁相 (Genlock)**：`开启`（默认） / `关闭`（GPLv2 纯整数 PI 伺服微调 T7 `HPLL_CTRL1` 17-bit 小数分频将收发相位锁定在 `≤ 3` 行，异构帧率下单窗口无扰动自动旁路）。
 
 5. **双引擎实机验证的零花屏 `色域缩限` 实时切换**
-   - **VPP 模式修复**：修正 `nac_vpp_tmo.c` 中 `VD1_HDR2_CTRL[7:6]=1`（`gmt_bit_mode=1`）与 `VD1_HDR2_GMUT_CTRL=0x18`（`256=1.0 | oo_33bit`）精确 D65 行和归一化，并随 `BT.2020 / BT.709 / DCI-P3` 同步切换 `VD1_HDR2_MATRIXO` 与 `CGAIN_COEF` 矩阵，杜绝 32-bit 累加溢出花屏；`enable=0 -> 0` 时禁止误触 `policy_dirty`。
-   - **非 VPP（GPU `81³`）模式修复**：`set_hdr2_v0.c` 在 `12-bit` 字节载体激活（`(READ_VPP_REG(0x2743) & 0x3) == 0`）期间于同一 VSYNC RDMA 事务中将 `OSD1_HDR2_MATRIXI_EN_CTRL` 保持为 `0`；`backend.sync_vpp_hardware()` 在 GPU 影片会话期间跳过冗余 sysfs 写入；`nac-ll422-present.py` 加入零开销逐帧 mmap 载体护卫与切色域后 36 帧观察窗口。
+   - **VPP 模式修复**：修正 `nac_vpp_tmo.c` 中 `VD1_HDR2_CTRL[7:6]=1`（`gmt_bit_mode=1`）与 `VD1_HDR2_GMUT_CTRL=0x18`（`256=1.0 | oo_33bit`）精确 D65 行和归一化，并随 `BT.2020 / BT.709 / DCI-P3` 及下游 `RGB / YUV` 输出格式（`nac_hdmitx21_is_rgb()` 精确对消 `VP_CMS_CSC0`）同步切换 `VD1_HDR2_MATRIXO` 与 `CGAIN_COEF` 矩阵，杜绝 32-bit 累加溢出花屏；`enable=0 -> 0` 时禁止误触 `policy_dirty`。
+   - **非 VPP（GPU `81³`）模式修复**：`set_hdr2_v0.c` 仅在显式生命周期锁 `nac_vpp_ll422_carrier_active()` 且 `(READ_VPP_REG(0x2743) & 0x3) == 0` 的 `12-bit` 字节载体激活期间将 `OSD1_HDR2_MATRIXI_EN_CTRL`（`0x38db`）保持为 `0`，确保所有 `YUV444 / RGB`（`HDR10`、`DV-as-HDR10`、`HDR10+`、`1080p/2K`、`10-bit AB30`）模式下 `0x38db == 1` 零误伤；`backend.sync_vpp_hardware()` 在 GPU 影片会话期间跳过冗余 sysfs 写入；`nac-ll422-present.py` 加入零开销逐帧 mmap 载体护卫与切色域后 36 帧观察窗口。
 
 6. **动态 HDMI TX 格式协商、同帧率 `SDR <-> LLDV` 双向隧道重建与全尺寸无滑块 OSD**
    - 彻底消除长驻 `v13d1_auto` 进程受开机 `NAC_TX_COLORSPACE/COLORDEPTH` 环境变量冻结的问题，改为随实时 RX 信号与 `/run/night-arc/vpp-policy.env` 动态协商：`4K24/50/60` LLDV 直通与 VPP 映射均输出 **`YUV 4:2:2 12-bit`**，`4K50/60` HDR10/HLG VPP 映射输出 **`YUV 4:2:2 12-bit`**（`594 MHz`），`4K24` HDR10/10+/HLG VPP 映射输出 **`YUV 4:4:4 10-bit`**。
@@ -68,9 +68,9 @@
 
 | File / 组件 | Bytes / 字节 | SHA-256 |
 |---|---:|---|
-| `NIGHT-ARC-Candidate-08-full.zip` (GitHub Release archive) | 371,445,765 | `829d2a8d22139d42d485f1a812f321ab6ba9059a9242d7de64f674e6a0a1a133` |
-| `NAC-20261219-Candidate-08.img` (full USB image, includes `/flash/dovi.ko`) | 1,619,001,344 | `afed9d1e0e828a8327bd96cb430376d56dceac7cc82ba755ed337c165d639820` |
-| `/flash/KERNEL.IMG` | 24,449,024 | `693ba411e8810b97e7b990d40132c25d267e50225912ba9b4f88920833225c3e` |
+| `NIGHT-ARC-Candidate-08-full.zip` (GitHub Release archive) | 371,449,064 | `f78558e48ed94ab84f0a3cf979ec0baa85bc2ecb9f8768ae9ab23909f237b57d` |
+| `NAC-20261220-Candidate-08.img` (full USB image, includes `/flash/dovi.ko`) | 1,619,001,344 | `51f49afc687264fe027360f4d900ea7354cde4a609d79a9c8d90d3f6f5e64673` |
+| `/flash/KERNEL.IMG` | 24,451,072 | `67f59d6ead17a2eb8fb17df0b154ee09af66b5b953878815c992ad4f0d6010c7` |
 | `/flash/dovi.ko` | 471,896 | `f6c26659a255447685ceac9441e399c999b1fae9c6435c48d70e14a14dd7f8f7` |
 | `/flash/dtb.img` | 98,912 | `0bd54c4f81f433cd47cd916d6c76ef052af53da2d8bf38dc5ac6dd9be77cf4a9` |
 | `/flash/SYSTEM` | 219,090,944 | `8e0c6da27f03245b505088cfb698f9fb972f00b5004bcd2d91ba4e15350c1bbe` |

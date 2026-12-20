@@ -354,12 +354,25 @@ int main(void) {
                 "Interlace": "0", "Color Space": "1-YUV422",
             }
             film_cmds, ll_envs = [], []
+            def fake_popen(cmd, **kw):
+                if "env" in kw:
+                    ll_envs.append(kw["env"])
+                else:
+                    film_cmds.append(cmd)
+                p = Mock()
+                p.__enter__ = lambda self_p: p
+                p.__exit__ = lambda self_p, *exc: False
+                p.wait.return_value = 0
+                p.returncode = 0
+                return p
+
             with patch.object(backend, "CONFIG_DIR", cfg), \
                  patch.object(foreground, "locked_input", return_value=rx_1080p24), \
                  patch.object(backend, "downstream_edid", return_value=sink_1080_dv12), \
                  patch.object(foreground, "Path", side_effect=patched_path), \
                  patch.object(foreground.tempfile, "TemporaryDirectory", side_effect=lambda **kw: orig_tempdir(dir=tmp)), \
                  patch("nac_output_format.read_dc_cap", return_value=dc_1080), \
+                 patch.object(foreground.subprocess, "Popen", side_effect=fake_popen), \
                  patch.object(foreground.subprocess, "run", side_effect=lambda cmd, **kw: (film_cmds.append(cmd) if "env" not in kw else ll_envs.append(kw["env"])) or type("R", (), {"returncode": 0})()):
                 self.assertEqual(foreground.run_film(), 0)
                 self.assertEqual(foreground.run_ll422(t / "player.py"), 0)
@@ -392,6 +405,7 @@ int main(void) {
                  patch.object(foreground.tempfile, "TemporaryDirectory", side_effect=lambda **kw: orig_tempdir(dir=tmp)), \
                  patch("nac_output_format.read_dc_cap", return_value=dc_1080), \
                  patch.dict(os.environ, {"NAC_BLURAY_1080P_HDR_COMPAT": "1", "NAC_LL422_AUDIT_DIR": str(t), "NAC_LL422_WIRE12": "1"}, clear=False), \
+                 patch.object(foreground.subprocess, "Popen", side_effect=fake_popen), \
                  patch.object(foreground.subprocess, "run", side_effect=lambda cmd, **kw: (film_cmds.append(cmd) if "env" not in kw else ll_envs.append(kw["env"])) or type("R", (), {"returncode": 0})()):
                 self.assertEqual(foreground.run_film(), 0)
                 self.assertEqual(foreground.run_ll422(t / "player.py"), 0)
@@ -422,6 +436,7 @@ int main(void) {
                  patch.object(foreground, "Path", side_effect=patched_path), \
                  patch.object(foreground.tempfile, "TemporaryDirectory", side_effect=lambda **kw: orig_tempdir(dir=tmp)), \
                  patch("nac_output_format.read_dc_cap", return_value=dc_1080), \
+                 patch.object(foreground.subprocess, "Popen", side_effect=fake_popen), \
                  patch.object(foreground.subprocess, "run", side_effect=lambda cmd, **kw: ll_envs.append(kw["env"]) or type("R", (), {"returncode": 0})()):
                 self.assertEqual(foreground.run_ll422(t / "player.py"), 0)
             self.assertEqual((ll_envs[0]["NAC_FRAME_WIDTH"], ll_envs[0]["NAC_FRAME_HEIGHT"],

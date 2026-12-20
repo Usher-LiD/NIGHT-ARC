@@ -12,6 +12,15 @@ import time
 HERE=Path(__file__).resolve().parent
 TX=Path("/sys/class/amhdmitx/amhdmitx0")
 REG=Path("/sys/class/amvecm/reg")
+VPP_CFG=Path("/sys/class/amvecm/nac_vpp_cfg")
+
+
+def _set_ll422_carrier(active):
+    try:
+        if VPP_CFG.exists():
+            VPP_CFG.write_text(f"ll422_carrier={1 if active else 0}\n")
+    except OSError:
+        pass
 
 def target_gamut(wire_primaries=None):
     return {"bt709":"BT.709", "bt2020":"BT.2020"}[wire_primaries or os.environ.get("NAC_SDR_PRIMARIES","bt2020")]
@@ -140,6 +149,7 @@ def transport_tools():
 @contextmanager
 def ten_bit_output(drm,switch,report=None,current_wire=None,out_w=None,out_h=None,hz_tag=None):
     from plane_layout import properties
+    _set_ll422_carrier(False)
     req_w,req_h,req_hz=out_w,out_h,hz_tag
     w,h,hz=_transport_mode(out_w,out_h,hz_tag)
     caps=(TX/"dc_cap").read_text().splitlines()
@@ -241,6 +251,8 @@ def transport(drm, switch, report, current_wire=None, out_w=None, out_h=None, hz
         if before!=[0x800009,1,0,0x40,4,0,0x2a,0x500]:
             raise RuntimeError(f"HDMI or VPP differs from loopback: {list(map(hex,before))}")
         with ExitStack() as regs:
+            _set_ll422_carrier(True)
+            regs.callback(_set_ll422_carrier,False)
             for get,put,r,v in ((read,write,0x38db,0),(read,write,0x2743,0x800008),
                                 (selector,write_selector,0xb44,0x88)):
                 regs.enter_context(tools["override"](get,put,r,v))

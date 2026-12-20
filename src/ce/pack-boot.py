@@ -13,6 +13,7 @@ if sha256(base).hexdigest() not in {
     "60bb1d0b5dfb188a275d121c875cb024066944d5b3c9cdee0035ea0b6c141833",
     "d9ffc67b06a5e2247d6b817ed6de07a29d51fb57502cebc9108bedcd94fe9cca",
     "6547f00ef992d49e2d8430052fdbbbbceb915babe970c0fd97d4734161f86cfa",
+    "693ba411e8810b97e7b990d40132c25d267e50225912ba9b4f88920833225c3e",
 }:
     raise ValueError("unexpected base image")
 if not kernel.startswith(bytes.fromhex("894c5a4f000d0a1a0a")):

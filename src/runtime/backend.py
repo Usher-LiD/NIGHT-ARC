@@ -1230,6 +1230,8 @@ def sync_vpp_hardware(screen=None):
         f"genlock={1 if genlock_en else 0} "
         f"dither_8bit={dither_8bit} "
         f"gamut_mode={gamut_mode_int} "
+        f"{'' if _in_gpu_film_session() else 'll422_carrier=0 '}"
+        f"tx_rgb=-1 "
         f"peak_nits={peak_int}\n"
     )
     global _LAST_VPP_HW_COMMIT
