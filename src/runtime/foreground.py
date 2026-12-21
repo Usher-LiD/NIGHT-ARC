@@ -105,9 +105,15 @@ def video_profile():
         w,h,rate=(int(rx[k]) for k in ("Hactive","Vactive","Frame Rate"))
         if rx.get("Color Space")=="3-YUV420" and h>=2160 and w<=2048:
             w*=2
-        if (rx.get("Interlace")=="0" and 720<=w<=4096 and 480<=h<=2160
-                and 2300<=rate<=12035 and rx["HDR EOTF"] in ("SDR","SMPTE_ST_2048","HLG")):
-            return w,h,round(rate/100),rx["HDR EOTF"]
+        inter = rx.get("Interlace")
+        if inter == "1":
+            if h == 540: h = 1080
+            elif h == 288: h = 576
+            elif h == 240: h = 480
+        eotf = rx.get("HDR EOTF", "")
+        if (inter in ("0","1") and 640<=w<=4096 and 480<=h<=2160
+                and 2300<=rate<=12035 and eotf):
+            return w,h,round(rate/100),eotf
     except (OSError,KeyError,ValueError):
         pass
 
@@ -288,7 +294,10 @@ def wait_for_input(failed_profile=None, released_player=None):
                     expire_preserved_mapping_if_due(now=now)
                 profile = video_profile() if sink else None
                 if not profile or profile != previous:
-                    reconcile_hdcp_session_latch(locked_input() if profile else None)
+                    live_rx = locked_input() if profile else None
+                    reconcile_hdcp_session_latch(live_rx)
+                    from backend import reconcile_gpu_fallback_vpp
+                    reconcile_gpu_fallback_vpp(live_rx)
                 if profile:
                     diag = hdcp_diag()
                     if diag.get("hdcp_sts") or diag.get("handshake_active"):
@@ -331,6 +340,8 @@ def run_native(native, env, sink):
     proc_env = dict(env) if env is not None else os.environ.copy()
     rx_now = locked_input()
     reconcile_hdcp_session_latch(rx_now)
+    from backend import reconcile_gpu_fallback_vpp
+    reconcile_gpu_fallback_vpp(rx_now)
     diag = hdcp_diag()
     if rx_now and (diag.get("hdcp_sts") or diag.get("handshake_active")):
         latch_hdcp_session(rx_now)
@@ -678,9 +689,19 @@ def main():
             code=run_native(native,env,sink)
             engine_now = active_mapping_engine()
             if player and movie_owner and code == 79 and engine_now != "vpp":
-                skip_initial = run_ll422(Path(player)) != 0
+                ll_rc = run_ll422(Path(player))
+                skip_initial = ll_rc != 0
+                if ll_rc != 0:
+                    from backend import latch_gpu_fallback_vpp
+                    latch_gpu_fallback_vpp()
+                    sync_vpp_hardware()
             elif movie_owner and code==78 and engine_now != "vpp":
-                skip_initial=run_film()!=0
+                film_rc = run_film()
+                skip_initial = film_rc != 0
+                if film_rc != 0:
+                    from backend import latch_gpu_fallback_vpp
+                    latch_gpu_fallback_vpp()
+                    sync_vpp_hardware()
             elif code in (78, 79) and engine_now == "vpp":
                 preserve_mapping_across_rehandshake()
                 skip_initial = True

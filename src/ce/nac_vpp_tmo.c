@@ -542,10 +542,13 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 	static struct hdr_proc_lut_param_s lut_param;
 	const struct nac_vpp_blob *b;
 	int slot = READ_ONCE(nac_vpp_active_slot);
-	bool is_hlg = (source_format == HDRTYPE_HLG);
+	bool is_hlg = (source_format == HDRTYPE_HLG) ||
+		      (source_format == HDRTYPE_CUVA_HLG);
 	bool is_hdr10p = (source_format == HDRTYPE_HDR10PLUS) ||
 			 (vf && ((vf->signal_type >> 8) & 0xff) == 0x30);
-	bool is_hdr = is_hlg || is_hdr10p || (source_format == HDRTYPE_HDR10);
+	bool is_hdr = is_hlg || is_hdr10p ||
+		      (source_format == HDRTYPE_HDR10) ||
+		      (source_format == HDRTYPE_CUVA_HDR);
 	bool scene_cut = false;
 	u32 raw_peak, raw_avg, peak_nits, avg_nits;
 	u32 fps = 60, alpha_q8;

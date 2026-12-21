@@ -8,19 +8,51 @@ s=p.read_text()
 anchor="    if(select_mode(&r,modes,count,&target))return -1;"
 assert s.count(anchor)==1
 s="static int appliance;\n"+s
-helper = '''static int select_controller_mode(const rx_info *r, const struct drm_mode_modeinfo *modes,
+helper = '''static unsigned nac_cadence_targets(int rate100, int out[6])
+{
+    unsigned n = 0;
+    if (rate100 >= 2450 && rate100 <= 2550) {
+        out[n++] = 5000; out[n++] = 6000;
+    } else if (rate100 >= 2350 && rate100 < 2450) {
+        out[n++] = 4800; out[n++] = 6000; out[n++] = 5000;
+    } else if (rate100 >= 2950 && rate100 <= 3050) {
+        out[n++] = 6000; out[n++] = 5000;
+    } else if (rate100 >= 4950 && rate100 <= 5050) {
+        out[n++] = 6000; out[n++] = 5000;
+    } else if (rate100 >= 5900 && rate100 <= 6050) {
+        out[n++] = 6000; out[n++] = 5000;
+    } else {
+        out[n++] = 6000; out[n++] = 5000;
+    }
+    return n;
+}
+static int select_controller_mode(const rx_info *r, const struct drm_mode_modeinfo *modes,
                                   unsigned count, struct drm_mode_modeinfo *target, int for_appliance)
 {
-    if (!select_mode(r, modes, count, target))
+    rx_info req = *r;
+    if (r->interlace) {
+        if (!for_appliance)
+            return -1;
+        req.interlace = 0;
+        if (req.h == 1920 && req.v == 540) req.v = 1080;
+        else if (req.v == 288) req.v = 576;
+        else if (req.v == 240) req.v = 480;
+    }
+    /* Level 1: exact 1:1 native progressive match */
+    if (!select_mode(&req, modes, count, target)) {
+        if (r->interlace)
+            printf("NIGHT_ARC_DEINTERLACE_MODE input=%dx%di output=%s\\n",
+                   r->h, r->v, target->name);
         return 0;
-    if (!for_appliance || r->interlace)
+    }
+    if (!for_appliance)
         return -1;
     int bluray_compat = (getenv("NAC_BLURAY_1080P_HDR_COMPAT") &&
                          !strcmp(getenv("NAC_BLURAY_1080P_HDR_COMPAT"), "1")) ||
                         access("/storage/.config/night-arc/bluray-1080p-hdr-compat", F_OK) == 0;
-    if (r->h == 3840 && r->v == 2160 && bluray_compat &&
-        (!strcmp(r->eotf, "SMPTE_ST_2048") || !strcmp(r->eotf, "HLG"))) {
-        rx_info output = *r;
+    if (req.h == 3840 && req.v == 2160 && bluray_compat &&
+        (!strcmp(req.eotf, "SMPTE_ST_2048") || !strcmp(req.eotf, "HLG"))) {
+        rx_info output = req;
         output.h = 1920;
         output.v = 1080;
         if (!select_mode(&output, modes, count, target)) {
@@ -28,38 +60,122 @@ helper = '''static int select_controller_mode(const rx_info *r, const struct drm
                    r->h, r->v, target->name, r->eotf);
             return 0;
         }
-        return -1;
     }
-    if (r->h > 1920 || r->v > 1080)
-        return -1;
-    const int sd_sizes[][2] = {{1920, 1080}, {1280, 720}};
-    const int pq_sizes[][2] = {{3840, 2160}};
-    const int (*sizes)[2] = sd_sizes;
-    unsigned size_count = sizeof(sd_sizes) / sizeof(sd_sizes[0]);
-    if (strcmp(r->eotf, "SDR")) {
-        if (strcmp(r->eotf, "SMPTE_ST_2048") || r->h != 1920 || r->v != 1080)
-            return -1;
-        const char *hdr_path = getenv("NAC_RX_HDR_PATH");
-        FILE *f = fopen(hdr_path && *hdr_path ? hdr_path : "/sys/class/hdmirx/hdmirx0/hdmi_hdr_status", "r");
-        if (!f)
-            return -1;
-        char hdr[64] = {0};
-        int hdr10 = fscanf(f, "%63s", hdr) == 1 && !strcmp(hdr, "HDR10-GAMMA_ST2084");
-        fclose(f);
-        if (!hdr10)
-            return -1;
-        sizes = pq_sizes;
-        size_count = sizeof(pq_sizes) / sizeof(pq_sizes[0]);
+    /* Preserve legacy 1080p HDR10 -> 4K and SD SDR exact-cadence scaling */
+    if (req.h <= 1920 && req.v <= 1080) {
+        const int sd_sizes[][2] = {{1920, 1080}, {1280, 720}};
+        const int pq_sizes[][2] = {{3840, 2160}};
+        const int (*sizes)[2] = NULL;
+        unsigned size_count = 0;
+        if (!strcmp(req.eotf, "SDR")) {
+            sizes = sd_sizes;
+            size_count = sizeof(sd_sizes) / sizeof(sd_sizes[0]);
+        } else if (!strcmp(req.eotf, "SMPTE_ST_2048") && req.h == 1920 && req.v == 1080) {
+            const char *hdr_path = getenv("NAC_RX_HDR_PATH");
+            FILE *f = fopen(hdr_path && *hdr_path ? hdr_path : "/sys/class/hdmirx/hdmirx0/hdmi_hdr_status", "r");
+            if (f) {
+                char hdr[64] = {0};
+                int hdr10 = fscanf(f, "%63s", hdr) == 1 && !strcmp(hdr, "HDR10-GAMMA_ST2084");
+                fclose(f);
+                if (hdr10) {
+                    sizes = pq_sizes;
+                    size_count = sizeof(pq_sizes) / sizeof(pq_sizes[0]);
+                }
+            }
+        }
+        for (unsigned i = 0; i < size_count; i++) {
+            rx_info output = req;
+            output.h = sizes[i][0];
+            output.v = sizes[i][1];
+            if (!select_mode(&output, modes, count, target)) {
+                printf("NIGHT_ARC_SCALED_NATIVE input=%dx%d output=%s eotf=%s\\n",
+                       r->h, r->v, target->name, r->eotf);
+                return 0;
+            }
+        }
     }
-    for (unsigned i = 0; i < size_count; i++) {
-        rx_info output = *r;
-        output.h = sizes[i][0];
-        output.v = sizes[i][1];
-        if (!select_mode(&output, modes, count, target)) {
+    /* Level 2: same normalized resolution at integer cadence multiples (e.g. 25->50->60) */
+    int cadences[6];
+    unsigned n_cad = nac_cadence_targets(req.rate100, cadences);
+    for (unsigned i = 0; i < n_cad; i++) {
+        rx_info cand = req;
+        cand.rate100 = cadences[i];
+        if (!select_mode(&cand, modes, count, target)) {
+            printf("NIGHT_ARC_CADENCE_FALLBACK input=%dx%d@%d output=%s\\n",
+                   r->h, r->v, r->rate100, target->name);
+            return 0;
+        }
+    }
+    /* Level 3: cross-resolution progressive scaling (<= in_area desc, then > in_area asc) */
+    unsigned uniq_w[64], uniq_h[64], uniq_n = 0;
+    for (unsigned i = 0; i < count && uniq_n < 64; i++) {
+        if (modes[i].flags & DRM_MODE_FLAG_INTERLACE)
+            continue;
+        unsigned w = modes[i].hdisplay, h = modes[i].vdisplay;
+        if (w < 640 || h < 480)
+            continue;
+        int dup = 0;
+        for (unsigned j = 0; j < uniq_n; j++) {
+            if (uniq_w[j] == w && uniq_h[j] == h) { dup = 1; break; }
+        }
+        if (!dup) { uniq_w[uniq_n] = w; uniq_h[uniq_n] = h; uniq_n++; }
+    }
+    unsigned long long in_area = (unsigned long long)req.h * (unsigned long long)req.v;
+    unsigned order[64], ord_n = 0;
+    /* Downscale candidates: area <= in_area, largest first */
+    for (unsigned pass = 0; pass < 2; pass++) {
+        unsigned start = ord_n;
+        for (unsigned i = 0; i < uniq_n; i++) {
+            unsigned long long a = (unsigned long long)uniq_w[i] * (unsigned long long)uniq_h[i];
+            if ((pass == 0 && a <= in_area) || (pass == 1 && a > in_area))
+                order[ord_n++] = i;
+        }
+        for (unsigned i = start; i < ord_n; i++) {
+            for (unsigned j = i + 1; j < ord_n; j++) {
+                unsigned long long ai = (unsigned long long)uniq_w[order[i]] * (unsigned long long)uniq_h[order[i]];
+                unsigned long long aj = (unsigned long long)uniq_w[order[j]] * (unsigned long long)uniq_h[order[j]];
+                if ((pass == 0 && aj > ai) || (pass == 1 && aj < ai)) {
+                    unsigned tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+                }
+            }
+        }
+    }
+    for (unsigned i = 0; i < ord_n; i++) {
+        rx_info cand = req;
+        cand.h = (int)uniq_w[order[i]];
+        cand.v = (int)uniq_h[order[i]];
+        if (!select_mode(&cand, modes, count, target)) {
             printf("NIGHT_ARC_SCALED_NATIVE input=%dx%d output=%s eotf=%s\\n",
                    r->h, r->v, target->name, r->eotf);
             return 0;
         }
+        for (unsigned c = 0; c < n_cad; c++) {
+            cand.rate100 = cadences[c];
+            if (!select_mode(&cand, modes, count, target)) {
+                printf("NIGHT_ARC_SCALED_NATIVE input=%dx%d output=%s eotf=%s\\n",
+                       r->h, r->v, target->name, r->eotf);
+                return 0;
+            }
+        }
+    }
+    /* Level 4: highest-resolution progressive mode advertised by sink */
+    int best = -1;
+    unsigned long long best_area = 0;
+    int best_delta = 100000;
+    for (unsigned i = 0; i < count; i++) {
+        if (modes[i].flags & DRM_MODE_FLAG_INTERLACE)
+            continue;
+        unsigned long long area = (unsigned long long)modes[i].hdisplay * (unsigned long long)modes[i].vdisplay;
+        int delta = abs((int)modes[i].vrefresh * 100 - req.rate100);
+        if (best < 0 || area > best_area || (area == best_area && delta < best_delta)) {
+            best = (int)i; best_area = area; best_delta = delta;
+        }
+    }
+    if (best >= 0) {
+        *target = modes[best];
+        printf("NIGHT_ARC_FALLBACK_TOP_MODE input=%dx%d output=%s\\n",
+               r->h, r->v, target->name);
+        return 0;
     }
     return -1;
 }
@@ -70,6 +186,12 @@ s=s.replace(anchor, "    if(select_controller_mode(&r,modes,count,&target,applia
 for old,new in [
     ('snprintf(dim,sizeof(dim),"%dx%d",r->h,r->v);',
      '(void)r;snprintf(dim,sizeof(dim),"%ux%u",mode->hdisplay,mode->vdisplay);'),
+    ('if(!strncmp(b,"VIC:",4) && strstr(b,dim) && strstr(b,mode->name))match=1;',
+     'if(!strncmp(b,"VIC:",4) && !strstr(b,"invalid")){const char *p=strstr(b,dim);if(p){const char *q=p+strlen(dim);if(*q==\'p\'||*q==\'P\'){int gh=atoi(q+1);if(gh>0 && abs(gh-(int)mode->vrefresh)<=1)match=1;}else match=1;}}'),
+    ('if(vfm_write("add " ROUTE " vdin0 amvideo"))return -1;',
+     'if(r.interlace){if(vfm_write("add " ROUTE " vdin0 deinterlace amvideo") && vfm_write("add " ROUTE " vdin0 amvideo"))return -1;}else{if(vfm_write("add " ROUTE " vdin0 amvideo"))return -1;}'),
+    ('fclose(f);return got_w==w && got_h==h;',
+     'fclose(f);return got_w==w && (got_h==h || (h<=540 && got_h==h*2));'),
     ("verify_tx_resolution(r.h,r.v)", "verify_tx_resolution(target.hdisplay,target.vdisplay)"),
     ("v13d1_tx_ready(r.h,r.v,", "v13d1_tx_ready(target.hdisplay,target.vdisplay,"),
     ("v13d1_tx_ready(session.baseline.h,session.baseline.v,",
@@ -78,25 +200,30 @@ for old,new in [
     assert s.count(old)==1,old
     s=s.replace(old,new)
 # The two legacy profiles retain their IDs for the capture trial. Other
-# progressive SDR/PQ timings use the same DRM mode selection as the trial.
+# progressive SDR/PQ/HLG/CUVA and interlaced timings use the same DRM mode selection.
 anchor="    return 0;\n}\n#define V13D1_POLL_MS"
 assert s.count(anchor)==1
-s=s.replace(anchor,'''    if(!r->interlace && r->h>=720 && r->h<=4096 && r->v>=480 && r->v<=2160 &&
-       r->rate100>=2300 && r->rate100<=12035){
+s=s.replace(anchor,'''    if((r->interlace==0 || r->interlace==1) && r->h>=640 && r->h<=4096 &&
+       r->v>=(r->interlace ? 240 : 480) && r->v<=2160 &&
+       r->rate100>=2300 && r->rate100<=12050 && r->eotf[0]){
         if(!strcmp(r->eotf,"SDR"))return 3;
-        if(!strcmp(r->eotf,"SMPTE_ST_2048"))return 4;
+        if(!strcmp(r->eotf,"SMPTE_ST_2048") || strstr(r->eotf,"CUVA") || strstr(r->eotf,"HDR_VIVID"))return 4;
         if(!strcmp(r->eotf,"HLG"))return 5;
+        return 3;
     }
 '''+anchor)
+s=s.replace("if(!t || t->interlace)return 0;",
+            "if(!t)return 0;\n    if((profile==1 || profile==2) && t->interlace)return 0;")
 anchor="    if(profile==2)\n        return t->h"
 assert s.count(anchor)==1
 s=s.replace(anchor,'''    if(profile==3 || profile==4 || profile==5)
-        return t->h>=720 && t->h<=4096 && t->v>=480 && t->v<=2160 &&
-               t->rate100>=2300 && t->rate100<=12035;
+        return (t->interlace==0 || t->interlace==1) &&
+               t->h>=640 && t->h<=4096 && t->v>=(t->interlace ? 240 : 480) && t->v<=2160 &&
+               t->rate100>=2300 && t->rate100<=12050;
 '''+anchor)
 s=s.replace(
     '((profile==2 || profile==4) && strstr(b,"HDR10")) ||\n               (lldv && strstr(b,"DV-LL"))',
-    '((profile==2 || profile==4 || profile==5) && strstr(b,"HDR10")) ||\n               (profile==5 && strstr(b,"HLG")) ||\n               (lldv && (strstr(b,"DV-LL") || strstr(b,"HDR10")))',
+    '((profile==2 || profile==4 || profile==5) && (strstr(b,"HDR10") || strstr(b,"CUVA") || strstr(b,"HDRVivid"))) ||\n               (profile==5 && strstr(b,"HLG")) ||\n               (lldv && (strstr(b,"DV-LL") || strstr(b,"HDR10")))',
 )
 s=s.replace(
     '((profile==2 || profile==4) && strstr(b,"BT.2020"))',
@@ -312,8 +439,8 @@ static int nac_vpp_tx_mapping_active(void){
     }
     return 0;
 }
-static void nac_read_live_rx_format(int *rx_cs,int *rx_hdr,int *rx_lldv){
-    *rx_cs=-1;*rx_hdr=0;*rx_lldv=v13d1_rx_is_lldv();
+static void nac_read_live_rx_format(int *rx_cs,int *rx_hdr,int *rx_lldv,int *rx_depth){
+    *rx_cs=-1;*rx_hdr=0;*rx_lldv=v13d1_rx_is_lldv();*rx_depth=8;
     if(*rx_lldv)*rx_hdr=1;
     const char *ip=getenv("NAC_RX_INFO_PATH");
     FILE *fp=fopen(ip && *ip ? ip : "/sys/class/hdmirx/hdmirx0/info","r");
@@ -325,13 +452,16 @@ static void nac_read_live_rx_format(int *rx_cs,int *rx_hdr,int *rx_lldv){
     }
     if(!hw_ok){fclose(fp);return;}
     char line[256];
+    int dval=0;
     while(fgets(line,sizeof(line),fp)){
         char *s=trim(line);
         if(!strcmp(s,"Color Space: 0-RGB") || !strcmp(s,"Color Space: RGB"))*rx_cs=0;
         else if(!strcmp(s,"Color Space: 1-YUV422") || !strcmp(s,"Color Space: YUV422"))*rx_cs=1;
         else if(!strcmp(s,"Color Space: 2-YUV444") || !strcmp(s,"Color Space: YUV444"))*rx_cs=2;
         else if(!strcmp(s,"Color Space: 3-YUV420") || !strcmp(s,"Color Space: YUV420"))*rx_cs=3;
-        else if(!strcmp(s,"HDR EOTF: SMPTE_ST_2048") || !strcmp(s,"HDR EOTF: HLG"))*rx_hdr=1;
+        else if(!strcmp(s,"HDR EOTF: SMPTE_ST_2048") || !strcmp(s,"HDR EOTF: HLG") ||
+                (!strncmp(s,"HDR EOTF:",9) && (strstr(s,"CUVA") || strstr(s,"HDR_VIVID"))))*rx_hdr=1;
+        else if(value_after_colon(s,"Color Depth",&dval) && dval>=8 && dval<=12)*rx_depth=dval;
     }
     fclose(fp);
 }
@@ -390,8 +520,8 @@ tx_new='''    int cs=-1,depth=-1;
                     nac_dc_cap_has(dc_cap,"444,12bit") || nac_dc_cap_has(dc_cap,"420,12bit");
     if(live_appliance){
         int vpp_map=nac_vpp_tx_mapping_active();
-        int rx_cs=-1,rx_hdr=0,rx_lldv=0;
-        nac_read_live_rx_format(&rx_cs,&rx_hdr,&rx_lldv);
+        int rx_cs=-1,rx_hdr=0,rx_lldv=0,rx_depth=8;
+        nac_read_live_rx_format(&rx_cs,&rx_hdr,&rx_lldv,&rx_depth);
         if(vpp_map){
             int pol_ok=nac_read_policy_tx_format(mode,1,&cs,&depth)==0;
             if(rx_lldv && (!pol_ok || !(cs!=1 && depth==10))){
@@ -417,18 +547,37 @@ tx_new='''    int cs=-1,depth=-1;
         }else if(rx_lldv || rx_cs>=0){
             int cand[4]={2,0,1,3};
             unsigned ncand=0;
-            int first=(rx_lldv || rx_cs==1) ? 1 : rx_cs;
-            cand[ncand++]=first;
-            static const int base_order[]={2,0,1,3};
             unsigned max_n=clock_khz>300000U ? 4U : 3U;
-            for(unsigned k=0;k<max_n;++k){
-                if(base_order[k]!=first)cand[ncand++]=base_order[k];
+            static const int base_lldv[]={1,2,0,3};
+            static const int base_hdr_hi[]={2,0,3,1};
+            static const int base_sdr[]={2,0,1,3};
+            const int *src_ord=rx_lldv ? base_lldv : (rx_hdr && clock_khz>300000U ? base_hdr_hi : base_sdr);
+            if(!rx_lldv && (rx_cs==0 || rx_cs==2 || (rx_cs==3 && clock_khz>300000U))){
+                cand[ncand++]=rx_cs;
+                for(unsigned k=0;k<max_n;++k)if(src_ord[k]!=rx_cs)cand[ncand++]=src_ord[k];
+            }else{
+                for(unsigned k=0;k<max_n;++k)cand[ncand++]=src_ord[k];
             }
-            static const int d_12_first[]={12,10,8};
-            static const int d_10_first[]={10,8};
-            const int *d_ord=sink_has_12 ? d_12_first : d_10_first;
-            unsigned nd=sink_has_12 ? 3U : 2U;
-            int depth_first=(clock_khz>300000U && rx_hdr && first!=1 && first!=3);
+            int first=cand[0];
+            static const int d_12[]={12,10,8};
+            static const int d_10_12[]={10,12,8};
+            static const int d_10_8[]={10,8};
+            static const int d_8_10_12[]={8,10,12};
+            static const int d_8_10[]={8,10};
+            const int *d_ord;
+            unsigned nd;
+            int depth_first=0;
+            if(rx_lldv || rx_depth>=12){
+                d_ord=sink_has_12 ? d_12 : d_10_8;
+                nd=sink_has_12 ? 3U : 2U;
+            }else if(rx_hdr || rx_depth>=10){
+                d_ord=sink_has_12 ? d_10_12 : d_10_8;
+                nd=sink_has_12 ? 3U : 2U;
+                depth_first=(clock_khz>300000U && rx_cs!=3 && rx_cs!=1);
+            }else{
+                d_ord=sink_has_12 ? d_8_10_12 : d_8_10;
+                nd=sink_has_12 ? 3U : 2U;
+            }
             if(have_dc_cap){
                 if(depth_first){
                     for(unsigned j=0;j<nd;++j){
@@ -546,6 +695,8 @@ if "bool rx420" not in s:
             if (tmp.ht<4000) tmp.ht *= 2;
         }
 ''' + anchor)
+s=s.replace('if(tmp.h>=640 && tmp.h<=4096 && tmp.v>=480 && tmp.v<=2160 &&\n           tmp.ht>=tmp.h && tmp.vt>=tmp.v && tmp.rate100>=2300 && tmp.rate100<=12050 &&\n           tmp.interlace==0)',
+            'if(tmp.h>=640 && tmp.h<=4096 && tmp.v>=(tmp.interlace ? 240 : 480) && tmp.v<=2160 &&\n           tmp.ht>=tmp.h && tmp.vt>=tmp.v && tmp.rate100>=2300 && tmp.rate100<=12050 &&\n           (tmp.interlace==0 || tmp.interlace==1))')
 s=s.replace('if(m->hdisplay!=r->h || m->vdisplay!=r->v)continue;',
             'if((m->flags & DRM_MODE_FLAG_INTERLACE) || m->hdisplay!=r->h || m->vdisplay!=r->v)continue;')
 s=s.replace('if(argc==3 && !strcmp(argv[1],"--keyboard-osd"))','if(argc==3 && (!strcmp(argv[1],"--keyboard-osd") || !strcmp(argv[1],"--appliance")))')

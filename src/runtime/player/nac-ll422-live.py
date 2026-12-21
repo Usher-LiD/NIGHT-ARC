@@ -30,14 +30,24 @@ PITCH, HEIGHT = W * 3, H
 FRAME_BYTES = ((PITCH * HEIGHT + 4095) // 4096) * 4096
 
 
+def _hdcp_encrypted_state(raw):
+    try:
+        return (int(str(raw).strip(), 0) & 2) != 0
+    except ValueError:
+        return False
+
+
 def chart_signal(width=None, height=None):
     w = W if width is None else int(width)
     h = H if height is None else int(height)
     info = dict(line.split(": ", 1) for line in (RX / "info").read_text().splitlines() if ": " in line)
-    required = {"Color Space": "1-YUV422", "Interlace": "0", "Hactive": str(w),
-                "Vactive": str(h), "Dolby Vision": "1", "HDCP14 state": "0", "HDCP22 state": "0"}
+    required = {"Color Space": "1-YUV422", "Interlace": "0", "Hactive": str(w), "Vactive": str(h)}
     rate = info.get("Frame Rate", "")
+    dv = info.get("Dolby Vision", "")
     return (all(info.get(key) == value for key, value in required.items())
+            and dv in ("1", "2")
+            and not _hdcp_encrypted_state(info.get("HDCP14 state", "0"))
+            and not _hdcp_encrypted_state(info.get("HDCP22 state", "0"))
             and rate.isdecimal() and 2390 <= int(rate) <= 3005
             and (RX / "hdmi_hdr_status").read_text().strip() == "DolbyVision-Lowlatency")
 

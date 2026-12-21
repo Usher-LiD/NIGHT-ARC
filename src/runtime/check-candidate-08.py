@@ -361,6 +361,9 @@ enum hdr_type_e {
     HDRTYPE_PRIMESL = 4,
     HDRTYPE_HLG = 5,
     HDRTYPE_SDR = 6,
+    HDRTYPE_MVC = 7,
+    HDRTYPE_CUVA_HDR = 8,
+    HDRTYPE_CUVA_HLG = 9,
 };
 
 struct hdr_proc_lut_param_s {
@@ -1449,7 +1452,7 @@ int main(void) {
                 self.assertEqual((c8_24_map["cs"], c8_24_map["depth"], c8_24_map["vpp_act"]), (2, 10, 1))
                 self.assertTrue(backend.set_mapping_requested(False))
                 c8_24_pass = _probe_c(3840, 2160, 24, 297000)
-                self.assertEqual((c8_24_pass["cs"], c8_24_pass["depth"], c8_24_pass["vpp_act"]), (1, 12, 0))
+                self.assertEqual((c8_24_pass["cs"], c8_24_pass["depth"], c8_24_pass["vpp_act"]), (2, 10, 0))
 
                 # Step 9: Live Force VPP -> Auto switch while actively mapping (both 4K24 HDR10/LLDV and 4K60 LLDV):
                 # Mapping button must stay enabled (never gray), and preserve_mapping_across_rehandshake must protect active mapping!
@@ -1975,6 +1978,345 @@ int main(void) {
                     self.assertFalse(preserve_f.is_file(), "No-input >25s after projector power-on must expire preserved mapping!")
                 finally:
                     backend.time = orig_backend_time
+
+    def test_10_universal_player_and_legacy_display_routing(self):
+        """Verify dooppo 25p LLDV, GPU->VPP circuit breaker, HDR Vivid (CUVA), 1080i,
+        legacy/VESA displays, oversized EDID trim, adaptive OSD, and C controller 4-level fallback."""
+        import importlib.util
+        import shutil
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        import backend
+        import display_owner
+        import dv_edid
+        import foreground as fg
+        import overlay
+
+        def _load_py(name, path):
+            spec = importlib.util.spec_from_file_location(name, str(path))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        rt = Path(__file__).resolve().parent
+        repo_root = rt.parents[1]
+        ll_live = _load_py("nac_ll422_live_u", rt / "player" / "nac-ll422-live.py")
+        with patch("runpy.run_path", return_value={}):
+            ll_pres = _load_py("nac_ll422_pres_u", rt / "player" / "nac-ll422-present.py")
+        ll_trans = _load_py("nac_ll422_trans_u", rt / "player" / "nac_ll422_transport.py")
+
+        # 1. dooppo 25p LLDV: DV=2, HDCP22 state=1 (not encrypted), non-standard AVI, fractional=False on 25Hz
+        rx_dooppo_25p = {
+            "Hactive": "3840", "Vactive": "2160", "Htotal": "5280", "Vtotal": "2250",
+            "Frame Rate": "2500", "Interlace": "0", "Color Space": "1-YUV422",
+            "Color Depth": "8", "HDR EOTF": "SDR", "Dolby Vision": "2",
+            "HDCP22 state": "1", "HDCP14 state": "0", "_live_hw": "1",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            (td / "info").write_text("\n".join(f"{k}: {v}" for k, v in rx_dooppo_25p.items()) + "\n")
+            (td / "hdmi_hdr_status").write_text("DolbyVision-Lowlatency\n")
+            with patch.object(ll_live, "RX", td):
+                self.assertTrue(ll_live.chart_signal(3840, 2160))
+            with patch.dict(ll_pres.live, {"RX": td}):
+                self.assertEqual(ll_pres.film_timing(), (3840, 2160, 25, False))
+            # Verify 23.976Hz still sets fractional=True, 25Hz/50Hz never do
+            rx_2398 = dict(rx_dooppo_25p, **{"Frame Rate": "2398"})
+            (td / "info").write_text("\n".join(f"{k}: {v}" for k, v in rx_2398.items()) + "\n")
+            with patch.dict(ll_pres.live, {"RX": td}):
+                self.assertEqual(ll_pres.film_timing(), (3840, 2160, 24, True))
+            # Verify source_valid & playback init accept non-standard LLDV AVI (0x00 and 0x02) & bit1 HDCP check
+            pres_src = (rt / "player" / "nac-ll422-present.py").read_text()
+            self.assertIn("avi[1] in (0x63, 0x00, 0x02) and avi[2] in (0, 1, 2)", pres_src)
+            self.assertIn("bytes((1, 0x63, 1)) + avi[3:]", pres_src)
+            self.assertIn("int(str(raw).strip(), 0) & 2", (rt / "player" / "nac-ll422-live.py").read_text())
+            # Encrypted HDCP22 state=3 (bit1 set) MUST be rejected by GPU LLDV player
+            rx_enc = dict(rx_dooppo_25p, **{"HDCP22 state": "3"})
+            (td / "info").write_text("\n".join(f"{k}: {v}" for k, v in rx_enc.items()) + "\n")
+            with patch.object(ll_live, "RX", td):
+                self.assertFalse(ll_live.chart_signal(3840, 2160))
+            self.assertTrue(ll_live._hdcp_encrypted_state("3"))
+            self.assertFalse(ll_live._hdcp_encrypted_state("1"))
+
+        # 2. Option A routing: 25p LLDV on sink WITH 25Hz -> GPU; on sink WITHOUT 25Hz -> 4K50 + VPP
+        def _parsed_sink(modes, *, hdmi=True, bt2020=True):
+            return {
+                "resolutions": [
+                    {"width": w, "height": h, "refresh_hz": hz, "interlaced": False}
+                    for w, h, hz in modes
+                ],
+                "supports_4k": any(w >= 3840 and h >= 2160 for w, h, _ in modes),
+                "max_tmds_mhz": 600 if hdmi else 165,
+                "hdmi_14_vsdb": hdmi,
+                "hdmi_20_hf_vsdb": hdmi and any(w >= 3840 for w, _, _ in modes),
+                "bt2020": bt2020,
+                "pq": False,
+            }
+
+        sink_with_25 = _parsed_sink([(3840, 2160, 24.0), (3840, 2160, 25.0), (3840, 2160, 50.0), (3840, 2160, 60.0)])
+        sink_no_25 = _parsed_sink([(3840, 2160, 24.0), (3840, 2160, 50.0), (3840, 2160, 60.0)])
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            fb_latch = td / "gpu-fallback-vpp"
+            with patch.object(backend, "CONFIG_DIR", td / "cfg"), \
+                 patch.object(backend, "GPU_FALLBACK_VPP_LATCH", fb_latch), \
+                 patch.object(backend, "HDCP_SESSION_LATCH", td / "hdcp-latch"), \
+                 patch.object(backend, "hdcp_diag", return_value={"hdcp_sts": 0, "handshake_active": 0, "allm": 0}), \
+                 patch.object(backend, "input_hdr_text", return_value="Dolby Vision（LLDV）"):
+                self.assertEqual(backend.resolve_output_mode(sink_with_25, 3840, 2160, hz=25.0), (3840, 2160, 25.0))
+                with patch.object(backend, "downstream_edid", return_value=b"\x00" * 128), \
+                     patch.object(backend, "parse_sink_edid", return_value=sink_with_25):
+                    self.assertEqual(backend.active_mapping_engine(rx_dooppo_25p), "gpu")
+
+                self.assertEqual(backend.resolve_output_mode(sink_no_25, 3840, 2160, hz=25.0), (3840, 2160, 50.0))
+                with patch.object(backend, "downstream_edid", return_value=b"\x00" * 128), \
+                     patch.object(backend, "parse_sink_edid", return_value=sink_no_25):
+                    self.assertEqual(backend.active_mapping_engine(rx_dooppo_25p), "vpp")
+
+                # 3. GPU -> VPP session circuit breaker
+                backend.latch_gpu_fallback_vpp(rx_dooppo_25p)
+                with patch.object(backend, "downstream_edid", return_value=b"\x00" * 128), \
+                     patch.object(backend, "parse_sink_edid", return_value=sink_with_25):
+                    self.assertEqual(backend.active_mapping_engine(rx_dooppo_25p), "vpp")
+                # Same timing keeps latch; new timing clears latch!
+                backend.reconcile_gpu_fallback_vpp(rx_dooppo_25p)
+                self.assertTrue(fb_latch.is_file())
+                backend.reconcile_gpu_fallback_vpp(rx_2398)
+                self.assertFalse(fb_latch.is_file())
+                with patch.object(backend, "downstream_edid", return_value=b"\x00" * 128), \
+                     patch.object(backend, "parse_sink_edid", return_value=sink_with_25):
+                    self.assertEqual(backend.active_mapping_engine(rx_2398), "gpu")
+
+                # 4. HDR Vivid (CUVA_HDR / CUVA_HLG) -> VPP
+                rx_cuva = dict(rx_2398, **{"Dolby Vision": "0", "HDR EOTF": "CUVA_HDR"})
+                for label in ("HDR Vivid（CUVA）", "HDR Vivid（HLG）"):
+                    with patch.object(backend, "downstream_edid", return_value=b"\x00" * 128), \
+                         patch.object(backend, "parse_sink_edid", return_value=sink_with_25), \
+                         patch.object(backend, "input_hdr_text", return_value=label):
+                        self.assertEqual(backend.active_mapping_engine(rx_cuva), "vpp")
+
+                # 5. 1080i50 (Vactive=540, Interlace=1) -> 1080p50 VPP
+                rx_1080i50 = {
+                    "Hactive": "1920", "Vactive": "540", "Htotal": "2640", "Vtotal": "562",
+                    "Frame Rate": "5000", "Interlace": "1", "Color Space": "1-YUV422",
+                    "HDR EOTF": "SDR", "Dolby Vision": "0",
+                }
+                sink_1080 = _parsed_sink([(1920, 1080, 24.0), (1920, 1080, 50.0), (1920, 1080, 60.0)], bt2020=False)
+                with patch.object(fg, "locked_input", return_value=rx_1080i50):
+                    self.assertEqual(fg.video_profile(), (1920, 1080, 50, "SDR"))
+                self.assertEqual(backend.resolve_output_mode(sink_1080, 1920, 540, hz=50.0, interlace=True), (1920, 1080, 50.0))
+                with patch.object(backend, "downstream_edid", return_value=b"\x00" * 128), \
+                     patch.object(backend, "parse_sink_edid", return_value=sink_1080):
+                    self.assertEqual(backend.active_mapping_engine(rx_1080i50), "vpp")
+
+                # 6. Legacy & VESA displays + Pure DVI
+                for legacy_sink, expected in (
+                    (_parsed_sink([(1280, 720, 60.0), (1280, 720, 50.0)]), (1280, 720, 60.0)),
+                    (_parsed_sink([(1280, 800, 60.0)], hdmi=False), (1280, 800, 60.0)),
+                    (_parsed_sink([(1920, 1200, 60.0)], hdmi=False), (1920, 1200, 60.0)),
+                    (_parsed_sink([(2560, 1440, 60.0)]), (2560, 1440, 60.0)),
+                ):
+                    self.assertEqual(backend.resolve_output_mode(legacy_sink, 3840, 2160, hz=24.0), expected)
+                dvi_sink = _parsed_sink([(1920, 1080, 24.0), (1920, 1080, 60.0)], hdmi=False, bt2020=False)
+                with patch.object(backend, "downstream_edid", return_value=b"\x00" * 128), \
+                     patch.object(backend, "parse_sink_edid", return_value=dvi_sink):
+                    self.assertEqual(backend.active_mapping_engine(rx_2398), "vpp")
+
+        # 7. display_owner.downstream_tx_disturbed: VESA VIC: 0 <mode> is valid; VIC: 0 invalid is disturbed
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            hpd_p = td / "hpd"
+            rdy_p = td / "ready"
+            tx_cfg = td / "tx_config"
+            hpd_p.write_text("1\n")
+            rdy_p.write_text("1\n")
+            with patch.object(display_owner, "_TX_HPD_PATH", hpd_p), \
+                 patch.object(display_owner, "_TX_READY_PATH", rdy_p), \
+                 patch.object(display_owner, "_TX_CONFIG_PATH", tx_cfg):
+                tx_cfg.write_text("VIC: 0 2560x1440p60hz\nTMDS mode: HDMI 1.4\n")
+                self.assertFalse(display_owner.downstream_tx_disturbed())
+                tx_cfg.write_text("VIC: 0 1920x1200p60hz\nTMDS mode: DVI\n")
+                self.assertFalse(display_owner.downstream_tx_disturbed())
+                tx_cfg.write_text("VIC: 0 invalid\n")
+                self.assertTrue(display_owner.downstream_tx_disturbed())
+
+        # 8. nac_ll422_transport RGB DVI without AVI.colorspace
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            (td / "config").write_text(
+                "VIC: 16 1920x1080p60hz\nColourspace: RGB\nColour depth: 8-bit\nColourimetry: BT.709\nEOTF: SDR\n"
+            )
+            (td / "hdmitx_pkt_dump").write_text("")
+            with patch.object(ll_trans, "TX", td):
+                res = ll_trans.check_signal(depth=8, space="RGB", wire_primaries="bt709", out_w=1920, out_h=1080, hz_tag=60)
+                self.assertTrue(res[0], res)
+
+        # 9. Oversized 512-byte EDID SVD trim (no ValueError, preserves standard 16:9 VICs)
+        base_128 = bytearray(128)
+        base_128[0:8] = b"\x00\xff\xff\xff\xff\xff\xff\x00"
+        base_128[126] = 1
+        base_128[127] = (-sum(base_128[:127])) & 0xFF
+        # Build CEA block with two Video Data Blocks (28 + 26 = 54 SVDs) + audio/VSDB blocks so adding DV VSDB overflows 127 bytes
+        svds1 = bytes([97, 96, 95, 94, 93, 16, 31, 32, 4, 19] + list(range(40, 58)))
+        svds2 = bytes(range(58, 84))
+        cea = bytearray(128)
+        cea[0:4] = bytes([0x02, 0x03, 0, 0x71])
+        pos = 4
+        for svd_chunk in (svds1, svds2):
+            cea[pos] = (2 << 5) | len(svd_chunk)
+            cea[pos + 1:pos + 1 + len(svd_chunk)] = svd_chunk
+            pos += 1 + len(svd_chunk)
+        # Audio Data Block (tag 1, 24 bytes)
+        cea[pos] = (1 << 5) | 24
+        pos += 1 + 24
+        # HDMI 1.4 VSDB (tag 3, 14 bytes)
+        cea[pos] = (3 << 5) | 14
+        cea[pos + 1:pos + 4] = b"\x03\x0c\x00"
+        pos += 1 + 14
+        # HF-VSDB (tag 3, 14 bytes)
+        cea[pos] = (3 << 5) | 14
+        cea[pos + 1:pos + 4] = b"\xd8\x5d\xc4"
+        pos += 1 + 14
+        # Speaker + HDR static metadata
+        cea[pos] = (4 << 5) | 3
+        pos += 1 + 3
+        cea[pos] = (7 << 5) | 6
+        cea[pos + 1] = 0x06
+        pos += 1 + 6
+        cea[2] = pos
+        cea[127] = (-sum(cea[:127])) & 0xFF
+        raw_edid = bytes(base_128) + bytes(cea)
+        out_edid = dv_edid.build_upstream_edid(raw_edid, inject_dv=True, inject_hdr10=True)
+        self.assertEqual(len(out_edid), 256)
+        # Verify checksums valid
+        self.assertEqual(sum(out_edid[:128]) & 0xFF, 0)
+        self.assertEqual(sum(out_edid[128:256]) & 0xFF, 0)
+
+        # 10. Adaptive Overlay rendering on legacy 1280x720 and 720x480 framebuffers (no crash, fits inside)
+        #     + nac_ll422_panel_buffer.update(skip_cleared=True) OSD close/reopen closure safety
+        import nac_ll422_panel_buffer as pb
+        import nac_ll422_carrier as carrier
+        from contextlib import ExitStack
+        bound = []
+        class _DummyM:
+            def active(self, _): pass
+            def bind(self, _, __): pass
+            def error(self): return 0
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(carrier, "bind_panel", side_effect=lambda m, api, tex, rect, width, height: bound.append((rect, width, height))):
+            marker = Path(td) / "panel.bin"
+            with ExitStack() as st:
+                upd = pb.panel_upload(st, lambda *a: (lambda *b: None), _DummyM(), 0, (3840, 2160, 3840 * 4, 0), marker, cached=True)
+                sz = marker.stat().st_size
+                marker.write_bytes(struct.pack("=3Q", 1, 1, 0) + b"\x00" * (sz - 24))
+                upd(skip_cleared=True)
+                marker.write_bytes(struct.pack("=3Q", 2, 1, 1) + b"\x00" * (sz - 24))
+                upd(skip_cleared=True)
+        self.assertEqual(bound[1], ((0, 0, 0, 0), 3840, 2160))
+        self.assertEqual(bound[2][1:], (3840, 2160))
+
+        for fw, fh in ((1280, 720), (720, 480)):
+            with tempfile.TemporaryFile() as fb_file, \
+                 patch.object(overlay.ctypes, "CDLL") as mock_cdll:
+                mock_cdll.return_value.settings_input_gamut.return_value = b"BT.709"
+                fb_file.truncate(fw * fh * 4)
+                ui = overlay.Overlay(fb_file.fileno(), fw, fh, fw * 4, 0)
+                try:
+                    self.assertLessEqual(ui.x + ui.paint_width, fw)
+                    self.assertLessEqual(ui.y + ui.paint_height, fh)
+                    ui.draw()
+                finally:
+                    ui.pool.shutdown()
+                    ui.fb.close()
+
+        # 11. Compiled host C verification of select_controller_mode (4K25->4K50, 1080i50->1080p50, 4K24->WXGA),
+        #     v13c1_profile (1080i / CUVA_HDR), and nac_vpp_blocks_film_owner (GPU fallback latch)
+        uapi = Path(
+            "/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/"
+            "CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/build/"
+            "linux-968a93c28223f72ff94e706eabb0277292bac878/common_drivers/include/uapi"
+        )
+        self.assertTrue(uapi.is_dir())
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            base = repo_root / "src" / "controller-base"
+            ce = repo_root / "src" / "ce"
+            app = ce / "appliance"
+            w = t / "work"
+            shutil.copytree(base / "src", w / "src")
+            subprocess.run(["patch", "--fuzz=0", "-p1", "-i", str(ce / "v13d1-owner.patch")], cwd=w, check=True, capture_output=True)
+            shutil.copy2(ce / "v13d1-owner.inc", w / "src" / "v13d1-owner.inc")
+            for fname in ("keyboard-osd.inc", "osd-art.h", "hdmi-color.h"):
+                shutil.copy2(ce / fname, w / "src" / fname)
+            for fname in ("overlay.inc", "navigation.inc", "menu.inc", "tv-led.inc"):
+                shutil.copy2(app / fname, w / "src" / fname)
+            for script in (ce / "prepare-keyboard-osd.py", app / "prepare-controller.py", app / "prepare-capture-trial.py"):
+                subprocess.run([sys.executable, str(script)], cwd=w, check=True)
+            src = (w / "src" / "v13d1_auto.c").read_text().replace("int main(int argc,char **argv)", "static int orig_main(int argc,char **argv)")
+            (w / "src" / "unit_univ.c").write_text(src + """
+#include <assert.h>
+int main(void) {
+    (void)orig_main;
+    struct drm_mode_modeinfo picked = {0};
+
+    /* 1. 4K25 on sink lacking 25Hz (only 4K50/60) -> cadence double to 2160p50hz */
+    struct drm_mode_modeinfo m_no25[2] = {{0}, {0}};
+    snprintf(m_no25[0].name, sizeof(m_no25[0].name), "2160p50hz");
+    m_no25[0].hdisplay = 3840; m_no25[0].vdisplay = 2160; m_no25[0].vrefresh = 50;
+    snprintf(m_no25[1].name, sizeof(m_no25[1].name), "2160p60hz");
+    m_no25[1].hdisplay = 3840; m_no25[1].vdisplay = 2160; m_no25[1].vrefresh = 60;
+    rx_info rx25 = {.h = 3840, .v = 2160, .ht = 5280, .vt = 2250, .rate100 = 2500, .interlace = 0, .eotf = "SDR"};
+    assert(select_controller_mode(&rx25, m_no25, 2, &picked, 1) == 0);
+    assert(picked.hdisplay == 3840 && picked.vdisplay == 2160 && picked.vrefresh == 50);
+
+    /* 2. 1080i50 (Vactive=540, interlace=1) -> 1080p50hz progressive */
+    struct drm_mode_modeinfo m_1080[1] = {{0}};
+    snprintf(m_1080[0].name, sizeof(m_1080[0].name), "1080p50hz");
+    m_1080[0].hdisplay = 1920; m_1080[0].vdisplay = 1080; m_1080[0].vrefresh = 50;
+    rx_info rx1080i = {.h = 1920, .v = 540, .ht = 2640, .vt = 562, .rate100 = 5000, .interlace = 1, .eotf = "SDR"};
+    assert(v13c1_profile(&rx1080i) == 3);
+    assert(select_controller_mode(&rx1080i, m_1080, 1, &picked, 1) == 0);
+    assert(picked.hdisplay == 1920 && picked.vdisplay == 1080 && picked.vrefresh == 50);
+
+    /* 3. 4K24 on WXGA 1280x800p60 legacy projector -> 1280x800p60 */
+    struct drm_mode_modeinfo m_wxga[1] = {{0}};
+    snprintf(m_wxga[0].name, sizeof(m_wxga[0].name), "1280x800");
+    m_wxga[0].hdisplay = 1280; m_wxga[0].vdisplay = 800; m_wxga[0].vrefresh = 60;
+    rx_info rx4k24 = {.h = 3840, .v = 2160, .ht = 5500, .vt = 2250, .rate100 = 2398, .interlace = 0, .eotf = "SMPTE_ST_2048"};
+    assert(select_controller_mode(&rx4k24, m_wxga, 1, &picked, 1) == 0);
+    assert(picked.hdisplay == 1280 && picked.vdisplay == 800 && picked.vrefresh == 60);
+
+    /* 4. CUVA_HDR profile == 4 */
+    rx_info rxcuva = {.h = 3840, .v = 2160, .ht = 5500, .vt = 2250, .rate100 = 5000, .interlace = 0, .eotf = "CUVA_HDR"};
+    assert(v13c1_profile(&rxcuva) == 4);
+
+    /* 5. GPU->VPP circuit breaker latch blocks film owner */
+    const char *fb_file = getenv("TEST_FB_LATCH");
+    setenv("NAC_GPU_FALLBACK_VPP_PATH", fb_file, 1);
+    setenv("NAC_VPP_POLICY_PATH", "/nonexistent_policy", 1);
+    setenv("NAC_HDCP_LATCH_PATH", "/nonexistent_hdcp", 1);
+    setenv("NAC_HDCP_DIAG_PATH", "/nonexistent_diag", 1);
+    setenv("NAC_RX_INFO_PATH", "/nonexistent_info", 1);
+    assert(!nac_vpp_blocks_film_owner());
+    FILE *fp = fopen(fb_file, "w"); assert(fp); fputs("1\\n", fp); fclose(fp);
+    assert(nac_vpp_blocks_film_owner());
+    unlink(fb_file);
+    assert(!nac_vpp_blocks_film_owner());
+    return 0;
+}
+""")
+            unit_bin = t / "unit_univ"
+            subprocess.run(
+                ["cc", "-pthread", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O2",
+                 "-I", str(uapi), "-I", str(base / "drm_uapi"), "-I", str(w / "src"),
+                 str(w / "src/unit_univ.c"), str(w / "src/v13b_timing_guard.c"),
+                 str(w / "src/v13d1_phy_policy.c"), "-o", str(unit_bin)],
+                check=True,
+            )
+            env = dict(os.environ, TEST_FB_LATCH=str(t / "gpu-fb"))
+            subprocess.run([str(unit_bin)], env=env, check=True)
 
 
 if __name__ == "__main__":

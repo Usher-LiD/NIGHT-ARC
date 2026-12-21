@@ -104,10 +104,20 @@ class Overlay(Settings):
         self.scale=2 if width>=3840 else 1
         self.pitch=pitch
         self.w,self.h=1632*self.scale,528*self.scale
-        self.x=min(48*self.scale,max(0,width-720*self.scale))
-        self.paint_width=min(self.w,width-self.x)
-        self.y=height-self.h-48*self.scale
-        if self.paint_width<=0 or self.y<0 or pitch<width*4:
+        if width>=self.w+48*self.scale and height>=self.h+48*self.scale:
+            self.x=min(48*self.scale,max(0,width-720*self.scale))
+            self.paint_width=min(self.w,width-self.x)
+            self.paint_height=self.h
+            self.y=height-self.paint_height-48*self.scale
+        else:
+            mx=min(48*self.scale,max(8,width//40))
+            my=min(48*self.scale,max(8,height//24))
+            fit=min(1.0,max(1,width-2*mx)/self.w,max(1,height-2*my)/self.h)
+            self.paint_width=max(1,min(width,round(self.w*fit)))
+            self.paint_height=max(1,min(height,round(self.h*fit)))
+            self.x=min(mx,max(0,width-self.paint_width))
+            self.y=max(0,height-self.paint_height-my)
+        if self.paint_width<=0 or self.paint_height<=0 or self.y<0 or pitch<width*4:
             raise ValueError("Invalid overlay geometry")
         self.fb=mmap.mmap(fd,pitch*height,offset=offset)
         self.font={size:ImageFont.truetype(str(ROOT/"ui.ttf"),size*self.scale) for size in (16,18,19,22)}
@@ -189,7 +199,7 @@ class Overlay(Settings):
     def draw_usage(self):
         # The video display runs independently. Only copy the small changed OSD strip.
         if self.web_hidden or getattr(self,"view","menu")!="menu": return
-        if self.paint_width!=self.w:
+        if self.paint_width!=self.w or self.paint_height!=self.h:
             self.draw()
             return
         rows=self.usage_rows()
@@ -214,18 +224,17 @@ class Overlay(Settings):
 
     def clear_panel(self):
         blank=bytes(self.paint_width*4)
-        for y in range(self.h):
+        for y in range(self.paint_height):
             start=(self.y+y)*self.pitch+self.x*4
             self.fb[start:start+len(blank)]=blank
 
     def paint(self,im):
-        if self.paint_width<self.w:
-            height=round(self.h*self.paint_width/self.w)
-            im=im.resize((self.paint_width,height),Image.Resampling.LANCZOS)
+        if self.paint_width!=self.w or self.paint_height!=self.h:
+            im=im.resize((self.paint_width,self.paint_height),Image.Resampling.LANCZOS)
         data=memoryview(im.tobytes("raw","BGRa"))
         n=self.paint_width*4
         for y in range(im.height):
-            start=(self.y+self.h-im.height+y)*self.pitch+self.x*4
+            start=(self.y+self.paint_height-im.height+y)*self.pitch+self.x*4
             self.fb[start:start+n]=data[y*n:(y+1)*n]
 
     def draw(self):
@@ -272,8 +281,20 @@ class Overlay(Settings):
                                 l2+="…"
                             return [l1,l2] if l2 else [l1]
                         pos=full.rfind(sep,min_pos,pos)
-            l1=full[:cut].rstrip()
-            l2=full[cut:].lstrip()
+            # Avoid splitting an ASCII word/number token (e.g. BT.2020, HDR10+, 12-bit)
+            def _safe_ascii_cut(s, idx, floor=1):
+                if idx < len(s) and idx > floor:
+                    is_tok = lambda ch: ch.isascii() and (ch.isalnum() or ch in ".+-%")
+                    if is_tok(s[idx - 1]) and is_tok(s[idx]):
+                        back = idx
+                        while back > floor and is_tok(s[back - 1]):
+                            back -= 1
+                        if back > floor:
+                            return back
+                return idx
+            safe_cut=_safe_ascii_cut(full,cut,1)
+            l1=full[:safe_cut].rstrip()
+            l2=full[safe_cut:].lstrip()
             if f.getlength(l2)>max_px:
                 while l2 and f.getlength(l2+"…")>max_px:
                     l2=l2[:-1]
@@ -369,6 +390,37 @@ class Overlay(Settings):
              ("画面处理",pic_lines))]
         groups=[[(tr(title),[tr(line) for line in lines]) for title,lines in row] for row in groups]
         font=self.font[16]
+        def _split_status_chunk(text,min_pos,max_px):
+            cut=len(text)
+            while cut>min_pos+1 and font.getlength(text[:cut])>max_px:
+                cut-=1
+            # Prefer natural clause/list separators so complete tokens stay intact.
+            best_pos=-1
+            best_keep=False
+            best_len=0
+            for sep,keep_sep in ((" · ",False),("、",True),("，",True),(", ",True),(" / ",False),(" ",False)):
+                search_end=min(len(text),cut+(0 if keep_sep else len(sep)))
+                pos=text.rfind(sep,min_pos,search_end+1)
+                if pos>=min_pos:
+                    end1=pos+(len(sep.rstrip()) if keep_sep else 0)
+                    if end1>min_pos and font.getlength(text[:end1].rstrip())<=max_px and pos>best_pos:
+                        best_pos,best_keep,best_len=pos,keep_sep,len(sep)
+            if best_pos>=min_pos:
+                end1=best_pos+(best_len if best_keep else 0)
+                head=text[:end1].rstrip(" ,")
+                tail=text[best_pos+best_len:].lstrip(" ·,、")
+                return head,tail
+            # Never split inside an ASCII word/number token (e.g. BT.2020, HDR10+, 12-bit, LLDV).
+            is_tok=lambda ch: ch.isascii() and (ch.isalnum() or ch in ".+-%")
+            safe_cut=cut
+            if safe_cut<len(text) and safe_cut>min_pos and is_tok(text[safe_cut-1]) and is_tok(text[safe_cut]):
+                back=safe_cut
+                while back>min_pos and is_tok(text[back-1]):
+                    back-=1
+                if back>min_pos:
+                    safe_cut=back
+            return text[:safe_cut].rstrip(),text[safe_cut:].lstrip()
+
         def wrap_status_lines(raw_lines,width):
             max_px=width*z
             out=[]
@@ -382,16 +434,11 @@ class Overlay(Settings):
                         out.append(head)
                         rem="  "+tail
                         while rem and font.getlength(rem)>max_px:
-                            cut=len(rem)
-                            while cut>3 and font.getlength(rem[:cut])>max_px:
-                                cut-=1
-                            sep=max(rem.rfind(" · ",3,cut),rem.rfind(", ",3,cut),rem.rfind(" ",3,cut))
-                            if sep>2:
-                                out.append(rem[:sep].rstrip(","))
-                                rem="  "+rem[sep:].lstrip(" ·,")
-                            else:
-                                out.append(rem[:cut])
-                                rem="  "+rem[cut:].lstrip()
+                            part,rest=_split_status_chunk(rem,2,max_px)
+                            if not part.strip():
+                                break
+                            out.append(part)
+                            rem=("  "+rest) if rest else ""
                         if rem.strip():
                             out.append(rem)
                         continue
@@ -399,16 +446,11 @@ class Overlay(Settings):
                 indent=""
                 while rem and font.getlength(indent+rem)>max_px:
                     full=indent+rem
-                    cut=len(full)
-                    while cut>len(indent)+2 and font.getlength(full[:cut])>max_px:
-                        cut-=1
-                    sep=max(full.rfind(" · ",len(indent)+1,cut),full.rfind(", ",len(indent)+1,cut),full.rfind(" ",len(indent)+1,cut))
-                    if sep>len(indent)+1:
-                        out.append(full[:sep].rstrip(","))
-                        rem=full[sep:].lstrip(" ·,")
-                    else:
-                        out.append(full[:cut])
-                        rem=full[cut:].lstrip()
+                    part,rest=_split_status_chunk(full,len(indent)+1,max_px)
+                    if not part.strip():
+                        break
+                    out.append(part)
+                    rem=rest
                     indent="  "
                 if rem:
                     out.append(indent+rem)

@@ -180,7 +180,9 @@ class FormatNegotiationTests(unittest.TestCase):
         p_4k60 = fmt.negotiate_passthrough_format({"Dolby Vision": "0", "Color Space": "2-YUV444"}, s1, dc1, 3840, 2160, 60)
         self.assertEqual((p_4k60.color_space, p_4k60.bit_depth, p_4k60.tunnel), ("y444", 8, None))
         p_4k24 = fmt.negotiate_passthrough_format({"Dolby Vision": "0", "Color Space": "2-YUV444"}, s1, dc1, 3840, 2160, 24)
-        self.assertEqual((p_4k24.color_space, p_4k24.bit_depth), ("y444", 12))
+        self.assertEqual((p_4k24.color_space, p_4k24.bit_depth), ("y444", 8))
+        p_4k24_hdr = fmt.negotiate_passthrough_format({"Dolby Vision": "0", "Color Space": "1-YUV422", "HDR EOTF": "SMPTE_ST_2048"}, s1, dc1, 3840, 2160, 24)
+        self.assertEqual((p_4k24_hdr.color_space, p_4k24_hdr.bit_depth), ("y444", 10))
         m_lldv = fmt.negotiate_mapped_format(s1, dc1, 3840, 2160, 24, is_lldv=True, lldv_depth_pref="auto")
         self.assertEqual((m_lldv.color_space, m_lldv.bit_depth, m_lldv.wire12, m_lldv.dither_8bit, m_lldv.wire_primaries),
                          ("y422", 12, True, False, "bt2020"))
@@ -202,8 +204,10 @@ class FormatNegotiationTests(unittest.TestCase):
         # 3. HDR10+ 600MHz projector (no DV, 12-bit DC36)
         s3 = _make_sink_3_hdr10plus_proj()
         dc3 = "444,12bit\n444,10bit\n444,8bit\n422,12bit\nrgb,12bit\nrgb,10bit\nrgb,8bit\n"
-        p3 = fmt.negotiate_passthrough_format({"Dolby Vision": "0", "Color Space": "1-YUV422"}, s3, dc3, 3840, 2160, 24)
-        self.assertEqual((p3.color_space, p3.bit_depth), ("y422", 12))
+        p3 = fmt.negotiate_passthrough_format({"Dolby Vision": "0", "Color Space": "1-YUV422", "HDR EOTF": "SMPTE_ST_2048"}, s3, dc3, 3840, 2160, 24)
+        self.assertEqual((p3.color_space, p3.bit_depth), ("y444", 10))
+        p3_sdr = fmt.negotiate_passthrough_format({"Dolby Vision": "0", "Color Space": "1-YUV422", "HDR EOTF": "SDR", "Color Depth": "8"}, s3, dc3, 3840, 2160, 60)
+        self.assertEqual((p3_sdr.color_space, p3_sdr.bit_depth), ("y444", 8))
         m3 = fmt.negotiate_mapped_format(s3, dc3, 3840, 2160, 24, is_lldv=False)
         self.assertEqual((m3.color_space, m3.bit_depth, m3.wire_primaries, m3.dither_8bit), ("y444", 10, "bt2020", False))
 
@@ -242,7 +246,7 @@ class FormatNegotiationTests(unittest.TestCase):
         # 7. RGB-only BT.2020 RGB 10-bit HDR monitor (no YCC, bt2020_rgb=True, bt2020_ycc=False)
         s7 = _make_sink_7_rgb_bt2020_hdr_monitor()
         dc7 = "rgb,10bit\nrgb,8bit\n"
-        p7 = fmt.negotiate_passthrough_format({"Dolby Vision": "0", "Color Space": "2-YUV444"}, s7, dc7, 3840, 2160, 24)
+        p7 = fmt.negotiate_passthrough_format({"Dolby Vision": "0", "Color Space": "2-YUV444", "HDR EOTF": "SMPTE_ST_2048"}, s7, dc7, 3840, 2160, 24)
         self.assertEqual((p7.color_space, p7.bit_depth), ("rgb", 10))
         m7 = fmt.negotiate_mapped_format(s7, dc7, 3840, 2160, 24, is_lldv=False)
         self.assertEqual((m7.color_space, m7.bit_depth, m7.dither_8bit, m7.wire_primaries), ("rgb", 10, False, "bt2020"))
@@ -256,7 +260,7 @@ class FormatNegotiationTests(unittest.TestCase):
         s8 = _make_sink_8_sdr_yuv_projector()
         dc8 = "444,12bit\n444,10bit\n444,8bit\n422,12bit\nrgb,12bit\nrgb,10bit\nrgb,8bit\n"
         p8 = fmt.negotiate_passthrough_format({"Dolby Vision": "0", "Color Space": "2-YUV444"}, s8, dc8, 1920, 1080, 60)
-        self.assertEqual((p8.color_space, p8.bit_depth), ("y444", 12))
+        self.assertEqual((p8.color_space, p8.bit_depth), ("y444", 8))
         m8 = fmt.negotiate_mapped_format(s8, dc8, 1920, 1080, 24)
         self.assertEqual((m8.color_space, m8.bit_depth, m8.dither_8bit, m8.wire_primaries), ("y444", 10, False, "bt709"))
 

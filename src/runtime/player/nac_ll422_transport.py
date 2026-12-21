@@ -73,11 +73,14 @@ def check_signal(depth=12, space="422", wire_primaries=None, out_w=None, out_h=N
             "AVI.colorimetry: BT.709",
             "AVI.colorimetry: Extended",
         )) or not any(s.startswith("AVI.colorimetry:") for s in avi)
+        cs_ok=("AVI.colorspace: "+space in avi) or not any(s.startswith("AVI.colorspace:") for s in avi)
     elif gamut=="BT.709":
         signalled="AVI.colorimetry: BT.709" in avi
+        cs_ok="AVI.colorspace: "+space in avi
     else:
         signalled="AVI.colorimetry: Extended" in avi and "AVI.extended_colorimetry: BT.2020" in avi
-    ok=ok and "AVI.colorspace: "+space in avi and signalled
+        cs_ok="AVI.colorspace: "+space in avi
+    ok=ok and cs_ok and signalled
     return ok,config,[s for s in avi if s.startswith(("AVI.colorspace:","AVI.colorimetry:","AVI.extended_colorimetry:"))]
 
 

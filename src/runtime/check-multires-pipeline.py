@@ -316,7 +316,9 @@ int main(void) {
     assert(select_controller_mode(&rx4k, modes, 1, &picked, 1) == 0);
     assert(picked.hdisplay == 1920 && picked.vdisplay == 1080);
     setenv("NAC_BLURAY_1080P_HDR_COMPAT", "0", 1);
-    assert(select_controller_mode(&rx4k, modes, 1, &picked, 1) != 0);
+    assert(select_controller_mode(&rx4k, modes, 1, &picked, 0) != 0);
+    assert(select_controller_mode(&rx4k, modes, 1, &picked, 1) == 0);
+    assert(picked.hdisplay == 1920 && picked.vdisplay == 1080);
     return 0;
 }
 """)
@@ -424,15 +426,29 @@ int main(void) {
                 ("3840", "2160", "1920", "1080", "0", "0", "0", "0", "0", "10", "2", "10"),
             )
 
-            # 3) 2K 2560x1440@25Hz and 50/60Hz rejection
+            # 3) 2K 2560x1440@25Hz: 1:1 on 2K sink, scaled to 1080p on 1080p-only sink, and 50/60Hz rejection
             rx_2k25 = {
                 "Hactive": "2560", "Vactive": "1440", "Frame Rate": "2500",
                 "Interlace": "0", "Color Space": "1-YUV422",
             }
+            # Build a real 256-byte 2K EDID by adding a 2560x1440@25Hz DTD to sink_1080_10's base block
+            b2k = bytearray(sink_1080_10)
+            dtd2k = bytearray(18)
+            struct.pack_into("<H", dtd2k, 0, 10100)  # 101.00 MHz -> (2560+160)*(1440+45)*25 = 100.98 MHz
+            dtd2k[2] = 2560 & 0xFF
+            dtd2k[3] = 160 & 0xFF
+            dtd2k[4] = ((2560 >> 8) << 4) | (160 >> 8)
+            dtd2k[5] = 1440 & 0xFF
+            dtd2k[6] = 45 & 0xFF
+            dtd2k[7] = ((1440 >> 8) << 4) | (45 >> 8)
+            dtd2k[17] = 0x1E
+            b2k[54:72] = dtd2k
+            b2k[127] = (-sum(b2k[:127])) & 0xFF
+            sink_2k = bytes(b2k)
             ll_envs.clear()
             with patch.object(backend, "CONFIG_DIR", cfg), \
                  patch.object(foreground, "locked_input", return_value=rx_2k25), \
-                 patch.object(backend, "downstream_edid", return_value=sink_1080_10), \
+                 patch.object(backend, "downstream_edid", return_value=sink_2k), \
                  patch.object(foreground, "Path", side_effect=patched_path), \
                  patch.object(foreground.tempfile, "TemporaryDirectory", side_effect=lambda **kw: orig_tempdir(dir=tmp)), \
                  patch("nac_output_format.read_dc_cap", return_value=dc_1080), \
@@ -443,6 +459,19 @@ int main(void) {
                               ll_envs[0]["NAC_FRAME_RATE100"], ll_envs[0]["NAC_OUTPUT_WIDTH"],
                               ll_envs[0]["NAC_OUTPUT_HEIGHT"]),
                              ("2560", "1440", "2500", "2560", "1440"))
+
+            ll_envs.clear()
+            with patch.object(backend, "CONFIG_DIR", cfg), \
+                 patch.object(foreground, "locked_input", return_value=rx_2k25), \
+                 patch.object(backend, "downstream_edid", return_value=sink_1080_10), \
+                 patch.object(foreground, "Path", side_effect=patched_path), \
+                 patch.object(foreground.tempfile, "TemporaryDirectory", side_effect=lambda **kw: orig_tempdir(dir=tmp)), \
+                 patch("nac_output_format.read_dc_cap", return_value=dc_1080), \
+                 patch.object(foreground.subprocess, "Popen", side_effect=fake_popen), \
+                 patch.object(foreground.subprocess, "run", side_effect=lambda cmd, **kw: ll_envs.append(kw["env"]) or type("R", (), {"returncode": 0})()):
+                self.assertEqual(foreground.run_ll422(t / "player.py"), 0)
+            self.assertEqual((ll_envs[0]["NAC_OUTPUT_WIDTH"], ll_envs[0]["NAC_OUTPUT_HEIGHT"]),
+                             ("1920", "1080"))
 
             for high_hz in ("5000", "6000"):
                 with patch.object(foreground, "locked_input", return_value=dict(rx_1080p24, **{"Frame Rate": high_hz})):

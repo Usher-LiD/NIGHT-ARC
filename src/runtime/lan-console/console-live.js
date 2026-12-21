@@ -114,37 +114,37 @@ function drawSystem(){
   }else if(section==='服务')row('SSH',system.ssh?'开启':'关闭',flip('ssh','更改 SSH 服务',system.ssh));
   else row('重启 NIGHT ARC','整机重启将暂时中断 HDMI 和网页连接。',button('重启设备',()=>ask('重启 NIGHT ARC？','确认后设备将立即重启。',()=>action('reboot'))));
 }
-const edidControls=[...document.querySelectorAll('button[data-edid]')];
 function drawEdidTest(test){
   const phase=test?.phase, active=phase==='on'?test.profile:null;
   for(const key of ['hdr10','hdr10plus']){
-    const item=test?.[key],b=el(key);
-    b.disabled=item?.capability!=='available';
-    b.setAttribute('aria-checked',String(!!item?.enabled));
-    label(key,item?.enabled?'开启':'关闭');
+    const item=test?.[key],sel=el(key);
+    sel.disabled=item?.capability!=='available';
+    if(document.activeElement!==sel||sel.disabled)sel.value=item?.enabled?'on':'off';
     label(key+'State',item?.capability==='native'?'显示设备已支持':item?.capability==='available'?
           (item.enabled?(key==='hdr10plus'?'向播放器声明 HDR10+ 及基础 HDR10':'向播放器声明基础 HDR10'):
           (key==='hdr10'&&test?.hdr10plus?.enabled?'由 HDR10+ 注入同时声明':'跟随显示设备')):'等待EDID');
   }
-  for(const b of edidControls){
-    const mode=b.dataset.edid;
-    if(mode==='ll422'){
-      b.disabled=active!==mode && (phase!=='off'||test?.manual422!=='available');
-    }else{
-      b.disabled=!['on','recover'].includes(phase)&&!test?.hdr10?.enabled&&!test?.hdr10plus?.enabled;
-    }
-    if(mode!=='off')b.setAttribute('aria-pressed',String(mode===active));
-  }
-  const reason={native:'已声明 LLDV 4:2:2 12-bit · 峰值约 9,434 nit',
+  const dvSel=el('dvEdid'), resetBtn=el('edidReset');
+  const dvOn=active==='ll422';
+  const dvOffPhase=phase==='off'||(phase==='on'&&active==='off');
+  const dvAvailable=dvOffPhase&&test?.manual422==='available';
+  dvSel.disabled=!dvOn&&!dvAvailable;
+  if(document.activeElement!==dvSel||dvSel.disabled)dvSel.value=dvOn?'on':'off';
+  const needReset=phase==='recover'||(phase==='on'&&active!=='ll422'&&active!=='off');
+  resetBtn.hidden=!needReset;
+  resetBtn.disabled=!needReset;
+  const reason={native:'显示设备已支持 LLDV 4:2:2 12-bit',
     available:'注入目标：LLDV 4:2:2 12-bit · 峰值约 9,434 nit',unknown:'等待识别显示设备和输入口 EDID'};
-  label('dvEdidState',phase==='on'?(active==='ll422'?'已开启 · 峰值约 9,434 nit · 两档 EDID 已回读':'旧测试档已开启，请先恢复原 EDID'):phase==='recover'?'有未完成的切换，请恢复原设置':phase==='off'?reason[test.manual422]||reason.unknown:'等待设备');
+  label('dvEdidState',dvOn?'已开启 · LLDV 4:2:2 12-bit · 两档 EDID 已回读':
+    (phase==='on'&&active!=='off')?'旧测试档已开启，请先恢复原 EDID':
+    phase==='recover'?'有未完成的切换，请恢复原设置':
+    dvOffPhase?(reason[test?.manual422]||reason.unknown):'等待设备');
   el('dvRx').hidden=!test?.rx;
   if(test?.rx)el('dvRx').textContent=tr('HDMI IN 实收')+' · '+tr(test.rx);
   if(typeof test?.bluray1080pHdrCompat==='boolean'){
-    const compat=test.bluray1080pHdrCompat;
-    el('bdHdrCompat').disabled=false;
-    el('bdHdrCompat').setAttribute('aria-checked',String(compat));
-    label('bdHdrCompat',compat?'开启':'关闭');
+    const compat=test.bluray1080pHdrCompat, bdSel=el('bdHdrCompat');
+    bdSel.disabled=false;
+    if(document.activeElement!==bdSel)bdSel.value=compat?'on':'off';
   }else if(!test){
     el('bdHdrCompat').disabled=true;
   }
@@ -171,10 +171,9 @@ function draw(){
   label('cecLipSyncStatus',s.cecLipSyncStatus);
   const delayText=s.lipsyncDelay?.text||'—';
   label('statusDelay',delayText);label('pictureDelay',delayText);
-  const compat=s.bluray1080pHdrCompat;
-  el('bdHdrCompat').disabled=typeof compat!=='boolean';
-  el('bdHdrCompat').setAttribute('aria-checked',String(compat===true));
-  label('bdHdrCompat',compat===true?'开启':'关闭');
+  const compat=s.bluray1080pHdrCompat, bdSel=el('bdHdrCompat');
+  bdSel.disabled=typeof compat!=='boolean';
+  if(document.activeElement!==bdSel||bdSel.disabled)bdSel.value=compat===true?'on':'off';
   el('tvOsd').checked=s.panelVisible===true;el('tvOsd').disabled=typeof s.panelVisible!=='boolean';
   drawEdidTest(s.dvEdid);
   label('inFormat',[sig['输入格式'],sig['输入色域']].filter(Boolean).join(' · '));label('outFormat',[sig['输出格式'],sig['输出色域']].filter(Boolean).join(' · '));
@@ -270,18 +269,10 @@ el('vppGenlock').onclick=()=>action('vpp-genlock',el('vppGenlock').getAttribute(
 el('map').onclick=()=>action('mapping',true);el('bypass').onclick=()=>action('mapping',false);
 el('cecLipSync').onchange=()=>action('cec-lipsync',el('cecLipSync').checked);
 el('hdmiReset').onclick=()=>ask('重新握手？','画面会短暂中断。保留现有注入和网络设置。',()=>action('hdmi-rehandshake',true));
-for(const key of ['hdr10','hdr10plus'])el(key).onclick=()=>action(key,el(key).getAttribute('aria-checked')!=='true');
-el('bdHdrCompat').onclick=()=>action('bluray-1080p-hdr-compat',el('bdHdrCompat').getAttribute('aria-checked')!=='true');
-for(const b of edidControls)b.onclick=()=>{
-  const mode=b.dataset.edid, restore=mode==='off'||(mode==='ll422'&&b.getAttribute('aria-pressed')==='true');
-  if(mode==='off'){
-    ask('清除手动注入？','关闭手动注入，HDR 声明跟随显示设备。',()=>action('restore-edid',true));
-    return;
-  }
-  ask(restore?'恢复测试前 EDID？':'向播放器声明 LLDV？',
-      restore?'关闭手动 LLDV 声明，保留 HDR 设置。':'HDMI 将重新握手。若显示设备不支持 DV，画面可能消失，仍可从本页恢复。',
-      ()=>action('dv-edid-test',restore?'off':mode), false, restore?'':b.textContent);
-};
+for(const key of ['hdr10','hdr10plus'])el(key).onchange=()=>{const s=el(key);s.blur();action(key,s.value==='on')};
+el('bdHdrCompat').onchange=()=>{const s=el('bdHdrCompat');s.blur();action('bluray-1080p-hdr-compat',s.value==='on')};
+el('dvEdid').onchange=()=>{const s=el('dvEdid');s.blur();action('dv-edid-test',s.value==='on'?'ll422':'off')};
+el('edidReset').onclick=()=>ask('恢复原 EDID？','关闭手动注入，HDR 声明跟随显示设备。',()=>action('restore-edid',true));
 el('tvOsd').onchange=()=>{
   const control=el('tvOsd'),requested=control.checked;
   control.disabled=true;control.checked=state.panelVisible;

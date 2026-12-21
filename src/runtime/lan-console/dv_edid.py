@@ -1,5 +1,6 @@
 """Verified, reversible upstream declarations for the two Port-A EDID banks."""
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -12,6 +13,7 @@ import time
 
 RX = Path("/sys/class/hdmirx/hdmirx0")
 JOURNAL = Path("/run/night-arc-dv-edid.json")
+SCREEN_PREFS_DIR = Path("/storage/.config/night-arc/edid-prefs")
 DOLBY = bytes.fromhex("01 46 d0 00")
 # V2 lab target for banks without a Dolby block: BT.2020-like primaries,
 # ~1000 cd/m², standard + low latency, 12-bit 4:2:2, no deep-color 4:4:4.
@@ -991,6 +993,18 @@ def build_upstream_edid(
         records, tail_dtds = pack_records(trimmed_audio + speaker_blocks, tail_dtds)
     if 4 + len(records) + len(tail_dtds) > 127:
         records, tail_dtds = pack_records([], b"")
+    if 4 + len(records) + len(tail_dtds) > 127 and svd_entries:
+        # 4. Last-resort SVD priority trim for huge 384/512-byte AVR/micro-projector EDIDs:
+        # keep all standard 16:9 4K/1080p/720p (24/25/30/50/60Hz) VICs first.
+        keep_priority = {97, 96, 95, 94, 93, 16, 31, 32, 33, 34, 4, 19, 63, 64, 1, 2, 17}
+        non_svd = [b for b in core_blocks if (b[0] >> 5) != 2]
+        svd_budget = 123 - sum(len(b) for b in non_svd) - 1
+        if svd_budget >= 1:
+            pri_svds = [b for b in svd_entries if _decode_svd(b)[0] in keep_priority]
+            rest_svds = [b for b in svd_entries if _decode_svd(b)[0] not in keep_priority]
+            trimmed_svds = (pri_svds + rest_svds)[:min(31, svd_budget)]
+            core_blocks = ([bytes([(2 << 5) | len(trimmed_svds)]) + bytes(trimmed_svds)] if trimmed_svds else []) + non_svd
+            records, tail_dtds = pack_records([], b"")
     if 4 + len(records) + len(tail_dtds) > 127:
         raise ValueError("输入口 EDID 没有容纳所选数据块的空间")
 
@@ -1411,6 +1425,50 @@ def _runtime_flags():
     return compat, lipsync, vpp_mode
 
 
+def _screen_pref_path(sink: bytes) -> Path:
+    return SCREEN_PREFS_DIR / f"{hashlib.sha256(sink).hexdigest()}.json"
+
+
+def load_screen_prefs(sink: bytes):
+    try:
+        path = _screen_pref_path(sink)
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        profile = data.get("profile", "off")
+        if profile not in ("off", "ll422"):
+            profile = "off"
+        return {
+            "profile": profile,
+            "hdr10": bool(data.get("hdr10", False)),
+            "hdr10plus": bool(data.get("hdr10plus", False)),
+        }
+    except (OSError, ValueError):
+        return None
+
+
+def save_screen_prefs(sink: bytes, state: dict) -> None:
+    try:
+        if not SCREEN_PREFS_DIR.parent.is_dir():
+            return
+        SCREEN_PREFS_DIR.mkdir(parents=True, exist_ok=True)
+        path = _screen_pref_path(sink)
+        payload = {
+            "profile": state.get("profile", "off") if state.get("profile") in ("off", "ll422") else "off",
+            "hdr10": bool(state.get("hdr10", False)),
+            "hdr10plus": bool(state.get("hdr10plus", False)),
+        }
+        with tempfile.NamedTemporaryFile(mode="w", dir=SCREEN_PREFS_DIR, delete=False, encoding="utf-8") as tmp:
+            json.dump(payload, tmp, sort_keys=True)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    except OSError:
+        pass
+
+
 def update_override(
     kind,
     value,
@@ -1434,8 +1492,11 @@ def update_override(
         raise ValueError("请先恢复测试前 EDID")
     state = dict(previous or {}, profile=previous_mode)
     sink = read_sink() if read_sink else None
+    sink_changed = False
     if sink is not None:
         sink = normalize_edid(sink)
+        prev_sink_hex = previous.get("sink_edid") if previous else None
+        sink_changed = (prev_sink_hex != sink.hex())
         state["sink_edid"] = sink.hex()
         state["native_hdr"] = hdr_declarations(sink)
         for flag, field in (("hdr10", "static"), ("hdr10plus", "plus")):
@@ -1448,6 +1509,29 @@ def update_override(
         state["bluray_1080p_hdr_compat"] = default_compat if bluray_1080p_hdr_compat is None else bool(bluray_1080p_hdr_compat)
         state["cec_lipsync"] = default_lipsync if lipsync_enabled is None else bool(lipsync_enabled)
         state["vpp_low_latency_mode"] = default_vpp_mode if vpp_low_latency_mode is None else vpp_low_latency_mode
+    if kind == "follow" and sink is not None and sink_changed:
+        prefs = load_screen_prefs(sink)
+        if prefs is not None:
+            for flag, field in (("hdr10", "static"), ("hdr10plus", "plus")):
+                if state["native_hdr"][field]:
+                    state.pop(flag, None)
+                else:
+                    state[flag] = bool(prefs.get(flag, False))
+            want_prof = prefs.get("profile", "off")
+            if want_prof == "ll422":
+                try:
+                    if manual_capability(sink, snapshot()) == "available":
+                        state["profile"] = "ll422"
+                        state.update(dv_block=manual_dolby_block(sink).hex(), ll422_only=True,
+                                     max_pq_field=MANUAL_MAX_PQ_FIELD)
+                    else:
+                        state["profile"] = "off"
+                except (OSError, ValueError):
+                    state["profile"] = "off"
+            else:
+                state["profile"] = "off"
+        elif previous is not None and previous.get("sink_edid"):
+            state.update(profile="off", hdr10=False, hdr10plus=False)
     if kind == "dv" and value == "ll422" and previous_mode != value:
         if sink is None:
             raise ValueError("等待识别显示设备和输入口 EDID")
@@ -1511,6 +1595,8 @@ def update_override(
         state.pop("rollback_error", None)
         state.pop("error", None)
         save(state)
+        if kind in ("dv", "hdr10", "hdr10plus", "reset") and sink is not None:
+            save_screen_prefs(sink, state)
     except Exception as orig_exc:
         try:
             if previous and "banks" in state:

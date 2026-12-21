@@ -23,6 +23,7 @@ VPP_SYSFS_CFG = Path("/sys/class/amvecm/nac_vpp_cfg")
 VPP_SYSFS_STATUS = Path("/sys/class/amvecm/nac_vpp_status")
 HDCP_DIAG_SYSFS = Path("/sys/class/hdmirx/hdmirx0/nac_hdcp_diag")
 HDCP_SESSION_LATCH = Path("/run/night-arc/hdcp-session-latched")
+GPU_FALLBACK_VPP_LATCH = Path("/run/night-arc/gpu-fallback-vpp")
 
 
 def _safe_unlink(path):
@@ -489,6 +490,8 @@ def sink_capabilities(edid):
 
 
 def parse_sink_edid(edid):
+    if isinstance(edid, dict):
+        return edid
     import dv_edid
     return dv_edid.parse_sink_edid(edid)
 
@@ -889,6 +892,44 @@ def reconcile_hdcp_session_latch(rx=None):
     return bool(stored and stored == fp)
 
 
+def _gpu_fallback_vpp_latched(rx=None):
+    try:
+        stored = GPU_FALLBACK_VPP_LATCH.read_text().strip()
+    except OSError:
+        return False
+    if not stored:
+        return False
+    fp = input_timing_fingerprint(rx)
+    return bool(fp) and stored == fp
+
+
+def latch_gpu_fallback_vpp(rx=None):
+    fp = input_timing_fingerprint(rx)
+    if not fp:
+        return ""
+    try:
+        _atomic_write_text(GPU_FALLBACK_VPP_LATCH, fp + "\n")
+    except OSError:
+        pass
+    return fp
+
+
+def clear_gpu_fallback_vpp():
+    _safe_unlink(GPU_FALLBACK_VPP_LATCH)
+
+
+def reconcile_gpu_fallback_vpp(rx=None):
+    fp = input_timing_fingerprint(rx)
+    try:
+        stored = GPU_FALLBACK_VPP_LATCH.read_text().strip()
+    except OSError:
+        stored = ""
+    if not fp or (stored and stored != fp):
+        _safe_unlink(GPU_FALLBACK_VPP_LATCH)
+        return False
+    return bool(stored and stored == fp)
+
+
 def hdcp_diag():
     diag = {
         "hdcp_sts": 0,
@@ -1009,8 +1050,16 @@ def active_mapping_engine(rx=None):
     if not (h_s.isdecimal() and v_s.isdecimal() and rate_s.isdecimal()):
         return "none"
     w, h, rate100 = int(h_s), int(v_s), int(rate_s)
-    if rx.get("Interlace") != "0" or rate100 <= 0 or rate100 > 6050:
+    interlaced = rx.get("Interlace") == "1"
+    if rx.get("Interlace") not in ("0", "1") or rate100 <= 0 or rate100 > 6050:
         return "none"
+    if interlaced:
+        if h == 540:
+            h = 1080
+        elif h == 288:
+            h = 576
+        elif h == 240:
+            h = 480
     if w <= 0 or h <= 0 or w > 4096 or h > 2160:
         return "none"
     hdr = input_hdr_text(rx)
@@ -1020,9 +1069,11 @@ def active_mapping_engine(rx=None):
         if hdr != "Dolby Vision（LLDV）":
             return "none"
     else:
-        if hdr not in ("HDR10（PQ）", "HDR10+（PQ）", "HLG"):
-            if eotf == "SDR" or hdr == "SDR" or eotf not in ("SMPTE_ST_2048", "HLG"):
+        if hdr not in ("HDR10（PQ）", "HDR10+（PQ）", "HLG", "HDR Vivid（CUVA）", "HDR Vivid（HLG）"):
+            if eotf == "SDR" or hdr == "SDR" or eotf not in ("SMPTE_ST_2048", "HLG", "CUVA", "CUVA_HDR", "CUVA_HLG"):
                 return "none"
+    if interlaced:
+        return "vpp"
     mode = vpp_low_latency_mode()
     diag = hdcp_diag()
     latched = bool(diag.get("session_latched")) or _hdcp_session_latched(rx)
@@ -1032,14 +1083,37 @@ def active_mapping_engine(rx=None):
         return "vpp"
     if diag.get("hdcp_sts") or diag.get("handshake_active") or latched:
         return "vpp"
+    if _gpu_fallback_vpp_latched(rx):
+        return "vpp"
     if rate100 > 3005 or rate100 < 2390:
         return "vpp"
-    if hdr == "HLG" or eotf == "HLG":
+    if hdr in ("HLG", "HDR Vivid（CUVA）", "HDR Vivid（HLG）") or eotf in ("HLG", "CUVA", "CUVA_HDR", "CUVA_HLG"):
         return "vpp"
     if rx.get("Color Space") != "1-YUV422":
         return "vpp"
     if (w, h) not in MAPPING_DIMENSIONS:
         return "vpp"
+    # If downstream sink lacks exact cadence (e.g. 25Hz -> 50Hz fallback), is pure DVI,
+    # or forces scaling outside standard GPU mapping geometry, route cleanly to VPP.
+    try:
+        sink = downstream_edid()
+        parsed = parse_sink_edid(sink)
+        has_hdmi = bool(
+            parsed.get("has_hdmi_vsdb")
+            or parsed.get("hdmi_14_vsdb")
+            or parsed.get("hdmi_20_hf_vsdb")
+            or parsed.get("vsdb_tmds_mhz")
+            or parsed.get("hf_tmds_mhz")
+            or (parsed.get("raw_blocks") or {}).get("hdmi14")
+        )
+        if not has_hdmi:
+            return "vpp"
+        in_hz = rate100 / 100.0
+        out_w, out_h, out_hz = resolve_output_mode(parsed, w, h, hz=in_hz)
+        if abs(out_hz - in_hz) > 0.35 or (out_w, out_h) not in MAPPING_DIMENSIONS:
+            return "vpp"
+    except (OSError, ValueError):
+        pass
     return "gpu"
 
 
@@ -1144,15 +1218,18 @@ def sync_vpp_hardware(screen=None):
             hz = int(r_s) / 100.0 if r_s.isdecimal() and int(r_s) > 0 else 24.0
             parsed = parse_sink_edid(edid)
             dc_cap_now = read_dc_cap()
-            out_w, out_h = resolve_output_dimensions(parsed, in_w, in_h, hz=hz)
+            out_w, out_h, out_hz = resolve_output_mode(
+                parsed, in_w, in_h, hz=hz, interlace=(rx_now.get("Interlace") == "1")
+            )
+            cadence_changed = abs(out_hz - hz) > 1.2
             eff_pref = "bt2020" if out_range == "hdr10_peak" else gamut_pref
-            eff_depth_pref = "10" if (out_w, out_h) != (in_w, in_h) else lldv_depth_pref
+            eff_depth_pref = "10" if ((out_w, out_h) != (in_w, in_h) or cadence_changed) else lldv_depth_pref
             mapped = negotiate_mapped_format(
                 parsed,
                 dc_cap_now,
                 out_w,
                 out_h,
-                hz,
+                out_hz,
                 is_lldv=is_lldv_now,
                 lldv_depth_pref=eff_depth_pref,
                 sdr_gamut_pref=eff_pref,
@@ -1167,7 +1244,7 @@ def sync_vpp_hardware(screen=None):
                     "y422",
                     out_w,
                     out_h,
-                    hz,
+                    out_hz,
                     mapped.pixel_clock_mhz,
                     mapped.max_tmds_clock_mhz,
                 )
@@ -1176,13 +1253,13 @@ def sync_vpp_hardware(screen=None):
             rx_for_pass = dict(rx_now) if rx_now else {}
             if is_lldv_now and "hdmi_hdr_status" not in rx_for_pass:
                 rx_for_pass["hdmi_hdr_status"] = "DolbyVision-Lowlatency"
-            pass_fmt = negotiate_passthrough_format(rx_for_pass, parsed, dc_cap_now, out_w, out_h, hz)
+            pass_fmt = negotiate_passthrough_format(rx_for_pass, parsed, dc_cap_now, out_w, out_h, out_hz)
             gamut_str = "bt2020" if out_range == "hdr10_peak" else (mapped.gamut_mode or "bt2020")
             dither_8bit = 1 if mapped.dither_8bit else 0
             tx_policy_lines = (
                 f"TX_MODE_WIDTH={out_w}\n"
                 f"TX_MODE_HEIGHT={out_h}\n"
-                f"TX_MODE_HZ={int(round(hz))}\n"
+                f"TX_MODE_HZ={int(round(out_hz))}\n"
                 f"PASSTHROUGH_TX_CS={pass_fmt.drm_color_space}\n"
                 f"PASSTHROUGH_TX_DEPTH={pass_fmt.bit_depth}\n"
                 f"MAPPED_TX_CS={mapped.drm_color_space}\n"
@@ -1388,39 +1465,107 @@ def locked_input():
 
 MAPPING_DIMENSIONS = frozenset({(3840, 2160), (2560, 1440), (1920, 1080)})
 
-def resolve_output_dimensions(sink, in_w, in_h, *, hz=None, bluray_compat=None):
-    """Resolve (out_w, out_h) for a mapping input, honoring 4K->1080p BD compat
-    and falling back to 3840x2160 when a 4K sink omits the exact sub-4K movie cadence."""
+def _cadence_targets(hz: float) -> tuple[float, ...]:
+    """Preferred refresh fallback order: 1:1 -> integer cadence multiple -> 60/50Hz."""
+    nom = round(float(hz))
+    if nom == 25:
+        return (25.0, 50.0, 60.0)
+    if nom == 24:
+        return (24.0, 48.0, 60.0, 50.0)
+    if nom == 30:
+        return (30.0, 60.0, 50.0)
+    if nom == 50:
+        return (50.0, 60.0)
+    return (float(hz), 60.0, 50.0)
+
+
+def resolve_output_mode(sink, in_w, in_h, *, hz=None, interlace=False, bluray_compat=None):
+    """Resolve (out_w, out_h, out_hz) using 4-level fallback (1:1 -> integer cadence ->
+    BD/sub-4K compat -> sink highest progressive mode), never failing on legacy or
+    missing-refresh-rate displays."""
+    if interlace:
+        if in_h == 540:
+            in_h = 1080
+        elif in_h == 288:
+            in_h = 576
+        elif in_h == 240:
+            in_h = 480
+    target_hz = float(hz) if hz is not None and float(hz) > 0 else 60.0
     if bluray_compat is None:
         bluray_compat = (
             os.environ.get("NAC_BLURAY_1080P_HDR_COMPAT") == "1"
             or bluray_1080p_hdr_compat_enabled()
         )
     parsed = parse_sink_edid(sink) if isinstance(sink, (bytes, bytearray, memoryview)) else sink
-    resolutions = (parsed.get("resolutions") or ()) if isinstance(parsed, dict) else ()
-    if (in_w, in_h) == (3840, 2160) and bluray_compat:
-        if isinstance(parsed, dict) and not parsed.get("supports_4k"):
-            has_1080 = any(
-                r.get("width") == 1920 and r.get("height") == 1080 and not r.get("interlaced")
-                for r in resolutions
-            )
-            if has_1080:
-                return 1920, 1080
-    if hz is not None and (in_w, in_h) != (3840, 2160) and resolutions:
-        has_exact = any(
-            r.get("width") == in_w and r.get("height") == in_h and not r.get("interlaced")
-            and abs(float(r.get("refresh_hz", 0.0)) - float(hz)) <= 1.2
-            for r in resolutions
-        )
-        if not has_exact:
-            has_4k_hz = any(
-                r.get("width") == 3840 and r.get("height") == 2160 and not r.get("interlaced")
-                and abs(float(r.get("refresh_hz", 0.0)) - float(hz)) <= 1.2
-                for r in resolutions
-            )
-            if has_4k_hz:
-                return 3840, 2160
-    return in_w, in_h
+    resolutions = [
+        r for r in ((parsed.get("resolutions") or ()) if isinstance(parsed, dict) else ())
+        if not r.get("interlaced") and r.get("width") and r.get("height")
+        and int(r["width"]) <= 4096 and int(r["height"]) <= 2160
+    ]
+    if not resolutions:
+        return int(in_w), int(in_h), target_hz
+
+    def _find_at(w, h, want_hz):
+        best = None
+        best_d = 999.0
+        for r in resolutions:
+            if int(r["width"]) == w and int(r["height"]) == h:
+                rhz = float(r.get("refresh_hz", 0.0))
+                d = abs(rhz - want_hz)
+                if d <= 0.35 and d < best_d:
+                    best_d = d
+                    best = (w, h, rhz)
+        return best
+
+    # Level 1: Exact 1:1 resolution + refresh rate (zero change for matching sinks)
+    exact = _find_at(int(in_w), int(in_h), target_hz)
+    if exact is not None:
+        return exact
+
+    # Blu-ray 4K -> 1080p compat on non-4K sink
+    if (int(in_w), int(in_h)) == (3840, 2160) and bluray_compat and isinstance(parsed, dict) and not parsed.get("supports_4k"):
+        for cand_hz in _cadence_targets(target_hz):
+            hit = _find_at(1920, 1080, cand_hz)
+            if hit is not None:
+                return hit
+
+    # Existing sub-4K -> 4K exact cadence fallback (e.g. 1080p24 on 4K sink lacking 1080p24)
+    if hz is not None and (int(in_w), int(in_h)) != (3840, 2160):
+        hit_4k = _find_at(3840, 2160, target_hz)
+        if hit_4k is not None:
+            return hit_4k
+
+    # Level 2: Same resolution at integer cadence multiple (e.g. 4K25 -> 4K50, 1080p25 -> 1080p50)
+    for cand_hz in _cadence_targets(target_hz)[1:]:
+        hit = _find_at(int(in_w), int(in_h), cand_hz)
+        if hit is not None:
+            return hit
+
+    # Level 3: Cross-resolution scaling to sink's best progressive resolution
+    unique_dims = list(dict.fromkeys((int(r["width"]), int(r["height"])) for r in resolutions))
+    in_area = int(in_w) * int(in_h)
+    le_dims = sorted((d for d in unique_dims if d[0] * d[1] <= in_area),
+                     key=lambda d: (3840 * 2160 - 1 if d == (4096, 2160) else d[0] * d[1]), reverse=True)
+    gt_dims = sorted((d for d in unique_dims if d[0] * d[1] > in_area),
+                     key=lambda d: (3840 * 2160 - 1 if d == (4096, 2160) else d[0] * d[1]))
+    for dim_w, dim_h in le_dims + gt_dims:
+        for cand_hz in _cadence_targets(target_hz):
+            hit = _find_at(dim_w, dim_h, cand_hz)
+            if hit is not None:
+                return hit
+
+    # Level 4: Sink's highest-priority progressive mode
+    top = max(resolutions, key=lambda r: (
+        (3840 * 2160 - 1 if (int(r["width"]), int(r["height"])) == (4096, 2160) else int(r["width"]) * int(r["height"])) * 1024
+        + min(60, round(float(r.get("refresh_hz", 0.0)))) * 4
+    ))
+    return int(top["width"]), int(top["height"]), float(top.get("refresh_hz", 60.0))
+
+
+def resolve_output_dimensions(sink, in_w, in_h, *, hz=None, bluray_compat=None):
+    """Resolve (out_w, out_h) for a mapping input."""
+    out_w, out_h, _ = resolve_output_mode(sink, in_w, in_h, hz=hz, bluray_compat=bluray_compat)
+    return out_w, out_h
 
 def mapping_timing_422(rx):
     rate=rx.get("Frame Rate","")
@@ -1497,14 +1642,16 @@ def mapped_route_details():
                     in_h = int(v_s) if v_s.isdecimal() else 2160
                     hz = int(r_s) / 100.0 if r_s.isdecimal() and int(r_s) > 0 else 24.0
                     parsed = parse_sink_edid(edid)
-                    out_w, out_h = resolve_output_dimensions(parsed, in_w, in_h, hz=hz)
-                    eff_depth_pref = "10" if (out_w, out_h) != (in_w, in_h) else lldv_depth_pref
+                    out_w, out_h, out_hz = resolve_output_mode(
+                        parsed, in_w, in_h, hz=hz, interlace=(rx.get("Interlace") == "1")
+                    )
+                    eff_depth_pref = "10" if ((out_w, out_h) != (in_w, in_h) or abs(out_hz - hz) > 1.2) else lldv_depth_pref
                     mapped = negotiate_mapped_format(
                         parsed,
                         read_dc_cap(),
                         out_w,
                         out_h,
-                        hz,
+                        out_hz,
                         is_lldv=is_lldv_now,
                         lldv_depth_pref=eff_depth_pref,
                         sdr_gamut_pref=gamut_pref,
@@ -1611,6 +1758,8 @@ _CONFIRMED_HDR_LABELS = (
     "HDR10（PQ）",
     "HDR10+（PQ）",
     "HLG",
+    "HDR Vivid（CUVA）",
+    "HDR Vivid（HLG）",
 )
 
 def _lldv_timing_fp(rx):
@@ -1658,6 +1807,10 @@ def input_hdr_text(rx):
                     "DolbyVision-Lowlatency":"Dolby Vision（LLDV）"}.get(hdr,"Dolby Vision")
     elif hdr=="DolbyVision-Lowlatency" and rx.get("Color Space")=="1-YUV422":
         result="Dolby Vision（LLDV）"
+    elif hdr in ("CUVA-HDR", "CUVA_HDR", "HDRVivid", "HDR-Vivid") or eotf in ("CUVA", "CUVA_HDR"):
+        result="HDR Vivid（CUVA）"
+    elif hdr in ("CUVA-HLG", "CUVA_HLG") or eotf == "CUVA_HLG":
+        result="HDR Vivid（HLG）"
     elif eotf=="HLG" or (dv_raw=="0" and hdr in ("HLG","HDR10-GAMMA_HLG")):
         result="HLG"
     elif dv_raw=="0" and (eotf=="PQ" or hdr in ("HDR10Plus","HDR10-GAMMA_ST2084")):

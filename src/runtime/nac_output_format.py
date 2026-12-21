@@ -343,17 +343,36 @@ def negotiate_passthrough_format(
             max_tmds_clock_mhz=max_tmds,
         )
 
-    preferred = rx_cs
-    fallback_order = ["y444", "rgb", "y422"] + (["y420"] if pclk > 300.0 else [])
-    candidates = ([preferred] if preferred else []) + [c for c in fallback_order if c != preferred]
     rx_eotf = str(rx.get("HDR EOTF", "")).strip()
     rx_depth = str(rx.get("Color Depth", "")).strip()
-    use_depth_first = pclk > 300.0 and (
-        preferred is None or rx_eotf in ("SMPTE_ST_2048", "HLG") or rx_depth in ("10", "12")
+    rx_depth_int = int(rx_depth) if rx_depth.isdecimal() else 8
+    is_hdr = (
+        rx_eotf in ("SMPTE_ST_2048", "HLG", "CUVA", "CUVA_HDR", "CUVA_HLG", "HDR_VIVID")
+        or "CUVA" in rx_eotf
+        or "HDR_VIVID" in rx_eotf
     )
+    fallback_order = ["y444", "rgb", "y422"] + (["y420"] if pclk > 300.0 else [])
+    if rx_cs == "rgb":
+        candidates = ["rgb"] + [c for c in fallback_order if c != "rgb"]
+    elif rx_cs == "y420" and pclk > 300.0:
+        candidates = ["y420"] + [c for c in fallback_order if c != "y420"]
+    elif rx_cs == "y444":
+        candidates = ["y444"] + [c for c in fallback_order if c != "y444"]
+    elif is_hdr and pclk > 300.0:
+        candidates = ["y444", "rgb", "y420", "y422"]
+    else:
+        candidates = fallback_order
+
+    if rx_depth_int >= 12:
+        depths = (12, 10, 8)
+    elif rx_depth_int >= 10 or is_hdr:
+        depths = (10, 12, 8)
+    else:
+        depths = (8, 10, 12)
+    use_depth_first = pclk > 300.0 and (is_hdr or rx_depth_int >= 10) and rx_cs not in ("y420", "y422")
     picked = _select_first_valid(
         candidates,
-        (12, 10, 8),
+        depths,
         sink_info,
         dc_caps,
         width,

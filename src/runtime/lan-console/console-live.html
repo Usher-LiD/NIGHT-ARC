@@ -11,12 +11,7 @@
 <label for="cpuMeter"><span id="cpuLabel">CPU (A73 — / A53 —)</span> <progress id="cpuMeter" max="100" value="0"></progress> <output id="cpuValue">—</output></label>
 <label for="gpuMeter"><span id="gpuLabel">GPU (—)</span> <progress id="gpuMeter" max="100" value="0"></progress> <output id="gpuValue">—</output></label>
 <label for="memoryMeter"><span id="memoryLabel">内存</span> <progress id="memoryMeter" max="100" value="0"></progress> <output id="memoryValue">—</output></label>
-</div></div><details open><summary>EDID</summary><dl id="edid"><div><dt>显示设备</dt><dd>—</dd></div><div><dt>显示设备声明</dt><dd>—</dd></div><div><dt>输入口声明</dt><dd>—</dd></div></dl>
-<div class="row"><div><h3>EDID 注入 DV（LLDV）</h3><small id="dvEdidState" role="status"></small><p id="dvRx" hidden></p></div>
-<div class="switch" role="group" aria-label="EDID 注入 DV（LLDV）"><button data-edid="ll422" aria-pressed="false" disabled>4:2:2 12-bit</button><button data-edid="off" disabled>清除手动注入</button></div></div>
-<div class="row"><div><h3>EDID 注入 HDR10</h3><small id="hdr10State"></small></div><button id="hdr10" role="switch" aria-checked="false" disabled>关闭</button></div>
-<div class="row"><div><h3>EDID 注入 HDR10+</h3><small id="hdr10plusState"></small></div><button id="hdr10plus" role="switch" aria-checked="false" disabled>关闭</button></div>
-<div class="row"><div><h3>碟机 1080p HDR 兼容</h3><small id="bdHdrCompatState">仅非 4K 显示设备在开启 HDR/DV 注入时追加 2160p24 VIC</small></div><button id="bdHdrCompat" role="switch" aria-checked="false" disabled>关闭</button></div>
+</div></div><details open><summary>EDID 与链路</summary><dl id="edid"><div><dt>显示设备</dt><dd>—</dd></div><div><dt>显示设备声明</dt><dd>—</dd></div><div><dt>输入口声明</dt><dd>—</dd></div></dl>
 <div class="row"><div><h3>HDMI 链路</h3><small>重新读取显示设备 EDID，让播放器重新握手并重建画面。</small></div><button id="hdmiReset">重新握手</button></div>
 </details><div class="panel"><div class="line"><div><h3>HDCP 状态</h3><small id="allmBadge" hidden>ALLM 游戏低延迟</small></div><strong id="hdcpStatus">—</strong></div><div class="line row-sep" id="genlockStatusRow" hidden><div><h3>Genlock 锁相与延迟</h3></div><strong id="genlockStatus">—</strong></div></div><div class="panel"><div class="line"><div><h3>建议前端音频延迟</h3><small>无功放场景可直接参考此值设置播放器音频延迟</small></div><strong id="statusDelay">—</strong></div></div><div class="panel"><div class="line"><div><h3>幕面标定</h3><p id="summaryCal"></p></div><button data-tab="picture">调整画面</button></div></div>
 <details><summary>现场诊断</summary><p id="recorderState" role="status"></p><div class="row"><label for="incidentNote">现象（可选）</label><input id="incidentNote" type="text" maxlength="160"></div>
@@ -35,7 +30,14 @@
 <div class="row"><div><label for="vpp_highlight_color">高光色彩倾向</label><small>控制 VPP 高光饱和度滚降，仅 VPP 模式生效</small></div><select id="vpp_highlight_color" disabled><option value="vivid">鲜艳保色</option><option value="natural">电影自然</option><option value="film">胶片通透</option></select></div>
 <div class="row"><div><label for="vpp_adapt_speed">动态适应速度</label><small>控制 VPP 帧间亮度平滑响应速度</small></div><select id="vpp_adapt_speed" disabled><option value="normal">标准</option><option value="calm">沉稳防闪烁</option><option value="fast">敏捷响应</option></select></div>
 <div class="row"><div><h3>帧率同步锁相 (Genlock)</h3><small id="vppGenlockState">微调像素时钟相位防止帧重复或丢帧</small></div><button id="vppGenlock" role="switch" aria-checked="true">开启</button></div>
-</div></section>
+</div>
+<div class="panel"><h2>EDID 注入与兼容</h2><p class="hint">按当前显示设备自动记忆</p>
+<div class="row"><div><label for="dvEdid">EDID 注入 DV（LLDV）</label><small id="dvEdidState" role="status"></small><p id="dvRx" hidden></p></div>
+<div class="actions"><select id="dvEdid" disabled><option value="off">关闭</option><option value="on">开启</option></select><button id="edidReset" hidden>恢复原 EDID</button></div></div>
+<div class="row"><div><label for="hdr10">EDID 注入 HDR10</label><small id="hdr10State"></small></div><select id="hdr10" disabled><option value="off">关闭</option><option value="on">开启</option></select></div>
+<div class="row"><div><label for="hdr10plus">EDID 注入 HDR10+</label><small id="hdr10plusState"></small></div><select id="hdr10plus" disabled><option value="off">关闭</option><option value="on">开启</option></select></div>
+<div class="row"><div><label for="bdHdrCompat">碟机 1080p HDR 兼容</label><small id="bdHdrCompatState">仅非 4K 显示设备在开启 HDR/DV 注入时追加 2160p24 VIC</small></div><select id="bdHdrCompat" disabled><option value="off">关闭</option><option value="on">开启</option></select></div></div>
+</section>
 <section id="system" hidden><div class="sysnav" id="sysnav"></div><div class="panel" id="sysbody"></div></section>
 <p id="notice" class="notice" role="status"></p></div></main>
 <dialog id="modal"><form method="dialog"><h2 id="modalTitle"></h2><p id="modalText"></p><label id="passLabel" hidden>Wi-Fi 密码<input id="pass" type="password" autocomplete="off"></label><div class="actions end"><button value="cancel" autofocus>取消</button><button value="ok" id="accept">确认</button></div></form></dialog>

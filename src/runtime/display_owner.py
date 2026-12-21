@@ -56,7 +56,7 @@ def downstream_tx_disturbed():
         if _TX_CONFIG_PATH.exists():
             tx = fields(str(_TX_CONFIG_PATH))
             vic = (tx.get("VIC") or "").strip()
-            if vic == "0" or vic.startswith("0 "):
+            if vic == "0" or vic.lower().startswith("0 invalid"):
                 return True
     except OSError:
         pass

@@ -169,7 +169,7 @@ def edid_test_status():
                     else "native" if cap in caps else "available"}
     if hasattr(backend,"bluray_1080p_hdr_compat_enabled"):
         test["bluray1080pHdrCompat"]=backend.bluray_1080p_hdr_compat_enabled()
-    if test["phase"]=="off":
+    if test["phase"]=="off" or (test["phase"]=="on" and test.get("profile")=="off"):
         if EDID_LOCK.locked():
             test["manual422"]=_manual_edid_cache[2]
         else:

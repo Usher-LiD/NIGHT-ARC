@@ -62,12 +62,12 @@ def film_timing():
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
         rx = fields(live["RX"] / "info")
-        if mapping_timing_422(rx) and rx.get("Dolby Vision") == "1":
+        if mapping_timing_422(rx) and rx.get("Dolby Vision") in ("1", "2"):
             samples.append(int(rx["Frame Rate"]))
             if len(samples) == 3:
                 rate = sorted(samples)[1] / 100
                 nominal = round(rate)
-                fractional = abs(rate - nominal * 1000 / 1001) < abs(rate - nominal)
+                fractional = (nominal in (24, 30, 48, 60, 120)) and (abs(rate - nominal * 1000 / 1001) < abs(rate - nominal))
                 return int(rx["Hactive"]), int(rx["Vactive"]), nominal, fractional
         else:
             samples.clear()
@@ -295,9 +295,9 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
         if args.playback:
             from hdmi_source import legacy_avi
             avi = legacy_avi()
-            if avi[1:3] != bytes((0x63, 1)):
+            if not (avi[1] in (0x63, 0x00, 0x02) and avi[2] in (0, 1, 2)):
                 raise RuntimeError("LLDV requires a confirmed limited BT.2020 NC input")
-            m.set_hdmi_source(bytes((1,)) + avi[1:])
+            m.set_hdmi_source(bytes((1, 0x63, 1)) + avi[3:])
         else:
             m.set_hdmi_source(bytes([1,0x63])+bytes(70))
         m.reset(m.ctx)
@@ -650,9 +650,18 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         time.sleep(delay)
                     _check_tx_disturbed()
                     rx = fields('/sys/class/hdmirx/hdmirx0/info')
-                    if rx.get('HDCP14 state') != '0' or rx.get('HDCP22 state') != '0':
+                    try:
+                        h14_enc = (int(rx.get('HDCP14 state', '0').strip(), 0) & 2) != 0
+                    except ValueError:
+                        h14_enc = False
+                    try:
+                        h22_enc = (int(rx.get('HDCP22 state', '0').strip(), 0) & 2) != 0
+                    except ValueError:
+                        h22_enc = False
+                    if h14_enc or h22_enc:
                         return False
-                    if live['chart_signal'](W, H) and legacy_avi()[1:3] == bytes((0x63, 1)):
+                    avi = legacy_avi()
+                    if live['chart_signal'](W, H) and avi[1] in (0x63, 0x00, 0x02) and avi[2] in (0, 1, 2):
                         return True
                 report['end_input'] = {k:rx.get(k) for k in ('Hactive','Vactive','Frame Rate','Color Space','Dolby Vision')}
                 return False

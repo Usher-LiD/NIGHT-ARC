@@ -122,9 +122,9 @@ def panel_upload(stack,api,m,drm,geometry,marker,cached=False):
             m.bind(0xde1,tex.value)
             store(0x0cf2,stride//4)
             try:
-                for left,top,width,height in regions:
+                for left,top,rw,rh in regions:
                     address=C.addressof(C.c_ubyte.from_buffer(mem,origin+top*stride+left*4))
-                    upload(0xde1,0,left,top,width,height,0x1908,0x1401,address)
+                    upload(0xde1,0,left,top,rw,rh,0x1908,0x1401,address)
             finally:
                 store(0x0cf2,0)
                 m.active(0x84c0)
@@ -133,7 +133,7 @@ def panel_upload(stack,api,m,drm,geometry,marker,cached=False):
             last=current
             if cached:
                 versions=latest
-            return sum(width*height*4 for _,_,width,height in regions)
+            return sum(rw*rh*4 for _,_,rw,rh in regions)
         finally:
             fcntl.flock(state,fcntl.LOCK_UN)
     return update
