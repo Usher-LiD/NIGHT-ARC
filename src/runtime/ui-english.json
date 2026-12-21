@@ -322,5 +322,13 @@
   "握手中": "Handshaking",
   "无效的 VPP 低延迟模式": "Invalid VPP low-latency mode",
   "当前固件不支持 VPP 低延迟模式": "Current firmware does not support VPP low-latency mode",
-  "当前固件不支持 Genlock 设置": "Current firmware does not support Genlock settings"
+  "当前固件不支持 Genlock 设置": "Current firmware does not support Genlock settings",
+  "EDID 与链路": "EDID & Link",
+  "EDID 注入与兼容": "EDID Override & Compatibility",
+  "按当前显示设备自动记忆": "Saved automatically per connected display",
+  "显示设备已支持 LLDV 4:2:2 12-bit": "Display already supports LLDV 4:2:2 12-bit",
+  "已开启 · LLDV 4:2:2 12-bit · 两档 EDID 已回读": "Active · LLDV 4:2:2 12-bit · Both EDID banks verified",
+  "恢复原 EDID？": "Restore original EDID?",
+  "HDR Vivid（CUVA）": "HDR Vivid (CUVA)",
+  "HDR Vivid（HLG）": "HDR Vivid (HLG)"
 }
