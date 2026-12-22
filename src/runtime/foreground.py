@@ -689,19 +689,21 @@ def main():
             code=run_native(native,env,sink)
             engine_now = active_mapping_engine()
             if player and movie_owner and code == 79 and engine_now != "vpp":
+                pre_rx = locked_input()
                 ll_rc = run_ll422(Path(player))
                 skip_initial = ll_rc != 0
                 if ll_rc != 0:
-                    from backend import latch_gpu_fallback_vpp
-                    latch_gpu_fallback_vpp()
-                    sync_vpp_hardware()
+                    from backend import latch_gpu_fallback_vpp_if_unchanged
+                    if latch_gpu_fallback_vpp_if_unchanged(pre_rx):
+                        sync_vpp_hardware()
             elif movie_owner and code==78 and engine_now != "vpp":
+                pre_rx = locked_input()
                 film_rc = run_film()
                 skip_initial = film_rc != 0
                 if film_rc != 0:
-                    from backend import latch_gpu_fallback_vpp
-                    latch_gpu_fallback_vpp()
-                    sync_vpp_hardware()
+                    from backend import latch_gpu_fallback_vpp_if_unchanged
+                    if latch_gpu_fallback_vpp_if_unchanged(pre_rx):
+                        sync_vpp_hardware()
             elif code in (78, 79) and engine_now == "vpp":
                 preserve_mapping_across_rehandshake()
                 skip_initial = True

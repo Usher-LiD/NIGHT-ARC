@@ -358,18 +358,21 @@ def negotiate_passthrough_format(
         candidates = ["y420"] + [c for c in fallback_order if c != "y420"]
     elif rx_cs == "y444":
         candidates = ["y444"] + [c for c in fallback_order if c != "y444"]
+    elif rx_cs == "y422" and pclk > 300.0 and (is_hdr or rx_depth_int >= 10):
+        # 4K50/60 HDR (or 10-bit) 4:2:2 stays 4:2:2 12-bit, matching VPP mapped output.
+        candidates = ["y422", "y420", "y444", "rgb"]
     elif is_hdr and pclk > 300.0:
         candidates = ["y444", "rgb", "y420", "y422"]
     else:
         candidates = fallback_order
 
-    if rx_depth_int >= 12:
+    if rx_depth_int >= 12 or (rx_cs == "y422" and pclk > 300.0 and (is_hdr or rx_depth_int >= 10)):
         depths = (12, 10, 8)
     elif rx_depth_int >= 10 or is_hdr:
         depths = (10, 12, 8)
     else:
         depths = (8, 10, 12)
-    use_depth_first = pclk > 300.0 and (is_hdr or rx_depth_int >= 10) and rx_cs not in ("y420", "y422")
+    use_depth_first = pclk > 300.0 and (is_hdr or rx_depth_int >= 10) and rx_cs != "y420"
     picked = _select_first_valid(
         candidates,
         depths,

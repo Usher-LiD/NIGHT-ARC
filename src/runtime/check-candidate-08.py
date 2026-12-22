@@ -2085,6 +2085,19 @@ int main(void) {
                 self.assertTrue(fb_latch.is_file())
                 backend.reconcile_gpu_fallback_vpp(rx_2398)
                 self.assertFalse(fb_latch.is_file())
+                # Normal movie end / source switch (timing or SDR changed) must never latch
+                with patch.object(backend, "mapping_requested", return_value=True):
+                    with patch.object(backend, "locked_input", return_value=rx_2398):
+                        self.assertEqual(backend.latch_gpu_fallback_vpp_if_unchanged(rx_dooppo_25p), "")
+                    with patch.object(backend, "locked_input", return_value=rx_dooppo_25p), \
+                         patch.object(backend, "input_hdr_text", return_value="SDR"):
+                        self.assertEqual(backend.latch_gpu_fallback_vpp_if_unchanged(rx_dooppo_25p), "")
+                    with patch.object(backend, "locked_input", return_value=rx_dooppo_25p):
+                        self.assertTrue(backend.latch_gpu_fallback_vpp_if_unchanged(rx_dooppo_25p))
+                with patch.object(backend, "mapping_requested", return_value=False):
+                    backend.clear_gpu_fallback_vpp()
+                    self.assertEqual(backend.latch_gpu_fallback_vpp_if_unchanged(rx_dooppo_25p), "")
+                backend.clear_gpu_fallback_vpp()
                 with patch.object(backend, "downstream_edid", return_value=b"\x00" * 128), \
                      patch.object(backend, "parse_sink_edid", return_value=sink_with_25):
                     self.assertEqual(backend.active_mapping_engine(rx_2398), "gpu")
@@ -2298,10 +2311,12 @@ int main(void) {
     setenv("NAC_VPP_POLICY_PATH", "/nonexistent_policy", 1);
     setenv("NAC_HDCP_LATCH_PATH", "/nonexistent_hdcp", 1);
     setenv("NAC_HDCP_DIAG_PATH", "/nonexistent_diag", 1);
-    setenv("NAC_RX_INFO_PATH", "/nonexistent_info", 1);
+    setenv("NAC_RX_INFO_PATH", getenv("TEST_RX_INFO"), 1);
     assert(!nac_vpp_blocks_film_owner());
-    FILE *fp = fopen(fb_file, "w"); assert(fp); fputs("1\\n", fp); fclose(fp);
+    FILE *fp = fopen(fb_file, "w"); assert(fp); fputs("3840x2160_i0_hz24\\n", fp); fclose(fp);
     assert(nac_vpp_blocks_film_owner());
+    fp = fopen(fb_file, "w"); assert(fp); fputs("3840x2160_i0_hz60\\n", fp); fclose(fp);
+    assert(!nac_vpp_blocks_film_owner()); /* stale latch for another timing never blocks */
     unlink(fb_file);
     assert(!nac_vpp_blocks_film_owner());
     return 0;
@@ -2315,7 +2330,8 @@ int main(void) {
                  str(w / "src/v13d1_phy_policy.c"), "-o", str(unit_bin)],
                 check=True,
             )
-            env = dict(os.environ, TEST_FB_LATCH=str(t / "gpu-fb"))
+            (t / "rx_info").write_text("Hactive: 3840\nVactive: 2160\nInterlace: 0\nFrame Rate: 2398\nHDCP22 state: 0\n")
+            env = dict(os.environ, TEST_FB_LATCH=str(t / "gpu-fb"), TEST_RX_INFO=str(t / "rx_info"))
             subprocess.run([str(unit_bin)], env=env, check=True)
 
 

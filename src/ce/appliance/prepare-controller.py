@@ -552,7 +552,11 @@ tx_new='''    int cs=-1,depth=-1;
             static const int base_hdr_hi[]={2,0,3,1};
             static const int base_sdr[]={2,0,1,3};
             const int *src_ord=rx_lldv ? base_lldv : (rx_hdr && clock_khz>300000U ? base_hdr_hi : base_sdr);
-            if(!rx_lldv && (rx_cs==0 || rx_cs==2 || (rx_cs==3 && clock_khz>300000U))){
+            int hdr422_hi=(!rx_lldv && rx_cs==1 && clock_khz>300000U && (rx_hdr || rx_depth>=10));
+            static const int hdr422_ord[]={1,3,2,0};
+            if(hdr422_hi){
+                for(unsigned k=0;k<4U;++k)cand[ncand++]=hdr422_ord[k];
+            }else if(!rx_lldv && (rx_cs==0 || rx_cs==2 || (rx_cs==3 && clock_khz>300000U))){
                 cand[ncand++]=rx_cs;
                 for(unsigned k=0;k<max_n;++k)if(src_ord[k]!=rx_cs)cand[ncand++]=src_ord[k];
             }else{
@@ -567,13 +571,13 @@ tx_new='''    int cs=-1,depth=-1;
             const int *d_ord;
             unsigned nd;
             int depth_first=0;
-            if(rx_lldv || rx_depth>=12){
+            if(rx_lldv || rx_depth>=12 || hdr422_hi){
                 d_ord=sink_has_12 ? d_12 : d_10_8;
                 nd=sink_has_12 ? 3U : 2U;
             }else if(rx_hdr || rx_depth>=10){
                 d_ord=sink_has_12 ? d_10_12 : d_10_8;
                 nd=sink_has_12 ? 3U : 2U;
-                depth_first=(clock_khz>300000U && rx_cs!=3 && rx_cs!=1);
+                depth_first=(clock_khz>300000U && rx_cs!=3);
             }else{
                 d_ord=sink_has_12 ? d_8_10_12 : d_8_10;
                 nd=sink_has_12 ? 3U : 2U;

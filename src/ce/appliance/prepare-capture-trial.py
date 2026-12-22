@@ -198,12 +198,38 @@ static void nac_vpp_reset_mapping_if_unpreserved(void)
         fclose(fp);
     }
 }
+static int nac_gpu_fallback_latched(void)
+{
+    /* Same rule as backend._gpu_fallback_vpp_latched(): latch counts only for the
+     * exact input timing it was written for (WxV_iI_hzR). */
+    const char *fbp = getenv("NAC_GPU_FALLBACK_VPP_PATH");
+    FILE *fp = fopen(fbp && *fbp ? fbp : "/run/night-arc/gpu-fallback-vpp", "r");
+    if (!fp) return 0;
+    int lw = 0, lh = 0, li = 0, lhz = 0;
+    int n = fscanf(fp, "%dx%d_i%d_hz%d", &lw, &lh, &li, &lhz);
+    fclose(fp);
+    if (n != 4) return 0;
+    const char *ip = getenv("NAC_RX_INFO_PATH");
+    FILE *fi = fopen(ip && *ip ? ip : "/sys/class/hdmirx/hdmirx0/info", "r");
+    if (!fi) return 0;
+    char line[160];
+    int w = -1, h = -1, inter = 0, rate = 0, v = 0;
+    while (fgets(line, sizeof(line), fi)) {
+        char *s = trim(line);
+        if (value_after_colon(s, "Hactive", &v)) w = v;
+        else if (value_after_colon(s, "Vactive", &v)) h = v;
+        else if (value_after_colon(s, "Interlace", &v)) inter = v;
+        else if (value_after_colon(s, "Frame Rate", &v)) rate = v;
+    }
+    fclose(fi);
+    if (w != lw || h != lh || inter != li || rate <= 0) return 0;
+    return abs(rate - lhz * 100) <= 60;
+}
 static bool nac_vpp_blocks_film_owner(void)
 {
     int force_vpp = 0, auto_allm = 0, map_en = 0;
     int hdcp_on = 0, hdcp_sts = 0, allm_on = 0;
-    const char *fbp = getenv("NAC_GPU_FALLBACK_VPP_PATH");
-    if (access(fbp && *fbp ? fbp : "/run/night-arc/gpu-fallback-vpp", F_OK) == 0)
+    if (nac_gpu_fallback_latched())
         return true;
     nac_vpp_read_policy(&force_vpp, &auto_allm, &map_en);
     if (force_vpp) return true;

@@ -918,6 +918,20 @@ def clear_gpu_fallback_vpp():
     _safe_unlink(GPU_FALLBACK_VPP_LATCH)
 
 
+def latch_gpu_fallback_vpp_if_unchanged(pre_rx):
+    """Latch only when the GPU film failed while the same HDR/LLDV signal is still live
+    and mapping is still requested (normal movie end / source switch never latches)."""
+    pre_fp = input_timing_fingerprint(pre_rx) if pre_rx else ""
+    if not pre_fp or not mapping_requested():
+        return ""
+    now = locked_input()
+    if not now or input_timing_fingerprint(now) != pre_fp:
+        return ""
+    if input_hdr_text(now) not in _CONFIRMED_HDR_LABELS + ("Dolby Vision（LLDV）",):
+        return ""
+    return latch_gpu_fallback_vpp(now)
+
+
 def reconcile_gpu_fallback_vpp(rx=None):
     fp = input_timing_fingerprint(rx)
     try:
@@ -1105,6 +1119,8 @@ def active_mapping_engine(rx=None):
             or parsed.get("vsdb_tmds_mhz")
             or parsed.get("hf_tmds_mhz")
             or (parsed.get("raw_blocks") or {}).get("hdmi14")
+            or (parsed.get("_raw") or {}).get("hdmi14")
+            or (parsed.get("_raw") or {}).get("hf")
         )
         if not has_hdmi:
             return "vpp"
