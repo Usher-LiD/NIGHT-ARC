@@ -990,6 +990,20 @@ def hdcp_diag():
     return diag
 
 
+def hdcp_encrypted_now(rx=None, diag=None):
+    """True if any source reports live encryption (diag flag, HDCP22 or HDCP14 encrypt bit)."""
+    diag = hdcp_diag() if diag is None else diag
+    if diag.get("hdcp_sts") or diag.get("handshake_active"):
+        return True
+    for key in ("HDCP22 state", "HDCP14 state"):
+        try:
+            if int(str((rx or {}).get(key, "0")).strip() or "0", 0) & 2:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
 def hdcp_status_text():
     rx = locked_input()
     rate = rx.get("Frame Rate", "")
@@ -998,11 +1012,20 @@ def hdcp_status_text():
     diag = hdcp_diag()
     ver = diag.get("hdcp_ver", 0)
     tx_auth = bool(diag.get("tx_auth"))
+    latched = _hdcp_session_latched(rx)
+    if not ver and latched:
+        # Per-frame encrypt flags flicker on some sources; keep the label stable while latched.
+        def _st(key):
+            try:
+                return int(str(rx.get(key, "0")).strip() or "0", 0)
+            except ValueError:
+                return 0
+        ver = 22 if _st("HDCP22 state") else (14 if _st("HDCP14 state") else 0)
     if ver == 22:
         return "HDCP 2.2 · 已中继" if tx_auth else "HDCP 2.2 · 握手中"
     if ver == 14:
         return "HDCP 1.4 · 已中继" if tx_auth else "HDCP 1.4 · 握手中"
-    if diag.get("hdcp_sts") or diag.get("handshake_active"):
+    if diag.get("hdcp_sts") or diag.get("handshake_active") or latched:
         return "HDCP · 已中继" if tx_auth else "HDCP · 握手中"
     return "未加密"
 

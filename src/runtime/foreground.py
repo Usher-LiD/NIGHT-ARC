@@ -267,6 +267,18 @@ def stop_waiting_ui(ui):
         ui.wait()
 
 WAITING_UI_GRACE_SEC = 1.0
+HDCP_CLEAR_AFTER_SEC = 10.0
+_HDCP_LAST_ENC = [time.monotonic()]
+
+
+def _hdcp_unencrypted_long(encrypted, now=None):
+    """Track the last encrypted sample; True only after HDCP_CLEAR_AFTER_SEC of continuous
+    unencrypted samples (per-frame encrypt flags flicker on e.g. Apple TV)."""
+    now = time.monotonic() if now is None else now
+    if encrypted:
+        _HDCP_LAST_ENC[0] = now
+        return False
+    return now - _HDCP_LAST_ENC[0] >= HDCP_CLEAR_AFTER_SEC
 
 
 def _is_confirmed_sdr_input(rx):
@@ -300,9 +312,11 @@ def wait_for_input(failed_profile=None, released_player=None):
                     reconcile_gpu_fallback_vpp(live_rx)
                 if profile:
                     diag = hdcp_diag()
-                    if diag.get("hdcp_sts") or diag.get("handshake_active"):
+                    from backend import hdcp_encrypted_now
+                    if hdcp_encrypted_now(locked_input(), diag):
+                        _hdcp_unencrypted_long(True)
                         latch_hdcp_session()
-                    elif _hdcp_session_latched():
+                    elif _hdcp_session_latched() and _hdcp_unencrypted_long(False):
                         from backend import clear_hdcp_session_latch
                         clear_hdcp_session_latch()
                 if sink != last_sink:
@@ -385,20 +399,17 @@ def run_native(native, env, sink):
                     rx_live = locked_input()
                     reconcile_hdcp_session_latch(rx_live)
                     diag_live = hdcp_diag()
-                    if diag_live.get("hdcp_sts") or diag_live.get("handshake_active"):
-                        unenc_ticks = 0
+                    from backend import hdcp_encrypted_now
+                    if hdcp_encrypted_now(rx_live, diag_live):
+                        _hdcp_unencrypted_long(True)
                         if not _hdcp_session_latched(rx_live):
                             if latch_hdcp_session(rx_live):
                                 sync_vpp_hardware()
                     elif rx_live and _hdcp_session_latched(rx_live):
-                        unenc_ticks += 1
-                        if unenc_ticks >= 3:
+                        if _hdcp_unencrypted_long(False):
                             from backend import clear_hdcp_session_latch
                             clear_hdcp_session_latch()
-                            unenc_ticks = 0
                             sync_vpp_hardware()
-                    else:
-                        unenc_ticks = 0
                     sampled = current_sink()
                     if sampled == sink:
                         changed = None

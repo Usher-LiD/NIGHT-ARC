@@ -2098,6 +2098,17 @@ int main(void) {
                     backend.clear_gpu_fallback_vpp()
                     self.assertEqual(backend.latch_gpu_fallback_vpp_if_unchanged(rx_dooppo_25p), "")
                 backend.clear_gpu_fallback_vpp()
+                # Apple TV-style per-frame encrypt flicker (HDCP22 state 3<->1) must not clear the HDCP latch
+                quiet = {"hdcp_sts": 0, "handshake_active": 0}
+                self.assertTrue(backend.hdcp_encrypted_now({"HDCP22 state": "3"}, quiet))
+                self.assertFalse(backend.hdcp_encrypted_now({"HDCP22 state": "1", "HDCP14 state": "0"}, quiet))
+                self.assertTrue(backend.hdcp_encrypted_now({}, {"hdcp_sts": 1}))
+                self.assertFalse(fg._hdcp_unencrypted_long(True, now=1000.0))
+                for t in (1000.8, 1003.0, 1009.9):
+                    self.assertFalse(fg._hdcp_unencrypted_long(False, now=t))
+                self.assertFalse(fg._hdcp_unencrypted_long(True, now=1010.5))   # flicker resets the timer
+                self.assertFalse(fg._hdcp_unencrypted_long(False, now=1020.0))
+                self.assertTrue(fg._hdcp_unencrypted_long(False, now=1020.6))   # >=10 s continuous unencrypted
                 with patch.object(backend, "downstream_edid", return_value=b"\x00" * 128), \
                      patch.object(backend, "parse_sink_edid", return_value=sink_with_25):
                     self.assertEqual(backend.active_mapping_engine(rx_2398), "gpu")
