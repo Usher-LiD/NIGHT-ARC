@@ -201,7 +201,7 @@ function draw(){
   el('vppPanel').hidden=!vppActive;
   const effRange=s.effective_vpp_output_range||'sdr';
   const gamutLocked=vppActive&&effRange==='hdr10_peak';
-  for(const key of ['lldv_depth','sdr_gamut']){
+  for(const key of ['default_mapping','lldv_depth','sdr_gamut']){
     const control=el(key),choices=s.options[key];
     if(key==='sdr_gamut'&&gamutLocked){
       const stamp=locale+'locked';
@@ -215,7 +215,8 @@ function draw(){
         if(control.dataset.stamp!==stamp){control.replaceChildren(...items.map(([v,n])=>new Option(tr(n),v)));control.dataset.stamp=stamp}
       }
       control.disabled=!s.screen||!choices;
-      if(document.activeElement!==control||control.disabled)control.value=s.values[key]||'auto';
+      const fallback=key==='default_mapping'?'passthrough':'auto';
+      if(document.activeElement!==control||control.disabled)control.value=s.values[key]||fallback;
       if(key==='sdr_gamut')label('sdrGamutHint','观影中实时生效');
     }
   }
@@ -263,7 +264,7 @@ function draw(){
     ?tr('没有有效的 HDR10+ 片源曲线时使用')+' '+s.options.curve[s.values.ordinary_curve]
     :tr(curves[name]?.[1]||'曲线和 Gamma 由支持它们的映射引擎提供。');
 }
-for(const k of ['curve','gamma','peak','black','lldv_depth','sdr_gamut','vpp_output_range','vpp_highlight_color','vpp_adapt_speed'])el(k).onchange=()=>{const v=el(k).value;el(k).blur();action(el(k).dataset.action||k,v,{screen:state.screen})};
+for(const k of ['default_mapping','curve','gamma','peak','black','lldv_depth','sdr_gamut','vpp_output_range','vpp_highlight_color','vpp_adapt_speed'])el(k).onchange=()=>{const v=el(k).value;el(k).blur();action(el(k).dataset.action||k,v,{screen:state.screen})};
 el('vppLowLatency').onchange=()=>{const v=el('vppLowLatency').value;el('vppLowLatency').blur();action('vpp-low-latency',v)};
 el('vppGenlock').onclick=()=>action('vpp-genlock',el('vppGenlock').getAttribute('aria-checked')!=='true');
 el('map').onclick=()=>action('mapping',true);el('bypass').onclick=()=>action('mapping',false);

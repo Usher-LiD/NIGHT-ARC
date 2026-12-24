@@ -333,20 +333,29 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                 row["ui_start_ns"]=clock()
             if update_panel is not None:
                 uploaded=update_panel(cached_panel or bool(stages and stages.fast))
+            panel_open=(update_panel is not None) and not getattr(m,"panel_skipped",False)
+            if hasattr(m,"set_tetra_gear"):
+                want_tetra=0 if (W>=3840 and (panel_open or getattr(m,"tetra_budget_backoff",False))) else m.base_use_tetra
+                m.set_tetra_gear(want_tetra)
             if profile:
                 row["ui_bytes"]=uploaded or 0
-                row["ui_drawn"]=not getattr(m,"panel_skipped",False)
+                row["ui_drawn"]=panel_open
                 row["ui_done_ns"]=clock()
                 m.stage_mark=lambda name:row.__setitem__(name+"_ns",clock())
             if stages and stages.probe:
                 stages.mark("stats_start")
                 m.queue_frame_stats()
+            render_gpu_start_ns=clock()
             m.fb[1]=targets[slot][0]
             m.map_pairs(4,0,3)
             if profile:
                 row["map_queued_ns"]=clock()
                 del m.stage_mark
             with complete() as (_,signal,seen):
+                if (row is not None and report.get("presented",0)>=4 and hasattr(m,"note_frame_gpu_ms")
+                        and "input_done_ns" in row and "gpu_start_ns" in row):
+                    m.note_frame_gpu_ms(((row["input_done_ns"]-row["gpu_start_ns"])+(seen-render_gpu_start_ns))/1e6,
+                                        panel_open=panel_open)
                 return signal,seen
         # Exercise the real 12-bit program, statistics dispatch, LUT and each
         # AFBC target before the VDIN epoch starts. Release this private carrier
@@ -1143,6 +1152,8 @@ if __name__=="__main__":
             in_w_s,in_h_s="3840","2160"
         os.environ["NAC_FRAME_WIDTH"]=in_w_s
         os.environ["NAC_FRAME_HEIGHT"]=in_h_s
+    if rate_s.isdecimal():
+        os.environ["NAC_FRAME_RATE100"]=rate_s
     W,H=int(in_w_s),int(in_h_s)
     if (W,H) not in ((3840,2160),(2560,1440),(1920,1080)):
         raise ValueError(f"Unsupported LLDV geometry {W}x{H}")
@@ -1178,7 +1189,9 @@ if __name__=="__main__":
     placebo = C.CDLL(str(release / "libplacebo.so.387"), mode=C.RTLD_GLOBAL)
     adapter=C.CDLL(os.environ["NIGHT_ARC_MAP"])
     adapter.nac_probe_normalizer.restype=C.c_char_p
-    lookup=adapter.nac_probe_normalizer().decode()+bench["PAIR_READ"]
+    cosited_12=os.environ.get("NAC_CHROMA_COSITED","1" if args.playback else "0")!="0"
+    pair_glsl=bench["PAIR_READ_COSITED"] if cosited_12 else bench["PAIR_READ"]
+    lookup=adapter.nac_probe_normalizer().decode()+pair_glsl
     sys.argv=[str(reader),str(args.result.parent),"1","queue"]
     scope=dict(__name__="__main__",__file__=str(reader),_exercise=run_trial,_lookup_reader=lookup)
     primaries=os.environ.get("NAC_SDR_PRIMARIES","bt2020")

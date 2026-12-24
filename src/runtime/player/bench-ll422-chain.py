@@ -38,6 +38,7 @@ READER_HASHES = {
     '084f9da8d1cda0e677df1f4e02ddda5c973ab0c4763de8515683829736bc21ea',  # 1080p AFBC 16-row macro-tile alignment
     '675c1394ecee0b54541b2861678e4291ee2c3755a7134e009e9f928500bba3a1',  # candidate-07 dynamic grant pool bound check
     '20d40021af3a9fa4bdf64de82e08eb0cefdc0f8b7dcd2b3466ae2452d87d5e48',  # candidate-08 mid-stream HDCP/VPP handoff check
+    'b53324ec7b6302bec5f365b50e92e2fa9ad5a99871934d58d19ee2a14bd8d959',  # candidate-08.2 dual-gear FP32 tetra + cosited 4:2:2
 }
 LIB_SHA = 'fd1c47e6cf77595d14b02eaf0e2716e78b37b476ec29bd9a5e2d32b434ec8fc7'
 CLOCK = Path('/sys/kernel/debug/clk/mali/clk_rate')
@@ -47,6 +48,17 @@ PAIR_READ = '''uniform highp usampler2D source12;
 vec3 readPair(ivec2 p){
     uvec4 v=texelFetch(source12,ivec2(p.x>>1,p.y),0);
     return normalize12(uvec3((p.x&1)==0?v.y:v.w,v.x,v.z));
+}'''
+PAIR_READ_COSITED = '''uniform highp usampler2D source12;
+vec3 readPair(ivec2 p){
+    int px=p.x>>1;
+    uvec4 v0=texelFetch(source12,ivec2(px,p.y),0);
+    if((p.x&1)==0) return normalize12(uvec3(v0.y,v0.x,v0.z));
+    int maxPx=textureSize(source12,0).x-1;
+    uvec4 v1=texelFetch(source12,ivec2(min(px+1,maxPx),p.y),0);
+    vec3 e0=normalize12(uvec3(v0.w,v0.x,v0.z));
+    vec3 e1=normalize12(uvec3(v0.w,v1.x,v1.z));
+    return vec3(e0.x,(e0.yz+e1.yz)*0.5);
 }'''
 FLOAT_READ = '''uniform highp sampler2D source12;
 vec3 readPair(ivec2 p){return texelFetch(source12,p,0).rgb;}'''

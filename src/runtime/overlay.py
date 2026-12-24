@@ -10,7 +10,7 @@ from ui_language import translate
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from settings import (ROOT, TABS, SYSTEM_PAGES, Settings, EDIT_LABELS, ENTER, BACK,
-                      VIDEO_SWITCHES, DEPTH_SWITCH, GAMUT_SWITCH, option_text, CURVE_CHOICES,
+                      VIDEO_SWITCHES, DEFAULT_MAPPING_SWITCH, DEPTH_SWITCH, GAMUT_SWITCH, option_text, CURVE_CHOICES,
                       VPP_LOW_LATENCY_SWITCH, VPP_OUTPUT_RANGE_SWITCH, VPP_HIGHLIGHT_COLOR_SWITCH,
                       VPP_ADAPT_SPEED_SWITCH, VPP_GENLOCK_SWITCH, VPP_LOW_LATENCY_OPTIONS,
                       VPP_LOW_LATENCY_HINTS, VPP_OUTPUT_RANGE_OPTIONS, VPP_HIGHLIGHT_COLOR_OPTIONS,
@@ -138,7 +138,7 @@ class Overlay(Settings):
 
     def _video_viewport_first(self,visible=None):
         if visible is None:
-            visible=max(16,len(self.rows))
+            visible=max(17,len(self.rows))
         max_first=max(0,len(self.rows)-visible)
         scroll=getattr(self,"video_scroll",0)
         if self.index<scroll:
@@ -481,11 +481,13 @@ class Overlay(Settings):
             im.paste(self.usage_row(*values_in_row,ink),(0,(self.usage_top+i*self.usage_row_height)*z))
         origin_x=720
         if TABS[self.tab]=="画面处理":
-            row_height=27
+            compact_rows=len(self.rows)>16
+            row_top=45 if compact_rows else 47
+            row_height=25 if compact_rows else 27
             first=self._video_viewport_first()
             visible=len(self.rows)-first
             for j,(name,value,action) in enumerate(self.rows[first:first+visible],first):
-                y=47+row_height*(j-first)
+                y=row_top+row_height*(j-first)
                 if self.in_list and self.index==j: rect(12,y-1,pane-24,row_height-1,(48,76,96,215))
                 cell_text(22,y-1,names,row_height-1,name,18,left=True)
                 if name in VIDEO_SWITCHES and action not in (None,"edid_restore"):
@@ -518,6 +520,8 @@ class Overlay(Settings):
                     hint="控制 VPP 帧间亮度平滑响应速度"
                 elif row_name==VPP_GENLOCK_SWITCH:
                     hint="微调像素时钟相位防止帧重复或丢帧"
+                elif row_name==DEFAULT_MAPPING_SWITCH:
+                    hint="入片时自动进入映射或保持直通（按显示设备记忆）"
                 elif row_name==DEPTH_SWITCH:
                     hint="下次播放 LLDV 时生效"
                 elif row_act=="cec-lipsync":
@@ -533,9 +537,9 @@ class Overlay(Settings):
                 shown_opts=min(5,len(options))
                 first_opt=max(0,min(self.choice-shown_opts//2,len(options)-shown_opts))
                 picker_h=shown_opts*27+3
-                top=47+(self.index-first)*row_height+row_height-1
+                top=row_top+(self.index-first)*row_height+row_height-1
                 picker_limit=479 if hint_lines>1 else 486
-                if top+picker_h>picker_limit: top=max(46,47+(self.index-first)*row_height-picker_h)
+                if top+picker_h>picker_limit: top=max(row_top-1,row_top+(self.index-first)*row_height-picker_h)
                 rect(controls,top,val_width,picker_h,(29,47,60,250))
                 for i,item in enumerate(options[first_opt:first_opt+shown_opts],first_opt):
                     y=top+(i-first_opt)*27

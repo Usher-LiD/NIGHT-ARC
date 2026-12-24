@@ -36,11 +36,13 @@ def carrier_shader(atlas, paired=False, panel=False, reuse_equal=False, primarie
     if reuse_equal:
         if not paired:
             raise ValueError("Equal-Y reuse requires the aligned pair target")
-        # Both luma codes share the same chroma. Composite each pixel separately.
+        # Reuse even pixel only when both luma and neighbor chroma match.
         samples=replace_once(samples,"    lookupPixel(left + ivec2(1,0));\n    vec3 b = clamp(result.rgb, 0., 1.);",
                              """    highp uvec4 codes=texelFetch(source12,p,0);
+    highp int maxPairX=textureSize(source12,0).x-1;
+    highp uvec4 nextCodes=texelFetch(source12,ivec2(min(p.x+1,maxPairX),p.y),0);
     highp vec3 b=a;
-    if (codes.y!=codes.w) {
+    if (codes.y!=codes.w || codes.xz!=nextCodes.xz) {
         lookupPixel(left + ivec2(1,0));
         b=clamp(result.rgb,0.,1.);
     }""")

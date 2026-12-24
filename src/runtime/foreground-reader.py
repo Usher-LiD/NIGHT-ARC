@@ -606,7 +606,7 @@ void main(){
         side=n*tiles
         variant='rgb-direct' if self.live_volume else os.environ.get('NIGHT_ARC_ATLAS_TRIAL','rgb-linear')
         local=variant=='local-face'
-        float_nodes=os.environ.get('NIGHT_ARC_FLOAT_NODES')=='1'
+        float_nodes=self.live_volume or os.environ.get('NIGHT_ARC_FLOAT_NODES')=='1'
         height=side*(3 if local else 1)
         ids=(u*2)()
         fun(lib,'glGenTextures',None,[i,C.POINTER(u)])(2,ids)
@@ -626,6 +626,45 @@ void main(){
             raise RuntimeError('Atlas node framebuffer unavailable')
         self.matrix_uniforms=[]
         self.depth_uniforms=[]
+        self.tetra_uniforms=[]
+        rate_env=os.environ.get('NAC_FRAME_RATE100','2400') or '2400'
+        rate100=int(rate_env) if rate_env.isdecimal() else 2400
+        tetra_pref=os.environ.get('NAC_GPU_TETRA','auto').strip().lower()
+        self.tetra_auto=tetra_pref not in ('0','1','false','true','off','on')
+        if tetra_pref in ('1','true','on'):
+            self.base_use_tetra=1
+        elif tetra_pref in ('0','false','off'):
+            self.base_use_tetra=0
+        else:
+            # 1080p/2K <=30p and 4K23.976/24/25 use FP32 Tetrahedral; 4K29.97/30 stays single-fetch GL_LINEAR.
+            self.base_use_tetra=1 if (FRAME_W<3840 or rate100<=2550) else 0
+        self.active_use_tetra=self.base_use_tetra
+        self.tetra_budget_ms=(100000.0/max(rate100,2390))-2.5
+        self.tetra_slow_streak=0
+        self.tetra_budget_backoff=False
+        set_u1i=fun(lib,'glUniform1i',None,[i,i])
+        def set_tetra_gear(flag):
+            gear=1 if flag else 0
+            if gear==self.active_use_tetra:
+                return
+            self.active_use_tetra=gear
+            for prog_id,loc_id in self.tetra_uniforms:
+                self.program(prog_id)
+                set_u1i(loc_id,gear)
+            self.restore()
+        def note_frame_gpu_ms(gpu_ms,panel_open=False):
+            if not self.tetra_auto or self.base_use_tetra==0 or FRAME_W<3840:
+                return
+            if not panel_open and not self.tetra_budget_backoff:
+                if gpu_ms>self.tetra_budget_ms:
+                    self.tetra_slow_streak+=1
+                    if self.tetra_slow_streak>=4:
+                        self.tetra_budget_backoff=True
+                        set_tetra_gear(0)
+                else:
+                    self.tetra_slow_streak=0
+        self.set_tetra_gear=set_tetra_gear
+        self.note_frame_gpu_ms=note_frame_gpu_ms
         def compile_pass(body,vertex=None):
             src=f'#version 300 es\nprecision highp float; precision highp int; const int N={n}, T={tiles};\n'+body
             fs=shader(lib,GL_FRAGMENT_SHADER,src)
@@ -643,8 +682,13 @@ void main(){
                 depth_loc=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(prog,b'outputBitDepth')
                 if depth_loc>=0:
                     self.program(prog)
-                    fun(lib,'glUniform1i',None,[i,i])(depth_loc,self.output_bit_depth)
+                    set_u1i(depth_loc,self.output_bit_depth)
                     self.depth_uniforms.append((prog,depth_loc))
+            tetra_loc=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(prog,b'useTetra')
+            if tetra_loc>=0:
+                self.program(prog)
+                set_u1i(tetra_loc,self.active_use_tetra)
+                self.tetra_uniforms.append((prog,tetra_loc))
             return prog
         identity=compile_pass(('#define LOCAL_FACE\n' if local else '') + ATLAS_NODES)
         self.program(identity)
@@ -747,21 +791,26 @@ void main(){
             axes=os.environ.get('NIGHT_ARC_VOLUME_AXES','xyz')
             if axes not in ('xyz','zyx','yxz'): raise ValueError('Unknown LUT axis order')
             volume_program=compile_pass(volume_header+ATLAS_SHADER.replace(
-                '(pos+.5)/float(VOLUME_SIDE)',f'(pos.{axes}+.5)/float(VOLUME_SIDE)'))
+                'sampleVolume(pos)',f'sampleVolume(pos.{axes})'))
             if self.native_metadata is not None:
                 self.decode_source=self.make_unpack_compute(lib,fun,i,u)
                 self.bind_unpack_image=fun(lib,'glBindImageTexture',None,[u,u,i,C.c_ubyte,i,u,u])
                 self.dispatch_unpack=fun(lib,'glDispatchCompute',None,[u,u,u])
                 self.unpack_barrier=fun(lib,'glMemoryBarrier',None,[u])
-                # RGBA16F retains all ten source bits. Recover the integer
-                # codes and use the identical rounding in the baseline lookup.
+                cosited_default='1' if os.environ.get('NIGHT_ARC_PLAYBACK')=='1' else '0'
+                cosited=os.environ.get('NAC_CHROMA_COSITED',cosited_default)=='1'
+                # RGBA16F retains all ten source bits (plus 11-bit half-step odd chroma when cosited).
                 normalized_reader=PAIR_READER.replace('uniform highp usampler2D pairs;',
                     'uniform highp sampler2D normalizedSource;')
-                normalized_reader=normalized_reader[:normalized_reader.index('    uvec4 pair=')]+(
-                    '    vec3 v=round(texelFetch(normalizedSource,xy,0).rgb*1023.)/1023.;\n'
-                    +normalized_reader[normalized_reader.index('    return vec3'):])
+                if cosited:
+                    normalized_reader=normalized_reader[:normalized_reader.index('    uvec4 pair=')]+(
+                        '    return texelFetch(normalizedSource,xy,0).rgb;\n}\n')
+                else:
+                    normalized_reader=normalized_reader[:normalized_reader.index('    uvec4 pair=')]+(
+                        '    vec3 v=round(texelFetch(normalizedSource,xy,0).rgb*1023.)/1023.;\n'
+                        +normalized_reader[normalized_reader.index('    return vec3'):])
                 source_program=compile_pass(volume_header+ATLAS_SHADER.replace(PAIR_READER,normalized_reader).replace(
-                    '(pos+.5)/float(VOLUME_SIDE)',f'(pos.{axes}+.5)/float(VOLUME_SIDE)'))
+                    'sampleVolume(pos)',f'sampleVolume(pos.{axes})'))
                 self.program(source_program)
                 unit=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(source_program,b'volumeLut')
                 fun(lib,'glUniform1i',None,[i,i])(unit,1)
@@ -1378,7 +1427,24 @@ out vec4 c; void main(){
             reader=('highp uint logicalWord(highp vec4 texel){return packUnorm4x8(texel);}\n'
                     +reader[reader.index('highp uvec4 amly422Pair'):])
         layout='layout(local_size_x=16,local_size_y=8) in;\n'
-        body="""
+        cosited_default='1' if os.environ.get('NIGHT_ARC_PLAYBACK')=='1' else '0'
+        cosited=os.environ.get('NAC_CHROMA_COSITED',cosited_default)=='1'
+        if cosited:
+            body="""
+uniform highp sampler2D carrier;
+layout(rgba16f,binding=0) writeonly uniform highp image2D decoded;
+void main(){
+    ivec2 k=ivec2(gl_GlobalInvocationID.xy);
+    int maxPair=max(0,(textureSize(carrier,0).x*4)/5-1);
+    uvec4 c0=amly422Pair(carrier,k);
+    uvec4 c1=amly422Pair(carrier,ivec2(min(k.x+1,maxPair),k.y));
+    vec4 v0=vec4(c0)/1023.;
+    vec2 midChroma=vec2(c0.yw+c1.yw)*(0.5/1023.);
+    imageStore(decoded,ivec2(2*k.x,k.y),vec4(v0.x,v0.yw,1.));
+    imageStore(decoded,ivec2(2*k.x+1,k.y),vec4(v0.z,midChroma,1.));
+}"""
+        else:
+            body="""
 uniform highp sampler2D carrier;
 layout(rgba16f,binding=0) writeonly uniform highp image2D decoded;
 void storePair(ivec2 k,uvec4 code){
@@ -1386,7 +1452,7 @@ void storePair(ivec2 k,uvec4 code){
     imageStore(decoded,ivec2(2*k.x,k.y),vec4(v.xyw,1.));
     imageStore(decoded,ivec2(2*k.x+1,k.y),vec4(v.zyw,1.));
 }"""
-        body+="void main(){ivec2 k=ivec2(gl_GlobalInvocationID.xy); storePair(k,amly422Pair(carrier,k));}"
+            body+="void main(){ivec2 k=ivec2(gl_GlobalInvocationID.xy); storePair(k,amly422Pair(carrier,k));}"
         unpack_shader=shader(lib,0x91b9,"#version 310 es\nprecision highp float; precision highp int;\n"+reader+layout+body)
         program=fun(lib,'glCreateProgram',u,[])()
         fun(lib,'glAttachShader',None,[u,u])(program,unpack_shader)
@@ -1623,10 +1689,34 @@ uniform highp sampler2D atlas;
 #define VOLUME_SIDE N
 #endif
 uniform highp sampler3D volumeLut;
+uniform int useTetra;
 #ifdef PATCH
 uniform highp usampler3D cellIndex;
 uniform highp sampler3D fineLut;
 #endif
+vec3 sampleVolume(vec3 p) {
+    if (useTetra != 0) {
+        ivec3 base = clamp(ivec3(floor(p)), ivec3(0), ivec3(VOLUME_SIDE - 2));
+        vec3 f = clamp(p - vec3(base), 0.0, 1.0);
+        ivec3 s1, s2;
+        float f1, f2, f3;
+        if (f.x >= f.y) {
+            if (f.y >= f.z)      { s1=ivec3(1,0,0); s2=ivec3(1,1,0); f1=f.x; f2=f.y; f3=f.z; }
+            else if (f.x >= f.z) { s1=ivec3(1,0,0); s2=ivec3(1,0,1); f1=f.x; f2=f.z; f3=f.y; }
+            else                 { s1=ivec3(0,0,1); s2=ivec3(1,0,1); f1=f.z; f2=f.x; f3=f.y; }
+        } else {
+            if (f.x >= f.z)      { s1=ivec3(0,1,0); s2=ivec3(1,1,0); f1=f.y; f2=f.x; f3=f.z; }
+            else if (f.y >= f.z) { s1=ivec3(0,1,0); s2=ivec3(0,1,1); f1=f.y; f2=f.z; f3=f.x; }
+            else                 { s1=ivec3(0,0,1); s2=ivec3(0,1,1); f1=f.z; f2=f.y; f3=f.x; }
+        }
+        vec3 c0 = texelFetch(volumeLut, base, 0).rgb;
+        vec3 c1 = texelFetch(volumeLut, base + s1, 0).rgb;
+        vec3 c2 = texelFetch(volumeLut, base + s2, 0).rgb;
+        vec3 c3 = texelFetch(volumeLut, base + ivec3(1, 1, 1), 0).rgb;
+        return c0 + (c1 - c0) * f1 + (c2 - c1) * f2 + (c3 - c2) * f3;
+    }
+    return textureLod(volumeLut, (p + .5) / float(VOLUME_SIDE), 0.).rgb;
+}
 #endif
 #if defined(STORE_COLOR) || defined(FIND_COLOR)
 """ + CACHE_KEY + """
@@ -1742,7 +1832,7 @@ void main(){
     }
 #endif
 #endif
-    result=vec4(textureLod(volumeLut,(pos+.5)/float(VOLUME_SIDE),0.).rgb,1.);
+    result=vec4(sampleVolume(pos),1.);
 #ifdef STORE_COLOR
     entry=uvec4(key,floatBitsToUint(result.rgb));
 #endif
@@ -2037,6 +2127,8 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
                     mapping.map_pairs(4,0,3)
                     mapping.stage_mark('draw_return')
                     with completed_draw() as (_,map_signal,map_observed):
+                        if PLAYBACK and output and count>=4 and hasattr(mapping,'note_frame_gpu_ms'):
+                            mapping.note_frame_gpu_ms(((observed-submit)+(map_observed-map_start))/1e6)
                         map_timing = dict(map_start_ns=map_start,map_fence_ns=map_signal,
                                           map_observed_ns=map_observed)
                         if output:

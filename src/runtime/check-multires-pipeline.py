@@ -739,7 +739,7 @@ typedef struct { float m[3][3]; } pl_matrix3x3;
 typedef struct { pl_matrix3x3 mat; float c[3]; } pl_transform3x3;
 struct pl_color_adjustment { float gamma; };
 static const struct pl_color_adjustment pl_color_adjustment_neutral = { .gamma = 1.0f };
-struct pl_color_map_params { const void *tone_mapping_function; };
+struct pl_color_map_params { const void *tone_mapping_function; int lut_size; };
 static const struct pl_color_map_params pl_color_map_default_params = {0};
 struct pl_dither_params { int dummy; };
 static const struct pl_dither_params pl_dither_default_params = {0};

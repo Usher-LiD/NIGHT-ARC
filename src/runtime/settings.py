@@ -43,6 +43,8 @@ CALIBRATION_STEPS={
 }
 EDID_SWITCH="EDID 注入 DV（LLDV）"
 HDR_SWITCHES={"EDID 注入 HDR10":"hdr10","EDID 注入 HDR10+":"hdr10plus"}
+DEFAULT_MAPPING_SWITCH="默认处理模式"
+DEFAULT_MAPPING_OPTIONS=getattr(backend,"DEFAULT_MAPPING_OPTIONS",{"passthrough":"原生直通","mapped":"自动映射"})
 DEPTH_SWITCH="LLDV 映射输出位深"
 GAMUT_SWITCH="映射输出色域"
 BD_COMPAT_SWITCH="碟机 1080p HDR 兼容"
@@ -62,7 +64,9 @@ VPP_OUTPUT_RANGE_OPTIONS={"sdr":"SDR（投影标准）","hdr10_peak":"HDR10 限�
 VPP_HIGHLIGHT_COLOR_OPTIONS={"vivid":"鲜艳保色","natural":"电影自然","film":"胶片通透"}
 VPP_ADAPT_SPEED_OPTIONS={"normal":"标准","calm":"沉稳防闪烁","fast":"敏捷响应"}
 _STATUS_META_KEYS=frozenset({"engine","vpp_active","vpp_mode","hdcp","allm","vpp_genlock_status","sink_hdr10_pq"})
-VIDEO_SWITCHES={"映射开关":("逐帧映射","原生直通"),EDID_SWITCH:("开启","关闭"),
+VIDEO_SWITCHES={"映射开关":("逐帧映射","原生直通"),
+                DEFAULT_MAPPING_SWITCH:(DEFAULT_MAPPING_OPTIONS["mapped"],DEFAULT_MAPPING_OPTIONS["passthrough"]),
+                EDID_SWITCH:("开启","关闭"),
                 BD_COMPAT_SWITCH:("开启","关闭"),
                 SYNC_SWITCH:("开启","关闭"),
                 VPP_GENLOCK_SWITCH:("开启","关闭"),
@@ -185,6 +189,8 @@ def video_rows():
     ]
     try:
         screen=calibration_path()
+        def_map=calibration_value(screen,"default_mapping") or "passthrough"
+        rows.insert(1,(DEFAULT_MAPPING_SWITCH,DEFAULT_MAPPING_OPTIONS.get(def_map,DEFAULT_MAPPING_OPTIONS["passthrough"]),("default_mapping",screen)))
         curve_key=input_curve_key()
         values={curve_key:option_text(curve_key,calibration_value(screen,curve_key)),"gamma":mapping_style(screen)[1]}
         for key,label in VIDEO_OPTIONS:
@@ -210,6 +216,7 @@ def video_rows():
             gamut=calibration_value(screen,"sdr_gamut") or "auto"
             rows.append((GAMUT_SWITCH,SDR_GAMUT_OPTIONS.get(gamut,SDR_GAMUT_OPTIONS["auto"]),"sdr_gamut"))
     except (OSError,ValueError):
+        rows.insert(1,(DEFAULT_MAPPING_SWITCH,"等待EDID",None))
         labels=[label for _,label in VIDEO_OPTIONS]
         fallback=[(label,"等待EDID",None) for label in labels]
         if vpp_active:
@@ -641,9 +648,10 @@ class Settings:
                         self.locale=act[1]
                         self.message=""
                     except OSError as exc: self.message=str(exc)
-                elif isinstance(act,tuple) and act[0]=="lldv_depth":
+                elif isinstance(act,tuple) and act[0] in ("lldv_depth","default_mapping"):
                     if self.switch_choice and self.switch_choice!=val:
-                        choice=next(k for k,v in LLDV_DEPTH_OPTIONS.items() if v==self.switch_choice)
+                        opt_map=LLDV_DEPTH_OPTIONS if act[0]=="lldv_depth" else DEFAULT_MAPPING_OPTIONS
+                        choice=next(k for k,v in opt_map.items() if v==self.switch_choice)
                         self.start(functools.partial(save_calibration,act[1],act[0],choice))
                     self.switch_choice=None
                 elif isinstance(act,tuple): self.detail=act; self.index=0

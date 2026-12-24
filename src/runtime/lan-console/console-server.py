@@ -37,6 +37,7 @@ ASSETS = {"/": ("console-live.html", "text/html"), "/console.css": ("console.css
           "/console-curves.js": ("console-curves.js", "text/javascript"),
           "/console-live.js": ("console-live.js", "text/javascript")}
 VPP_LOW_LATENCY_OPTIONS = {"auto": "自动（81³ 优先）", "auto_allm": "自动（含 ALLM 游戏联动）", "force": "强制开启"}
+DEFAULT_MAPPING_OPTIONS = {"passthrough": "原生直通", "mapped": "自动映射"}
 VPP_OUTPUT_RANGE_OPTIONS = {"sdr": "SDR（投影标准）", "hdr10_peak": "HDR10 限峰（电视高亮）"}
 VPP_HIGHLIGHT_COLOR_OPTIONS = {"vivid": "鲜艳保色", "natural": "电影自然", "film": "胶片通透"}
 VPP_ADAPT_SPEED_OPTIONS = {"normal": "标准", "calm": "沉稳防闪烁", "fast": "敏捷响应"}
@@ -303,7 +304,10 @@ def snapshot():
     vpp_highlight_color=raw_hl if raw_hl in VPP_HIGHLIGHT_COLOR_OPTIONS else "natural"
     raw_adapt=values.get("vpp_adapt_speed") if isinstance(values.get("vpp_adapt_speed"),str) else ""
     vpp_adapt_speed=raw_adapt if raw_adapt in VPP_ADAPT_SPEED_OPTIONS else "normal"
+    raw_def_map=values.get("default_mapping") if isinstance(values.get("default_mapping"),str) else ""
+    values["default_mapping"]=raw_def_map if raw_def_map in DEFAULT_MAPPING_OPTIONS else "passthrough"
     options_payload=dict(OPTIONS)
+    options_payload.setdefault("default_mapping",DEFAULT_MAPPING_OPTIONS)
     options_payload.setdefault("vpp_low_latency_mode",VPP_LOW_LATENCY_OPTIONS)
     for key,mapping in VPP_SCREEN_OPTIONS.items():
         options_payload.setdefault(key,mapping)
@@ -615,6 +619,7 @@ if __name__=="__main__":
     resources=ui_status.ResourceUsage(interval=1)
     resources.sample()
     OPTIONS=dict(settings.CALIBRATION_STEPS)
+    OPTIONS["default_mapping"]=getattr(backend,"DEFAULT_MAPPING_OPTIONS",DEFAULT_MAPPING_OPTIONS)
     if hasattr(backend,"LLDV_DEPTH_OPTIONS"):
         OPTIONS["lldv_depth"]=backend.LLDV_DEPTH_OPTIONS
     if hasattr(backend,"SDR_GAMUT_OPTIONS"):

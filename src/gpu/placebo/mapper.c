@@ -126,6 +126,7 @@ struct mapper *night_arc_create(pl_voidfunc_t (*resolve)(const char *),
     if (!m->src.planes[0].texture || !m->dst.planes[0].texture) goto fail;
     m->params = pl_render_fast_params;
     m->color_map = pl_color_map_default_params;
+    m->color_map.lut_size = 1024;
     m->params.color_map_params = &m->color_map;
     m->params.peak_detect_params = NULL;
     if (!nac_set_output_bit_depth(m, 10)) goto fail;

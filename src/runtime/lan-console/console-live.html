@@ -17,6 +17,7 @@
 <details><summary>现场诊断</summary><p id="recorderState" role="status"></p><div class="row"><label for="incidentNote">现象（可选）</label><input id="incidentNote" type="text" maxlength="160"></div>
 <div class="actions"><button id="incidentMark">标记刚才的问题</button><button id="diagnosticDownload">下载诊断日志</button></div><p id="incidentReceipt" role="status"></p></details></section>
 <section id="picture" hidden><div class="grid"><div class="panel"><h2>映射</h2><div class="row"><span>处理模式</span><div class="switch"><button id="bypass">原生直通</button><button id="map">逐帧映射</button></div></div><p class="hint" id="mapHint"></p>
+<div class="row"><div><label for="default_mapping">默认处理模式</label><small>入片自动套用（按显示设备记忆）</small></div><select id="default_mapping" disabled><option value="passthrough">原生直通</option><option value="mapped">自动映射</option></select></div>
 <div class="row"><label for="vppLowLatency">VPP 低延迟模式</label><select id="vppLowLatency"><option value="auto">自动（81³ 优先）</option><option value="auto_allm">自动（含 ALLM 游戏联动）</option><option value="force">强制开启</option></select></div><p class="hint" id="vppModeHint"></p>
 <div class="row"><label for="curve">映射曲线</label><select id="curve" aria-describedby="curveHelp"></select></div><p class="hint" id="curveHelp" aria-live="polite"></p>
 <div class="row"><label for="gamma">Gamma 修正</label><select id="gamma"></select></div>

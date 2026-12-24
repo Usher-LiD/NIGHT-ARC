@@ -223,7 +223,7 @@ for width,height in ((1920,1080),(3840,2160)):
                 screen=Path(scratch)/'screen'
                 with patch.object(settings,'mapping_available',return_value=True), patch.object(backend,'mapping_available',return_value=True), patch.object(settings,'calibration_path',return_value=screen), patch.object(backend,'calibration_path',return_value=screen), patch.object(backend,'MAPPING_REQUEST',Path(scratch)/'map'), patch.object(settings,'display_route',return_value='原生直通'), patch.object(settings,'vpp_engine_active_value',return_value=False), patch.object(backend,'vpp_engine_active',return_value=False), patch.object(backend,'input_hdr_text',return_value='HDR10+（PQ）') as hdr:
                     ui.reload()
-                    assert [row[0] for row in ui.rows]==['映射开关',settings.VPP_LOW_LATENCY_SWITCH,'映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.BD_COMPAT_SWITCH,settings.SYNC_SWITCH]
+                    assert [row[0] for row in ui.rows]==['映射开关',settings.DEFAULT_MAPPING_SWITCH,settings.VPP_LOW_LATENCY_SWITCH,'映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.BD_COMPAT_SWITCH,settings.SYNC_SWITCH]
                     with patch.object(backend,"CONFIG_DIR",Path(scratch)/"cec-settings"):
                         ui.key(108)
                         while ui.rows[ui.index][0]!=settings.BD_COMPAT_SWITCH: ui.key(108)
@@ -379,7 +379,22 @@ for width,height in ((1920,1080),(3840,2160)):
                     ui.key(352)
                     assert ui.in_list and ui.index==0
                     ui.key(108)
-                    assert ui.index==1 and ui.rows[ui.index][0]==settings.VPP_LOW_LATENCY_SWITCH
+                    assert ui.index==1 and ui.rows[ui.index][0]==settings.DEFAULT_MAPPING_SWITCH and ui.rows[ui.index][1]=="原生直通"
+                    ui.key(105)
+                    ui.key(352)
+                    ui.work.result()
+                    ui.work=None
+                    ui.reload()
+                    assert ui.rows[ui.index][1]=="自动映射" and (screen/"default_mapping").read_text().strip()=="mapped"
+                    ui.key(106)
+                    ui.key(352)
+                    ui.work.result()
+                    ui.work=None
+                    ui.message="操作完成"
+                    ui.reload()
+                    assert ui.rows[ui.index][1]=="原生直通" and (screen/"default_mapping").read_text().strip()=="passthrough"
+                    ui.key(108)
+                    assert ui.index==2 and ui.rows[ui.index][0]==settings.VPP_LOW_LATENCY_SWITCH
                     for loc in ("zh-CN","en"):
                         ui.locale=loc
                         for vmode in ("auto","auto_allm","force"):
@@ -394,9 +409,9 @@ for width,height in ((1920,1080),(3840,2160)):
                     ui.locale="zh-CN"
                     ui.draw()
                     ui.key(108)
-                    assert ui.index==2 and ui.rows[ui.index][0]=="映射曲线"
+                    assert ui.index==3 and ui.rows[ui.index][0]=="映射曲线"
                     ui.key(103)
-                    assert ui.index==1
+                    assert ui.index==2
                     for key,setting in [('hdr10plus_choice','bt2390'),('gamma','1.10'),('peak','48'),('black','0.005')]:
                         ui.key(108)
                         ui.key(352)

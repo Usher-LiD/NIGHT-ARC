@@ -180,6 +180,28 @@ static int nac_vpp_lldv_dtm_cfg(void)
     fclose(fp);
     return (en && ll) ? 1 : 0;
 }
+static void nac_clear_manual_passthrough_override(void)
+{
+    const char *mp = getenv("NAC_MANUAL_PASSTHROUGH_PATH");
+    unlink(mp && *mp ? mp : "/run/night-arc/manual-passthrough-override");
+}
+static int nac_vpp_default_mapping_enabled(void)
+{
+    const char *mp = getenv("NAC_MANUAL_PASSTHROUGH_PATH");
+    if (access(mp && *mp ? mp : "/run/night-arc/manual-passthrough-override", F_OK) == 0)
+        return 0;
+    const char *p = getenv("NAC_VPP_POLICY_PATH");
+    FILE *fp = fopen(p && *p ? p : "/run/night-arc/vpp-policy.env", "r");
+    if (!fp) return 0;
+    char line[128];
+    int def_map = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (!strncmp(line, "DEFAULT_MAPPING=1", 17)) def_map = 1;
+        else if (!strncmp(line, "DEFAULT_MAPPING=0", 17)) def_map = 0;
+    }
+    fclose(fp);
+    return def_map;
+}
 static void nac_vpp_reset_mapping_if_unpreserved(void)
 {
     const char *pp = getenv("NAC_PRESERVE_MAPPING_PATH");
@@ -195,6 +217,29 @@ static void nac_vpp_reset_mapping_if_unpreserved(void)
     FILE *fp = fopen(cp && *cp ? cp : "/sys/class/amvecm/nac_vpp_cfg", "w");
     if (fp) {
         fputs("enable=0 lldv_dtm=0\\n", fp);
+        fclose(fp);
+    }
+}
+static void nac_vpp_arm_default_mapping_if_needed(int is_hdr, int is_ll, int is_tv_led)
+{
+    if (is_tv_led || (!is_hdr && !is_ll)) {
+        nac_vpp_reset_mapping_if_unpreserved();
+        return;
+    }
+    const char *pp = getenv("NAC_PRESERVE_MAPPING_PATH");
+    int preserved = access(pp && *pp ? pp : "/run/nac-preserve-mapping.until", F_OK) == 0;
+    if (!preserved && !nac_vpp_default_mapping_enabled()) {
+        nac_vpp_reset_mapping_if_unpreserved();
+        return;
+    }
+    const char *rp = getenv("NAC_MAPPING_REQ_PATH");
+    const char *req_file = (rp && *rp) ? rp : "/run/night-arc-mapping-request";
+    int fd = open(req_file, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0) close(fd);
+    const char *cp = getenv("NAC_VPP_CFG_PATH");
+    FILE *fp = fopen(cp && *cp ? cp : "/sys/class/amvecm/nac_vpp_cfg", "w");
+    if (fp) {
+        fprintf(fp, "enable=1 lldv_dtm=%d\\n", is_ll ? 1 : 0);
         fclose(fp);
     }
 }
@@ -275,21 +320,35 @@ replace(follow, anchor, '''    if (select_film_owner(&r)) { film_entry=true; ret
 ''' + anchor)
 anchor = "        double rearm_begin=v13d1_now_sec();"
 replace(follow, anchor, '''        unsetenv("NIGHT_ARC_SKIP_INITIAL_FILM");
-        if(appliance && !capture_current && !nac_internal_rearm &&
+        int was_internal_rearm = nac_internal_rearm;
+        nac_internal_rearm = 0;
+        if(act==V13B_SWITCH_CONFIRMED && live && select_film_owner(&sample)){
+            if(appliance && !capture_current){
+                if(!was_internal_rearm) nac_clear_hdcp_latch();
+                nac_vpp_reset_mapping_if_unpreserved();
+            }
+            film_entry=true; goto done;
+        }
+        if(appliance && !capture_current && !was_internal_rearm &&
            (act==V13B_LOSS_CONFIRMED || act==V13B_SWITCH_CONFIRMED)){
             nac_clear_hdcp_latch();
-            nac_vpp_reset_mapping_if_unpreserved();
-            sess_had_hdr=0; sdr_exit_cnt=0;
-        }
-        nac_internal_rearm=0;
-        if(act==V13B_SWITCH_CONFIRMED && live && select_film_owner(&sample)){
-            film_entry=true; goto done;
+            if(act==V13B_SWITCH_CONFIRMED && live){
+                int np=v13c1_profile(&sample);
+                int nll=v13d1_rx_is_lldv();
+                int ntv=tv_led_wanted(&sample) ? 1 : 0;
+                int nhdr=(nll || np==2 || np==4 || np==5) ? 1 : 0;
+                if(!nhdr && !ntv && (np==1 || np==3)) nac_clear_manual_passthrough_override();
+                nac_vpp_arm_default_mapping_if_needed(nhdr, nll, ntv);
+            }else{
+                nac_vpp_reset_mapping_if_unpreserved();
+            }
+            sess_had_hdr=0; sdr_exit_cnt=0; hdr_enter_cnt=0;
         }
 ''' + anchor)
 anchor = "if(v13c1_start(&session,1,expected_next_profile)==0){ready=1;break;}"
 replace(follow, anchor, anchor + "\n            if(film_entry)goto done;")
 replace(follow, "if(v13c1_start(&session,1,expected_next_profile)==0){ready=1;break;}",
-        "if(v13c1_start(&session,1,expected_next_profile)==0){sess_rx_lldv=v13d1_rx_is_lldv();sess_rx_cs=session.baseline.rx_cs;sess_lldv_dtm=nac_vpp_lldv_dtm_cfg();nac_hdcp_read_diag(&d_ha,&sess_hdcp_sts,&d_al);(void)nac_pick_tx_color(&session.target,&sess_tx_cs,&sess_tx_depth);prev_vpp_block=nac_vpp_blocks_film_owner()?1:0;lldv_rearm_cnt=lldv_enter_cnt=lldv_exit_cnt=hdcp_rearm_cnt=tx_color_cnt=sdr_exit_cnt=rx_cs_cnt=0;{int bp=v13c1_profile(&session.baseline);sess_had_hdr=(sess_rx_lldv||bp==2||bp==4||bp==5)?1:0;}ready=1;break;}")
+        "if(v13c1_start(&session,1,expected_next_profile)==0){sess_rx_lldv=v13d1_rx_is_lldv();sess_rx_cs=session.baseline.rx_cs;sess_lldv_dtm=nac_vpp_lldv_dtm_cfg();nac_hdcp_read_diag(&d_ha,&sess_hdcp_sts,&d_al);(void)nac_pick_tx_color(&session.target,&sess_tx_cs,&sess_tx_depth);prev_vpp_block=nac_vpp_blocks_film_owner()?1:0;lldv_rearm_cnt=lldv_enter_cnt=lldv_exit_cnt=hdcp_rearm_cnt=tx_color_cnt=sdr_exit_cnt=hdr_enter_cnt=rx_cs_cnt=0;{int bp=v13c1_profile(&session.baseline);sess_had_hdr=(sess_rx_lldv||bp==2||bp==4||bp==5)?1:0;}ready=1;break;}")
 replace(
     follow,
     'int allow_sdr=((profile==2 || profile==4) && sdr_sink && !strcmp(sdr_sink,"1")) || lldv;',
@@ -304,7 +363,7 @@ replace(follow, anchor, "    unsigned film_samples=0;\n" + anchor)
 # hardware switches its output EOTF without reopening VDIN in that case.
 # Qualify unmuting against consecutive samples of the live native profile.
 anchor = "    unsigned film_samples=0;"
-replace(follow, anchor, "    int recovery_profile=0;\n    int sess_rx_lldv=v13d1_rx_is_lldv();\n    int sess_rx_cs=session.baseline.rx_cs, rx_cs_cnt=0;\n    int sess_lldv_dtm=nac_vpp_lldv_dtm_cfg(), lldv_rearm_cnt=0, lldv_enter_cnt=0, lldv_exit_cnt=0;\n    int sess_tx_cs=-1, sess_tx_depth=-1, tx_color_cnt=0;\n    int d_ha=0, sess_hdcp_sts=0, d_al=0, hdcp_rearm_cnt=0;\n    int prev_vpp_block=nac_vpp_blocks_film_owner()?1:0;\n    int nac_internal_rearm=0, sdr_exit_cnt=0;\n    int sess_had_hdr=(sess_rx_lldv || initial_profile==2 || initial_profile==4 || initial_profile==5) ? 1 : 0;\n    (void)nac_pick_tx_color(&session.target,&sess_tx_cs,&sess_tx_depth);\n    nac_hdcp_read_diag(&d_ha,&sess_hdcp_sts,&d_al);\n" + anchor)
+replace(follow, anchor, "    int recovery_profile=0;\n    int sess_rx_lldv=v13d1_rx_is_lldv();\n    int sess_rx_cs=session.baseline.rx_cs, rx_cs_cnt=0;\n    int sess_lldv_dtm=nac_vpp_lldv_dtm_cfg(), lldv_rearm_cnt=0, lldv_enter_cnt=0, lldv_exit_cnt=0;\n    int sess_tx_cs=-1, sess_tx_depth=-1, tx_color_cnt=0;\n    int d_ha=0, sess_hdcp_sts=0, d_al=0, hdcp_rearm_cnt=0;\n    int prev_vpp_block=nac_vpp_blocks_film_owner()?1:0;\n    int nac_internal_rearm=0, sdr_exit_cnt=0, hdr_enter_cnt=0;\n    int sess_had_hdr=(sess_rx_lldv || initial_profile==2 || initial_profile==4 || initial_profile==5) ? 1 : 0;\n    (void)nac_pick_tx_color(&session.target,&sess_tx_cs,&sess_tx_depth);\n    nac_hdcp_read_diag(&d_ha,&sess_hdcp_sts,&d_al);\n" + anchor)
 anchor = "            if(mute_owned && prev_candidate){recovered=0;}"
 replace(follow, anchor, '''            int profile=v13c1_profile(&session.baseline);
             if(appliance && !capture_current)profile=v13c1_profile(&sample);
@@ -328,22 +387,27 @@ replace(follow, anchor, anchor + '''
             int cur_prof=v13c1_profile(&sample);
             nac_hdcp_read_diag(&ha,&now_hs,&al);
             if(!sess_rx_lldv && is_ll){
-                lldv_exit_cnt=0; lldv_rearm_cnt=0;
+                lldv_exit_cnt=0; lldv_rearm_cnt=0; hdr_enter_cnt=0;
                 if(++lldv_enter_cnt>=3){
-                    nac_vpp_reset_mapping_if_unpreserved();
+                    if(!select_film_owner(&sample)){
+                        nac_vpp_arm_default_mapping_if_needed(1, 1, tv_led_wanted(&sample) ? 1 : 0);
+                    }else{
+                        nac_vpp_reset_mapping_if_unpreserved();
+                    }
                     lldv_enter_cnt=0; nac_internal_rearm=1;
                     act=V13B_SWITCH_CONFIRMED; expected_next_profile=cur_prof;
                 }
             }else if(sess_rx_lldv && !is_ll){
-                lldv_enter_cnt=0; lldv_rearm_cnt=0;
+                lldv_enter_cnt=0; lldv_rearm_cnt=0; hdr_enter_cnt=0;
                 if(++lldv_exit_cnt>=6){
+                    nac_clear_manual_passthrough_override();
                     nac_vpp_reset_mapping_if_unpreserved();
                     lldv_exit_cnt=0; sess_had_hdr=0; sdr_exit_cnt=0; sess_lldv_dtm=0;
                     nac_internal_rearm=1;
                     act=V13B_SWITCH_CONFIRMED; expected_next_profile=cur_prof;
                 }
             }else if(sess_rx_lldv && is_ll){
-                lldv_enter_cnt=0; lldv_exit_cnt=0; sess_had_hdr=1; sdr_exit_cnt=0;
+                lldv_enter_cnt=0; lldv_exit_cnt=0; hdr_enter_cnt=0; sess_had_hdr=1; sdr_exit_cnt=0;
                 if(now_ll!=sess_lldv_dtm){
                     if(++lldv_rearm_cnt>=2){
                         lldv_rearm_cnt=0; nac_internal_rearm=1;
@@ -353,13 +417,23 @@ replace(follow, anchor, anchor + '''
             }else{
                 lldv_enter_cnt=0; lldv_exit_cnt=0; lldv_rearm_cnt=0;
                 if(cur_prof==2 || cur_prof==4 || cur_prof==5){
-                    sess_had_hdr=1; sdr_exit_cnt=0;
+                    sdr_exit_cnt=0;
+                    if(!sess_had_hdr){
+                        if(++hdr_enter_cnt>=2){
+                            sess_had_hdr=1; hdr_enter_cnt=0;
+                            if(!tv_led_wanted(&sample) && !select_film_owner(&sample)){
+                                nac_vpp_arm_default_mapping_if_needed(1, 0, 0);
+                            }
+                        }
+                    }else hdr_enter_cnt=0;
                 }else if(sess_had_hdr && (cur_prof==1 || cur_prof==3)){
+                    hdr_enter_cnt=0;
                     if(++sdr_exit_cnt>=6){
+                        nac_clear_manual_passthrough_override();
                         nac_vpp_reset_mapping_if_unpreserved();
                         sess_had_hdr=0; sdr_exit_cnt=0; sess_lldv_dtm=0;
                     }
-                }
+                }else hdr_enter_cnt=0;
             }
             if(now_hs) sess_hdcp_sts=1;
             hdcp_rearm_cnt=0;
@@ -413,7 +487,7 @@ replace(main, "tmp.interlace=-1;", "tmp.interlace=-1; tmp.rx_cs=-1;")
 anchor = 'if (!strcmp(s,"Color Space: 1-YUV422")) tmp.rx_yuv422=1;'
 replace(main, anchor, anchor+'\n            if (!strcmp(s,"Color Space: 1-YUV422") || !strcmp(s,"Color Space: YUV422")) tmp.rx_cs=1;\n            if (!strcmp(s,"Color Space: 0-RGB") || !strcmp(s,"Color Space: RGB")) { tmp.rx_rgb=1; tmp.rx_cs=0; }\n            if (!strcmp(s,"Color Space: 2-YUV444") || !strcmp(s,"Color Space: YUV444")) tmp.rx_cs=2;\n            if (!strcmp(s,"Color Space: 3-YUV420") || !strcmp(s,"Color Space: YUV420")) tmp.rx_cs=3;')
 anchor = "static int v13d1_tx_ready("
-replace(follow, anchor, '#include "tv-led.inc"\nstatic struct tv_led_session tv_led;\nstatic void nac_vpp_read_policy(int *, int *, int *);\nstatic int nac_hdr_policy_forced_sdr(void);\n'+anchor)
+replace(follow, anchor, '#include "tv-led.inc"\nstatic struct tv_led_session tv_led;\nstatic bool tv_led_wanted(const rx_info *);\nstatic void nac_vpp_read_policy(int *, int *, int *);\nstatic int nac_hdr_policy_forced_sdr(void);\n'+anchor)
 anchor = "    return mode && ((have_eotf && have_color)"
 replace(follow, anchor, "    if (tv_led.active) return mode && tv_led_wire_ready();\n" + anchor)
 anchor = "    if(nac_apply_tx_color(s->dfd,HDMI_CONN,&target))return -1;"

@@ -173,6 +173,28 @@ static int nac_vpp_lldv_dtm_cfg(void)
     fclose(fp);
     return (en && ll) ? 1 : 0;
 }
+static void nac_clear_manual_passthrough_override(void)
+{
+    const char *mp = getenv("NAC_MANUAL_PASSTHROUGH_PATH");
+    unlink(mp && *mp ? mp : "/run/night-arc/manual-passthrough-override");
+}
+static int nac_vpp_default_mapping_enabled(void)
+{
+    const char *mp = getenv("NAC_MANUAL_PASSTHROUGH_PATH");
+    if (access(mp && *mp ? mp : "/run/night-arc/manual-passthrough-override", F_OK) == 0)
+        return 0;
+    const char *p = getenv("NAC_VPP_POLICY_PATH");
+    FILE *fp = fopen(p && *p ? p : "/run/night-arc/vpp-policy.env", "r");
+    if (!fp) return 0;
+    char line[128];
+    int def_map = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        if (!strncmp(line, "DEFAULT_MAPPING=1", 17)) def_map = 1;
+        else if (!strncmp(line, "DEFAULT_MAPPING=0", 17)) def_map = 0;
+    }
+    fclose(fp);
+    return def_map;
+}
 static void nac_vpp_reset_mapping_if_unpreserved(void)
 {
     const char *pp = getenv("NAC_PRESERVE_MAPPING_PATH");
@@ -188,6 +210,29 @@ static void nac_vpp_reset_mapping_if_unpreserved(void)
     FILE *fp = fopen(cp && *cp ? cp : "/sys/class/amvecm/nac_vpp_cfg", "w");
     if (fp) {
         fputs("enable=0 lldv_dtm=0\\n", fp);
+        fclose(fp);
+    }
+}
+static void nac_vpp_arm_default_mapping_if_needed(int is_hdr, int is_ll)
+{
+    if (!is_hdr && !is_ll) {
+        nac_vpp_reset_mapping_if_unpreserved();
+        return;
+    }
+    const char *pp = getenv("NAC_PRESERVE_MAPPING_PATH");
+    int preserved = access(pp && *pp ? pp : "/run/nac-preserve-mapping.until", F_OK) == 0;
+    if (!preserved && !nac_vpp_default_mapping_enabled()) {
+        nac_vpp_reset_mapping_if_unpreserved();
+        return;
+    }
+    const char *rp = getenv("NAC_MAPPING_REQ_PATH");
+    const char *req_file = (rp && *rp) ? rp : "/run/night-arc-mapping-request";
+    int fd = open(req_file, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0) close(fd);
+    const char *cp = getenv("NAC_VPP_CFG_PATH");
+    FILE *fp = fopen(cp && *cp ? cp : "/sys/class/amvecm/nac_vpp_cfg", "w");
+    if (fp) {
+        fprintf(fp, "enable=1 lldv_dtm=%d\\n", is_ll ? 1 : 0);
         fclose(fp);
     }
 }
@@ -228,14 +273,24 @@ replace(follow, anchor, '''    if (select_film_owner(&r)) { film_entry=true; ret
 ''' + anchor)
 anchor = "        double rearm_begin=v13d1_now_sec();"
 replace(follow, anchor, '''        unsetenv("NIGHT_ARC_SKIP_INITIAL_FILM");
-        if(appliance && !capture_current && !nac_internal_rearm &&
-           (act==V13B_LOSS_CONFIRMED || act==V13B_SWITCH_CONFIRMED)){
-            nac_vpp_reset_mapping_if_unpreserved();
-            sess_had_hdr=0; sdr_exit_cnt=0;
-        }
+        int was_internal_rearm = nac_internal_rearm;
         nac_internal_rearm=0;
         if(act==V13B_SWITCH_CONFIRMED && live && select_film_owner(&sample)){
+            if(appliance && !capture_current) nac_vpp_reset_mapping_if_unpreserved();
             film_entry=true; goto done;
+        }
+        if(appliance && !capture_current && !was_internal_rearm &&
+           (act==V13B_LOSS_CONFIRMED || act==V13B_SWITCH_CONFIRMED)){
+            if(act==V13B_SWITCH_CONFIRMED && live){
+                int np=v13c1_profile(&sample);
+                int nll=v13d1_rx_is_lldv();
+                int nhdr=(nll || np==2 || np==4 || np==5) ? 1 : 0;
+                if(!nhdr && (np==1 || np==3)) nac_clear_manual_passthrough_override();
+                nac_vpp_arm_default_mapping_if_needed(nhdr, nll);
+            }else{
+                nac_vpp_reset_mapping_if_unpreserved();
+            }
+            sess_had_hdr=0; sdr_exit_cnt=0;
         }
 ''' + anchor)
 anchor = "if(v13c1_start(&session,1,expected_next_profile)==0){ready=1;break;}"
@@ -333,13 +388,18 @@ replace(follow, anchor, anchor + '''
             if(!sess_rx_lldv && is_ll){
                 lldv_exit_cnt=0; lldv_rearm_cnt=0;
                 if(++lldv_enter_cnt>=3){
-                    nac_vpp_reset_mapping_if_unpreserved();
+                    if(!select_film_owner(&sample)){
+                        nac_vpp_arm_default_mapping_if_needed(1, 1);
+                    }else{
+                        nac_vpp_reset_mapping_if_unpreserved();
+                    }
                     lldv_enter_cnt=0; nac_internal_rearm=1;
                     act=V13B_SWITCH_CONFIRMED; expected_next_profile=cur_prof;
                 }
             }else if(sess_rx_lldv && !is_ll){
                 lldv_enter_cnt=0; lldv_rearm_cnt=0;
                 if(++lldv_exit_cnt>=6){
+                    nac_clear_manual_passthrough_override();
                     nac_vpp_reset_mapping_if_unpreserved();
                     lldv_exit_cnt=0; sess_had_hdr=0; sdr_exit_cnt=0; sess_lldv_dtm=0;
                     nac_internal_rearm=1;

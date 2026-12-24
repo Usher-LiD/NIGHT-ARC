@@ -18,12 +18,14 @@ VPP_LOW_LATENCY_MODES = ("auto", "auto_allm", "force")
 VPP_OUTPUT_RANGES = {"sdr": "SDR（投影标准）", "hdr10_peak": "HDR10 限峰（电视高亮）"}
 VPP_HIGHLIGHT_COLORS = {"vivid": "鲜艳保色", "natural": "电影自然", "film": "胶片通透"}
 VPP_ADAPT_SPEEDS = {"normal": "标准", "calm": "沉稳防闪烁", "fast": "敏捷响应"}
+DEFAULT_MAPPING_OPTIONS = {"passthrough": "原生直通", "mapped": "自动映射"}
 VPP_POLICY_ENV = Path("/run/night-arc/vpp-policy.env")
 VPP_SYSFS_CFG = Path("/sys/class/amvecm/nac_vpp_cfg")
 VPP_SYSFS_STATUS = Path("/sys/class/amvecm/nac_vpp_status")
 HDCP_DIAG_SYSFS = Path("/sys/class/hdmirx/hdmirx0/nac_hdcp_diag")
 HDCP_SESSION_LATCH = Path("/run/night-arc/hdcp-session-latched")
 GPU_FALLBACK_VPP_LATCH = Path("/run/night-arc/gpu-fallback-vpp")
+MANUAL_PASSTHROUGH_OVERRIDE = Path("/run/night-arc/manual-passthrough-override")
 
 
 def _safe_unlink(path):
@@ -176,6 +178,44 @@ def clear_preserved_mapping():
     _safe_unlink(PRESERVE_MAPPING_UNTIL)
 
 
+def manual_passthrough_overridden():
+    return MANUAL_PASSTHROUGH_OVERRIDE.is_file()
+
+
+def latch_manual_passthrough_override():
+    try:
+        _atomic_write_text(MANUAL_PASSTHROUGH_OVERRIDE, f"{time.monotonic():.3f}\n")
+    except OSError:
+        pass
+
+
+def clear_manual_passthrough_override():
+    _safe_unlink(MANUAL_PASSTHROUGH_OVERRIDE)
+
+
+def default_mapping_mode(screen=None, edid=None):
+    try:
+        if screen is None:
+            if edid is None:
+                edid = downstream_edid()
+            if isinstance(edid, (bytes, bytearray, memoryview)):
+                screen = CONFIG_DIR / "screens" / hashlib.sha256(bytes(edid)).hexdigest()
+            else:
+                screen = calibration_path()
+        val = _read_setting(screen, "default_mapping")
+        return val if val in DEFAULT_MAPPING_OPTIONS else "passthrough"
+    except (OSError, ValueError):
+        return "passthrough"
+
+
+def should_auto_enable_mapping(rx=None, *, screen=None, edid=None):
+    if manual_passthrough_overridden():
+        return False
+    if default_mapping_mode(screen=screen, edid=edid) != "mapped":
+        return False
+    return active_mapping_engine(rx) in ("gpu", "vpp")
+
+
 def consume_preserved_mapping():
     try:
         deadline = float(PRESERVE_MAPPING_UNTIL.read_text().strip())
@@ -234,6 +274,7 @@ def mapping_requested():
 
 def set_mapping_requested(enabled):
     if enabled:
+        clear_manual_passthrough_override()
         if mapping_available():
             if _in_gpu_film_session():
                 if MAPPING_REQUEST.is_file():
@@ -267,6 +308,9 @@ def set_mapping_requested(enabled):
             return True
         return False
     else:
+        clear_preserved_mapping()
+        if default_mapping_mode() == "mapped" and active_mapping_engine() in ("gpu", "vpp"):
+            latch_manual_passthrough_override()
         _safe_unlink(MAPPING_REQUEST)
         if not _in_gpu_film_session() and not _in_unhosted_select_film():
             sync_vpp_hardware()
@@ -628,6 +672,9 @@ def calibration_value(screen,key):
         if key in ("curve_choice","hdr10plus_choice"): return choice
         if key in ("curve","ordinary_curve"): return manual
         return "source" if choice=="source" else "manual"
+    if key=="default_mapping":
+        val=_read_setting(screen,key)
+        return val if val in DEFAULT_MAPPING_OPTIONS else "passthrough"
     if key=="vpp_output_range":
         val=_read_setting(screen,key)
         return val if val in VPP_OUTPUT_RANGES else "sdr"
@@ -710,7 +757,9 @@ def lldv_output_depth(sink=None, width=None, height=None, hz=None, *, output_wid
 
 def save_calibration(screen,key,value):
     if screen!=calibration_path(): raise ValueError("末端已更换，请重新进入标定页")
-    if key=="lldv_depth":
+    if key=="default_mapping":
+        if value not in DEFAULT_MAPPING_OPTIONS: raise ValueError("无效的默认处理模式")
+    elif key=="lldv_depth":
         if value not in LLDV_DEPTH_OPTIONS: raise ValueError("无效的输出位深")
     elif key=="sdr_gamut":
         if value not in SDR_GAMUT_OPTIONS: raise ValueError("无效的映射输出色域")
@@ -759,6 +808,11 @@ def save_calibration(screen,key,value):
         raise ValueError("未知画面设置")
     screen.mkdir(parents=True,exist_ok=True)
     _write_setting(screen,key,value)
+    if key=="default_mapping":
+        clear_manual_passthrough_override()
+        if value=="mapped" and not mapping_requested() and mapping_available() and active_mapping_engine() in ("gpu","vpp"):
+            set_mapping_requested(True)
+            return
     sync_vpp_hardware(screen)
 
 def _write_setting(screen,key,value):
@@ -1191,7 +1245,7 @@ def _load_vpp_blob_builder():
     return None
 
 
-def sync_vpp_hardware(screen=None):
+def sync_vpp_hardware(screen=None, *, rx=None):
     edid = None
     try:
         edid = downstream_edid()
@@ -1203,7 +1257,7 @@ def sync_vpp_hardware(screen=None):
     vpp_mode = vpp_low_latency_mode()
     mapping_en = 1 if mapping_requested() else 0
     genlock_en = vpp_genlock_enabled()
-    rx_now = locked_input()
+    rx_now = locked_input() if rx is None else rx
     hdr_now = input_hdr_text(rx_now)
     engine_now = active_mapping_engine(rx_now)
     vpp_dtm_en = 1 if (mapping_en and engine_now == "vpp") else 0
@@ -1295,6 +1349,27 @@ def sync_vpp_hardware(screen=None):
             pass_fmt = negotiate_passthrough_format(rx_for_pass, parsed, dc_cap_now, out_w, out_h, out_hz)
             gamut_str = "bt2020" if out_range == "hdr10_peak" else (mapped.gamut_mode or "bt2020")
             dither_8bit = 1 if mapped.dither_8bit else 0
+            dc_parsed_now = parse_dc_cap(dc_cap_now)
+            def _tier_mapped(ref_hz):
+                tw, th, thz = resolve_output_mode(parsed, in_w, in_h, hz=ref_hz, interlace=False)
+                t_pref = "10" if ((tw, th) != (in_w, in_h) or abs(thz - ref_hz) > 1.2) else lldv_depth_pref
+                tm = negotiate_mapped_format(
+                    parsed, dc_cap_now, tw, th, thz,
+                    is_lldv=is_lldv_now, lldv_depth_pref=t_pref, sdr_gamut_pref=eff_pref,
+                )
+                td = tm.bit_depth
+                if (
+                    tm.color_space == "y422"
+                    and not (is_lldv_now and t_pref == "10")
+                    and 12 in _supported_depths(
+                        parsed, dc_parsed_now, "y422", tw, th, thz,
+                        tm.pixel_clock_mhz, tm.max_tmds_clock_mhz,
+                    )
+                ):
+                    td = 12
+                return tm.drm_color_space, td
+            lo_cs, lo_depth = _tier_mapped(24.0)
+            hi_cs, hi_depth = _tier_mapped(60.0)
             tx_policy_lines = (
                 f"TX_MODE_WIDTH={out_w}\n"
                 f"TX_MODE_HEIGHT={out_h}\n"
@@ -1303,6 +1378,10 @@ def sync_vpp_hardware(screen=None):
                 f"PASSTHROUGH_TX_DEPTH={pass_fmt.bit_depth}\n"
                 f"MAPPED_TX_CS={mapped.drm_color_space}\n"
                 f"MAPPED_TX_DEPTH={mapped_depth}\n"
+                f"MAPPED_TX_LO_CS={lo_cs}\n"
+                f"MAPPED_TX_LO_DEPTH={lo_depth}\n"
+                f"MAPPED_TX_HI_CS={hi_cs}\n"
+                f"MAPPED_TX_HI_DEPTH={hi_depth}\n"
             )
         elif out_range != "hdr10_peak":
             gamut_str, _ = resolve_sdr_gamut(None, "y444", gamut_pref)
@@ -1313,8 +1392,11 @@ def sync_vpp_hardware(screen=None):
     peak_int = min(10000, max(20, int(round(peak_nits))))
     hdr10p_mode_int = 0 if hdr10p_src == "authored" else 1
 
+    default_map_en = 1 if (default_mapping_mode(screen=screen, edid=edid) == "mapped" and not manual_passthrough_overridden()) else 0
+
     env_text = (
         f"VPP_MODE={vpp_mode}\n"
+        f"DEFAULT_MAPPING={default_map_en}\n"
         f"MAPPING_ENABLED={mapping_en}\n"
         f"VPP_DTM_ACTIVE={vpp_dtm_en}\n"
         f"LLDV_DTM={lldv_dtm_en}\n"

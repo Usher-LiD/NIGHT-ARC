@@ -15,20 +15,26 @@ from backend import (
     _hdcp_session_latched,
     _read_setting,
     active_mapping_engine,
+    clear_manual_passthrough_override,
     clear_preserved_mapping,
     consume_preserved_mapping,
+    default_mapping_mode,
     downstream_edid,
     effective_vpp_output_range,
     expire_preserved_mapping_if_due,
+    fields,
     hdcp_diag,
     input_hdr_text,
+    input_timing_fingerprint,
     latch_hdcp_session,
     locked_input,
+    manual_passthrough_overridden,
     mapping_requested,
     preserve_mapping_across_rehandshake,
     reconcile_hdcp_session_latch,
     refresh_preserved_mapping,
     reprobe_hdmi_output,
+    should_auto_enable_mapping,
     sync_vpp_hardware,
     vpp_engine_active,
 )
@@ -148,7 +154,42 @@ def _read_rx_for_format():
             pass
     return rx
 
-def _apply_passthrough_env(env, sink, *, for_waiting=False):
+
+def _handoff_rx_snapshot():
+    """Read live HDMI RX state across brief /dev/vdin0 close->open handoffs where
+    TVIN clears hw_info bit 0x10000 while 5V + TMDS clock (0x11) remain locked."""
+    rx = _read_rx_for_format()
+    if rx:
+        return rx
+    try:
+        hw = int(Path("/sys/class/hdmirx/hdmirx0/hw_info").read_text().strip(), 16)
+        if (hw & 0x11) != 0x11:
+            return {}
+    except (OSError, ValueError):
+        return {}
+    rx = fields("/sys/class/hdmirx/hdmirx0/info")
+    if not rx:
+        return {}
+    if rx.get("Color Space") == "3-YUV420":
+        try:
+            w, h = int(rx["Hactive"]), int(rx["Vactive"])
+            if h >= 2160 and w <= 2048:
+                rx["Hactive"] = str(w * 2)
+                ht = rx.get("Htotal", "")
+                if ht.isdecimal() and int(ht) < 4000:
+                    rx["Htotal"] = str(int(ht) * 2)
+        except (KeyError, ValueError):
+            pass
+    try:
+        hdr = Path("/sys/class/hdmirx/hdmirx0/hdmi_hdr_status").read_text().strip()
+        if hdr:
+            rx["hdmi_hdr_status"] = hdr
+    except OSError:
+        pass
+    return rx
+
+
+def _apply_passthrough_env(env, sink, *, for_waiting=False, rx_hint=None):
     if not isinstance(sink,(bytes,bytearray,memoryview)):
         return False
     try:
@@ -166,7 +207,7 @@ def _apply_passthrough_env(env, sink, *, for_waiting=False):
             env["NAC_TX_COLORSPACE"]=str(fmt.drm_color_space)
             env["NAC_TX_COLORDEPTH"]=str(fmt.bit_depth)
         else:
-            rx=_read_rx_for_format()
+            rx=_read_rx_for_format() or (dict(rx_hint) if rx_hint else {})
             prof=video_profile()
             if prof:
                 w,h,hz,_=prof
@@ -294,6 +335,7 @@ def wait_for_input(failed_profile=None, released_player=None):
         previous = ui = None
         last_sink = None
         start = time.monotonic()
+        no_signal_since = None
         next_ui, next_probe, backoff = start + WAITING_UI_GRACE_SEC, start + 2, 2
         try:
             while True:
@@ -305,6 +347,13 @@ def wait_for_input(failed_profile=None, released_player=None):
                 elif PRESERVE_MAPPING_UNTIL.is_file():
                     expire_preserved_mapping_if_due(now=now)
                 profile = video_profile() if sink else None
+                if not profile:
+                    if no_signal_since is None:
+                        no_signal_since = now
+                    elif now - no_signal_since >= 8.0:
+                        clear_manual_passthrough_override()
+                else:
+                    no_signal_since = None
                 if not profile or profile != previous:
                     live_rx = locked_input() if profile else None
                     reconcile_hdcp_session_latch(live_rx)
@@ -326,6 +375,7 @@ def wait_for_input(failed_profile=None, released_player=None):
                 elif sink:
                     if profile and profile == previous and (profile != failed_profile or now >= start+5):
                         if profile[3] == "SDR" and _is_confirmed_sdr_input(_read_rx_for_format()):
+                            clear_manual_passthrough_override()
                             try:
                                 MAPPING_REQUEST.unlink(missing_ok=True)
                             except OSError:
@@ -352,23 +402,24 @@ def wait_for_input(failed_profile=None, released_player=None):
 
 def run_native(native, env, sink):
     proc_env = dict(env) if env is not None else os.environ.copy()
-    rx_now = locked_input()
+    rx_now = locked_input() or _handoff_rx_snapshot()
     reconcile_hdcp_session_latch(rx_now)
     from backend import reconcile_gpu_fallback_vpp
     reconcile_gpu_fallback_vpp(rx_now)
     diag = hdcp_diag()
     if rx_now and (diag.get("hdcp_sts") or diag.get("handshake_active")):
         latch_hdcp_session(rx_now)
-    rx_fmt = _read_rx_for_format() if rx_now else {}
+    rx_fmt = (_read_rx_for_format() or dict(rx_now)) if rx_now else {}
     if rx_fmt and _is_confirmed_sdr_input(rx_fmt):
         # Never activate mapping on SDR, while keeping PRESERVE_MAPPING_UNTIL
         # intact across <8s AVR/player SDR re-handshake bounces (cleared by
         # main()'s >=8s native SDR dwell or 25s TTL expiry).
+        clear_manual_passthrough_override()
         try:
             MAPPING_REQUEST.unlink(missing_ok=True)
         except OSError:
             pass
-    elif consume_preserved_mapping():
+    elif consume_preserved_mapping() or should_auto_enable_mapping(rx_fmt or rx_now, edid=sink):
         try:
             MAPPING_REQUEST.touch()
         except OSError:
@@ -378,12 +429,19 @@ def run_native(native, env, sink):
             MAPPING_REQUEST.unlink(missing_ok=True)
         except OSError:
             pass
-    if active_mapping_engine(rx_now) == "vpp":
+    if active_mapping_engine(rx_fmt or rx_now) == "vpp":
         proc_env["NAC_VPP_ENGINE"] = "1"
-    sync_vpp_hardware()
-    _apply_passthrough_env(proc_env, sink, for_waiting=False)
+    sync_vpp_hardware(rx=rx_fmt or rx_now)
+    _apply_passthrough_env(proc_env, sink, for_waiting=False, rx_hint=rx_fmt or rx_now)
     exit_code = None
     saw_sink_change = False
+    last_vpp_sig = (
+        input_timing_fingerprint(rx_now) if rx_now else "",
+        input_hdr_text(rx_now) if rx_now else "",
+        MAPPING_REQUEST.is_file(),
+        manual_passthrough_overridden(),
+    )
+    sdr_live_ticks = 0
     try:
         # The input timing can stay locked while the projector is unplugged.
         with subprocess.Popen([str(native), "--appliance", "auto"], env=proc_env) as owner:
@@ -400,17 +458,48 @@ def run_native(native, env, sink):
                     reconcile_hdcp_session_latch(rx_live)
                     diag_live = hdcp_diag()
                     from backend import hdcp_encrypted_now
+                    need_vpp_sync = False
                     if hdcp_encrypted_now(rx_live, diag_live):
                         _hdcp_unencrypted_long(True)
                         if not _hdcp_session_latched(rx_live):
                             if latch_hdcp_session(rx_live):
-                                sync_vpp_hardware()
+                                need_vpp_sync = True
                     elif rx_live and _hdcp_session_latched(rx_live):
                         if _hdcp_unencrypted_long(False):
                             from backend import clear_hdcp_session_latch
                             clear_hdcp_session_latch()
-                            sync_vpp_hardware()
+                            need_vpp_sync = True
                     sampled = current_sink()
+                    rx_live_fmt = _read_rx_for_format() if rx_live else {}
+                    if rx_live_fmt and _is_confirmed_sdr_input(rx_live_fmt):
+                        sdr_live_ticks += 1
+                        if sdr_live_ticks >= 2:
+                            clear_manual_passthrough_override()
+                            if MAPPING_REQUEST.is_file() and not PRESERVE_MAPPING_UNTIL.is_file():
+                                try:
+                                    MAPPING_REQUEST.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                need_vpp_sync = True
+                    elif rx_live:
+                        sdr_live_ticks = 0
+                        if (active_mapping_engine(rx_live_fmt or rx_live) == "vpp"
+                                and not MAPPING_REQUEST.is_file()
+                                and should_auto_enable_mapping(rx_live_fmt or rx_live, edid=sampled or sink)):
+                            try:
+                                MAPPING_REQUEST.touch()
+                            except OSError:
+                                pass
+                            need_vpp_sync = True
+                    cur_vpp_sig = (
+                        input_timing_fingerprint(rx_live) if rx_live else "",
+                        input_hdr_text(rx_live) if rx_live else "",
+                        MAPPING_REQUEST.is_file(),
+                        manual_passthrough_overridden(),
+                    )
+                    if need_vpp_sync or (rx_live and cur_vpp_sig != last_vpp_sig):
+                        sync_vpp_hardware()
+                        last_vpp_sig = cur_vpp_sig
                     if sampled == sink:
                         changed = None
                     elif changed is None:
@@ -489,9 +578,10 @@ def run_film():
     runner=str(BASE/"run-night-arc-burst.sh")
     directory="/run/night-arc-present/session"
     # A previous movie's button press must not turn the new native picture
-    # into SDR before the viewer selects mapping for this session.
+    # into SDR unless mapping is preserved or configured as default for this display.
     request=Path("/run/night-arc-mapping-request")
-    if consume_preserved_mapping():
+    auto_map = (not manual_passthrough_overridden()) and (default_mapping_mode(edid=sink) == "mapped")
+    if consume_preserved_mapping() or auto_map:
         request.touch()
     else:
         request.unlink(missing_ok=True)
@@ -567,8 +657,14 @@ def run_ll422(player):
     if timing is None:
         return 1
     in_w, in_h, rate100 = timing
+    try:
+        sink = downstream_edid()
+        parsed = parse_sink_edid(sink)
+    except (OSError, ValueError):
+        return 1
     request = Path("/run/night-arc-mapping-request")
-    if consume_preserved_mapping():
+    auto_map = (not manual_passthrough_overridden()) and (default_mapping_mode(edid=sink) == "mapped")
+    if consume_preserved_mapping() or auto_map:
         request.touch()
     else:
         request.unlink(missing_ok=True)
@@ -578,11 +674,6 @@ def run_ll422(player):
             env = os.environ.copy()
             env.pop("NAC_NATIVE_SESSION", None)
             env.pop("NAC_VPP_ENGINE", None)
-            try:
-                sink = downstream_edid()
-                parsed = parse_sink_edid(sink)
-            except (OSError, ValueError):
-                return 1
             screen = CONFIG_DIR / "screens" / hashlib.sha256(sink).hexdigest()
             depth_pref = _read_setting(screen, "lldv_depth") or "auto"
             gamut_pref = _read_setting(screen, "sdr_gamut") or "auto"
@@ -678,6 +769,7 @@ def run_ll422(player):
 def main():
     prepare_video_owner()
     Path("/run/night-arc-mapping-request").unlink(missing_ok=True)
+    clear_manual_passthrough_override()
     os.environ["NIGHT_ARC_OVERLAY"] = str(BASE / "overlay.py")
     with tempfile.TemporaryDirectory(prefix="night-arc-ui-") as folder:
         os.environ["NIGHT_ARC_DISPLAY_OWNER"]=str(BASE/"display_owner.py")
@@ -698,9 +790,10 @@ def main():
                       else BASE / ("native-capture-trial" if movie_owner else "native"))
             native_started=time.monotonic()
             code=run_native(native,env,sink)
-            engine_now = active_mapping_engine()
+            post_rx = _handoff_rx_snapshot()
+            engine_now = active_mapping_engine(post_rx)
             if player and movie_owner and code == 79 and engine_now != "vpp":
-                pre_rx = locked_input()
+                pre_rx = post_rx
                 ll_rc = run_ll422(Path(player))
                 skip_initial = ll_rc != 0
                 if ll_rc != 0:
@@ -708,7 +801,7 @@ def main():
                     if latch_gpu_fallback_vpp_if_unchanged(pre_rx):
                         sync_vpp_hardware()
             elif movie_owner and code==78 and engine_now != "vpp":
-                pre_rx = locked_input()
+                pre_rx = post_rx
                 film_rc = run_film()
                 skip_initial = film_rc != 0
                 if film_rc != 0:
@@ -716,7 +809,15 @@ def main():
                     if latch_gpu_fallback_vpp_if_unchanged(pre_rx):
                         sync_vpp_hardware()
             elif code in (78, 79) and engine_now == "vpp":
-                preserve_mapping_across_rehandshake()
+                pre_rx = post_rx
+                if MAPPING_REQUEST.is_file() or PRESERVE_MAPPING_UNTIL.is_file() or should_auto_enable_mapping(pre_rx, edid=sink):
+                    preserve_mapping_across_rehandshake(force=True)
+                else:
+                    preserve_mapping_across_rehandshake()
+                from backend import latch_gpu_fallback_vpp
+                if pre_rx:
+                    latch_gpu_fallback_vpp(pre_rx)
+                    sync_vpp_hardware(rx=pre_rx)
                 skip_initial = True
             else:
                 if time.monotonic()-native_started>=8.0:

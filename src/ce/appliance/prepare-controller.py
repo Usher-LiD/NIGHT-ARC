@@ -472,6 +472,7 @@ static int nac_read_policy_tx_format(const struct drm_mode_modeinfo *mode,int ma
     if(!fp)return -1;
     char line[128];
     int pw=0,ph=0,phz=0,pcs=-1,pdepth=-1,mcs=-1,mdepth=-1,v=0;
+    int mlo_cs=-1,mlo_depth=-1,mhi_cs=-1,mhi_depth=-1;
     while(fgets(line,sizeof(line),fp)){
         if(sscanf(line,"TX_MODE_WIDTH=%d",&v)==1)pw=v;
         else if(sscanf(line,"TX_MODE_HEIGHT=%d",&v)==1)ph=v;
@@ -480,12 +481,24 @@ static int nac_read_policy_tx_format(const struct drm_mode_modeinfo *mode,int ma
         else if(sscanf(line,"PASSTHROUGH_TX_DEPTH=%d",&v)==1)pdepth=v;
         else if(sscanf(line,"MAPPED_TX_CS=%d",&v)==1)mcs=v;
         else if(sscanf(line,"MAPPED_TX_DEPTH=%d",&v)==1)mdepth=v;
+        else if(sscanf(line,"MAPPED_TX_LO_CS=%d",&v)==1)mlo_cs=v;
+        else if(sscanf(line,"MAPPED_TX_LO_DEPTH=%d",&v)==1)mlo_depth=v;
+        else if(sscanf(line,"MAPPED_TX_HI_CS=%d",&v)==1)mhi_cs=v;
+        else if(sscanf(line,"MAPPED_TX_HI_DEPTH=%d",&v)==1)mhi_depth=v;
     }
     fclose(fp);
-    if(pw!=(int)mode->hdisplay || ph!=(int)mode->vdisplay)return -1;
-    if(phz>0 && mode->vrefresh>0 && abs((int)mode->vrefresh-phz)>1)return -1;
-    int cs=mapped ? mcs : pcs;
-    int depth=mapped ? mdepth : pdepth;
+    int exact=(pw==(int)mode->hdisplay && ph==(int)mode->vdisplay &&
+               !(phz>0 && mode->vrefresh>0 && abs((int)mode->vrefresh-phz)>1));
+    int cs=-1,depth=-1;
+    if(exact){
+        cs=mapped ? mcs : pcs;
+        depth=mapped ? pdepth : pdepth;
+        if(mapped)depth=mdepth;
+    }else if(mapped){
+        int hi=(mode->clock>300000U || mode->vrefresh>=47U);
+        cs=hi ? mhi_cs : mlo_cs;
+        depth=hi ? mhi_depth : mlo_depth;
+    }
     if(cs<0 || cs>3 || !(depth==8 || depth==10 || depth==12))return -1;
     *cs_out=cs;*depth_out=depth;
     return 0;

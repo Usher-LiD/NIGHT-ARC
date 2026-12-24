@@ -1,14 +1,25 @@
 # NIGHT ARC
 
-[English](README.md) · [Candidate-08 架构更新说明](docs/CANDIDATE-08.md) · [开发环境与许可证](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/Usher-LiD/NIGHT-ARC/issues)
+[English](README.md) · [Candidate-08.2 更新说明](docs/CANDIDATE-08.2.md) · [Candidate-08 架构说明](docs/CANDIDATE-08.md) · [开发环境与许可证](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/Usher-LiD/NIGHT-ARC/issues)
 
 NIGHT ARC 将第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入改造为独立家庭影院 HDMI 视频处理器，面向“功放负责音频、Cube 负责视频”的投影与电视系统。从 `Candidate-08` 起采用**双引擎半自动混合架构**：将 **Mali-G52 GPU `81³` 逐帧精算引擎** 与 **Amlogic T7 VPP `VD1_HDR2` 12-bit 硬件实时动态映射引擎 + 板载合规 HDCP 1.4 / 2.2 Repeater 中继** 深度融合，全链路色调映射与色域转换严格基于原生 `libplacebo v7.387.0`。
 
 ![推荐接线：播放器到功放，功放到 Cube HDMI IN，Cube HDMI OUT 到显示设备。图中附英文。](docs/wiring.png)
 
-**完整刷机镜像下载（Candidate-08）**　经 CoreELEC 团队同意，现已在 [Candidate-08 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08) 直接提供完整刷机包 **`NIGHT-ARC-Candidate-08-full.zip`**。解压得到 `NAC-20261220-Candidate-08.img`（[SHA-256 校验值](checksums/NAC-20261220-Candidate-08.img.sha256)），使用 [Rufus](https://rufus.ie/zh/) 直接写入备用 U 盘即可启动（启动分区已内置匹配版本的 `/flash/dovi.ko`，无需刷盘后手动拷文件）。
+**完整刷机镜像下载（Candidate-08.2）**　经 CoreELEC 团队同意，现已在 [Candidate-08.2 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.2) 直接提供完整刷机包 **`NIGHT-ARC-Candidate-08.2-full.zip`**。解压得到 `NAC-20261224-Candidate-08.2.img`（[SHA-256 校验值](checksums/NAC-20261224-Candidate-08.2.img.sha256)），使用 [Rufus](https://rufus.ie/zh/) 直接写入备用 U 盘即可启动（启动分区已内置匹配版本的 `/flash/dovi.ko`，无需刷盘后手动拷文件）。
 
 > **合规 HDCP 1.4 / 2.2 Repeater 中继支持（Candidate-08 重大新增）**：NIGHT ARC 现已启用 Amlogic T7 硬件 HDCP 1.4 / 2.2 Repeater 拓扑。开机时自动通过板载原厂 `/vendor/bin/tee_hdcp`（OP-TEE）从 Cube Gen 3 出厂 eMMC RPMB 安全区注入本机四把硬件密钥（**镜像与代码仓库零密钥文件捆绑**）。接入 Apple TV、正版 4K UHD 蓝光碟机、原生 Android TV 流媒体盒子等 HDCP 加密片源时，系统自动切入 VPU 安全域下的 **VPP `VD1_HDR2` 12-bit 硬件实时动态映射引擎** 并经下游 `hdmitx21` 合规重加密输出；未加密上游严禁下游误开 HDCP 加密。
+
+## Candidate-08.2 升级要点（12-bit GPU 精算管线升级 & 按显示设备自动映射）
+
+- **GPU `81³` 影院引擎 12-bit 全链路精度升级（Mali-G52 真机实测验证）**：
+  - **`FP32` 四面体 3D LUT 插值（`4× texelFetch` + `sampleVolume`）**：绕过 Mali-G52 硬件三线性采样器的 `FP16` 截断瓶颈，亮部 12-bit 灰阶码值完整率从 **49.8% 提升至 100%**，中性灰阶跨通道偏色串扰从 **`6.00 LSB` 归零至 `0.000 LSB`**，高饱和肤色/色彩误差降低 **43.4%**，且 `4K24` 实测耗时比硬件三线性更快（`25.66 ms` vs `26.99 ms`）。
+  - **智能双档帧预算护卫**：`4K 23.976/24/25p` 与 `1080p/2K ≤30p` 自动启用满精度四面体档；`4K 29.97/30p`、4K 呼出 OSD 期间或连续帧耗时逼近预算时自动无感切回快速三线性档。
+  - **4 倍 `libplacebo` 内部色调曲线采样密度（`lut_size = 1024`）+ `GL_RGBA32F` 实时 3D LUT 上传**，配合 `10-bit HDR10/10+` 与 `12-bit LLDV` 双路径 **`4:2:2 → 4:4:4` 共址水平色度线性插值** 及严密 4 通道 `reuse_equal` 复用判定，消除高对比红/蓝边缘锯齿与微弱渐变断层。
+- **新增「默认处理模式」（`原生直通` / `自动映射`，按末端显示设备 EDID 独立记忆）**：
+  - 支持在 TV OSD 与网页控制台按每台显示设备独立设定入片默认走 `原生直通` 还是 `自动映射`（例如投影仪设为默认自动映射，电视保持默认原生直通）。
+  - 开启 `自动映射` 后，所有可映射的 `HDR10 / HDR10+ / LLDV / HLG / HDR Vivid`（含 GPU `81³` 与 VPP `50/60p`、HDCP 加密流媒体/碟机）入片第 0 帧自动进入映射并一步锁定目标色度与位深；**所有 SDR（`8/10/12-bit`、`RGB/YUV`）与杜比视界 `TV-LED` 100% 保持原生直通**；观影中途手动切回 `原生直通` 自动建立本场防打架闩锁，退回 SDR 菜单自动复位。
+- **包含 Candidate-08.1 全平台播放器与老旧显示设备兼容性加固**：修复 `25p LLDV` 流媒体黑屏循环与 `25→50Hz` 倍频回退，新增 `HDR Vivid (CUVA)` 与 `1080i` 硬件去隔行，支持 `720p/WXGA/2K/1080p/VESA/DVI` 4 级逐行兜底、同分辨率 `RGB ↔ YUV` 切换防绿屏、直通 1:1 位深跟随及按显示设备记忆 EDID 注入。详情见 [docs/CANDIDATE-08.2.md](docs/CANDIDATE-08.2.md)。
 
 ## Candidate-08 架构大更新要点
 
@@ -37,7 +48,7 @@ NIGHT ARC 将第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入改造为�
 ## 推荐使用方式
 
 1. 使用已满足 USB 启动条件的第三代 Fire TV Cube（gazelle），前置条件参考 [XDA 刷机原帖](https://xdaforums.com/t/usb-emmc-bootable-os-coreelec-22-beta2-for-firetv-3nd-gen-cube-gazelle.4800618/) 与 [CoreELEC 硬件帖](https://discourse.coreelec.org/t/firetv-3rd-gen-cube-soc-t7-pop1-g-a311d2-variant/59617)。
-2. 从 [Candidate-08 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08) 下载 `NIGHT-ARC-Candidate-08-full.zip`，核对解压后 `NAC-20261220-Candidate-08.img` 的 [SHA-256](checksums/NAC-20261220-Candidate-08.img.sha256)，用 [Rufus](https://rufus.ie/zh/) 写入备用 U 盘（写入会清空所选 U 盘，请仔细核对盘符）。
+2. 从 [Candidate-08.2 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.2) 下载 `NIGHT-ARC-Candidate-08.2-full.zip`，核对解压后 `NAC-20261224-Candidate-08.2.img` 的 [SHA-256](checksums/NAC-20261224-Candidate-08.2.img.sha256)，用 [Rufus](https://rufus.ie/zh/) 写入备用 U 盘（写入会清空所选 U 盘，请仔细核对盘符）。
 3. 推荐接线：**播放器 → AV 功放 → Cube HDMI IN；Cube HDMI OUT → 投影或电视**。开机后在同一局域网浏览器直接访问 OSD 显示的 IPv4 地址（HTTP 默认 80 端口，无访问码）。
 4. 播放 HDR10、HDR10+、HLG 或 LLDV 影片，在「画面处理」开启「动态映射」，按实际幕面填入峰值亮度、黑位亮度并选择映射曲线与目标色域；「VPP 低延迟模式」默认保持「自动（81³ 优先）」即可自动兼顾影院精算与高帧率 / HDCP 加密片源。
 5. 初次使用建议保持手动 EDID 注入关闭；仅在前端播放器需要强制声明 LLDV / HDR10 / HDR10+ 时再按需开启。

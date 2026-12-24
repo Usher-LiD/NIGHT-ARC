@@ -927,7 +927,7 @@ class Candidate08VerificationSuite(unittest.TestCase):
                     gamut_row = next(r for r in vpp_tv_rows if r[0] == settings.GAMUT_SWITCH)
                     self.assertEqual(gamut_row, (settings.GAMUT_SWITCH, "BT.2020（HDR10 固定）", None))
 
-                # Real Overlay instantiation on 3840x2160 framebuffer: all 16 VPP rows displayed in full without scrollbar
+                # Real Overlay instantiation on 3840x2160 framebuffer: all 17 VPP rows displayed in full without scrollbar
                 with tempfile.TemporaryFile() as fb_file, \
                      patch.object(backend, "downstream_edid", return_value=edid_tv_pq), \
                      patch.object(settings, "mapping_available", return_value=True), \
@@ -941,14 +941,14 @@ class Candidate08VerificationSuite(unittest.TestCase):
                         self.assertEqual((ui.w, ui.h), (3264, 1056))
                         ui.key(106)  # Switch to "画面处理" tab
                         self.assertEqual(settings.TABS[ui.tab], "画面处理")
-                        self.assertEqual(len(ui.rows), 16)
+                        self.assertEqual(len(ui.rows), 17)
                         ui.key(108)  # Enter list at index 0
                         self.assertTrue(ui.in_list and ui.index == 0)
-                        for expected_idx in range(1, 16):
+                        for expected_idx in range(1, 17):
                             ui.key(108)
                             self.assertEqual(ui.index, expected_idx)
                             ui.draw()
-                        self.assertEqual(ui.video_scroll, 0)  # All 16 rows shown simultaneously with zero scrolling!
+                        self.assertEqual(ui.video_scroll, 0)  # All 17 rows shown simultaneously with zero scrolling!
                         from PIL import Image
                         z = ui.scale
                         for lang in ("zh-CN", "en"):
@@ -957,13 +957,13 @@ class Candidate08VerificationSuite(unittest.TestCase):
                             if hasattr(Image, "frombytes"):
                                 pixels = Image.frombytes("RGBA", (3840, 2160), ui.fb[:], "raw", "BGRA")
                                 left = ui.x + (720 + 22) * z
-                                for j in range(16):
-                                    y = ui.y + (46 + j * 27) * z
-                                    cell = pixels.crop((left - 3 * z, y, left + 90 * z, y + 26 * z))
+                                for j in range(17):
+                                    y = ui.y + (44 + j * 25) * z
+                                    cell = pixels.crop((left - 3 * z, y, left + 90 * z, y + 24 * z))
                                     box = cell.getchannel("A").point(lambda a: 255 if a > 205 else 0).getbbox()
                                     self.assertIsNotNone(box, f"Row {j} missing in {lang}")
                                     self.assertLessEqual(abs(box[0] - 3 * z), 1, (lang, j, box))
-                        for expected_idx in reversed(range(15)):
+                        for expected_idx in reversed(range(16)):
                             ui.key(103)
                             self.assertEqual(ui.index, expected_idx)
                         ui.draw()
