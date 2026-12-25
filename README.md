@@ -1,14 +1,19 @@
 # NIGHT ARC
 
-[简体中文](README.zh-CN.md) · [Candidate-08.2 Release Notes](docs/CANDIDATE-08.2.md) · [Candidate-08 Architecture](docs/CANDIDATE-08.md) · [Development and licenses](docs/DEVELOPMENT.md) · [Report a problem](https://github.com/Usher-LiD/NIGHT-ARC/issues)
+[简体中文](README.zh-CN.md) · [Candidate-08.3 Release Notes](docs/CANDIDATE-08.3.md) · [Candidate-08.2 Release Notes](docs/CANDIDATE-08.2.md) · [Candidate-08 Architecture](docs/CANDIDATE-08.md) · [Development and licenses](docs/DEVELOPMENT.md) · [Report a problem](https://github.com/Usher-LiD/NIGHT-ARC/issues)
 
 NIGHT ARC turns the HDMI input of a third-generation Amazon Fire TV Cube (gazelle) into a standalone home-theater HDMI video processor. Built for projector and home-cinema setups where the AVR already handles audio, it combines a precision **Mali-G52 GPU `81³` 3D LUT** dynamic tone-mapping engine with an **Amlogic T7 VPP `VD1_HDR2` 12-bit real-time hardware DTM engine + legitimate onboard HDCP 1.4 / 2.2 Repeater**, all driven by native `libplacebo v7.387.0` color science.
 
 ![A player feeds the AVR; video passes through the Cube to the display while the AVR handles audio. English and Chinese wiring diagram.](docs/wiring.png)
 
-**Full USB Image Download (Candidate-08.2).** With permission from the CoreELEC team, download **`NIGHT-ARC-Candidate-08.2-full.zip`** directly from the [Candidate-08.2 release page](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.2), extract `NAC-20261224-Candidate-08.2.img` ([SHA-256](checksums/NAC-20261224-Candidate-08.2.img.sha256)), and flash it to a spare USB drive with [Rufus](https://rufus.ie/). The verified `/flash/dovi.ko` module is pre-installed in this full image.
+**Full USB Image Download (Candidate-08.3).** With permission from the CoreELEC team, download **`NIGHT-ARC-Candidate-08.3-full.zip`** directly from the [Candidate-08.3 release page](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.3), extract `NAC-20261225-Candidate-08.3.img` ([SHA-256](checksums/NAC-20261225-Candidate-08.3.img.sha256)), and flash it to a spare USB drive with [Rufus](https://rufus.ie/). The verified `/flash/dovi.ko` module is pre-installed in this full image.
 
 > **HDCP 1.4 / 2.2 Repeater Support (Candidate-08):** NIGHT ARC now enables the Amlogic T7's hardware HDCP 1.4 / 2.2 Repeater topology. On boot, the onboard `/vendor/bin/tee_hdcp` OP-TEE client provisions the Cube Gen 3's own factory-burned eMMC RPMB keys (**zero keys are bundled in the firmware image or repository**). HDCP-encrypted upstream sources (Apple TV, commercial UHD Blu-ray players, Android TV streaming boxes) automatically route through the VPU secure domain via the **VPP `VD1_HDR2` 12-bit hardware DTM engine** and re-encrypt downstream via `hdmitx21`. Unencrypted upstream sources never enable downstream HDCP encryption.
+
+## What's New in Candidate-08.3 (VPP HDR10-Peak OSD Fix & GPU `81³` Hysteresis Recovery)
+
+- **Fixed Green OSD Menu Tint under VPP `HDR10 (Peak-Limited)` Output:** Removed the inverted `OSD1_HDR2_CTRL` (`0x38a0` bit 13 `mtx_on`) write in kernel `nac_vpp_tmo.c`, preserving `amcsc_pip.c`'s `HDR_BYPASS` (`bit 13 = 0`) and `MATRIXI` `+512` chroma offset so the OSD renders with accurate colors.
+- **Refined GPU `81³` Dual-Gear Frame-Budget Guard (Rebuild-Aware Anti-False-Trigger & Auto-Recovery):** Discounts the `5.0 ms` transient `81³` 3D LUT rebuild cost during scene cuts and luminance fades, tightens overload detection to `6` consecutive steady frames above `period - 1.5 ms` (preventing false fallbacks during normal cinema playback), and adds dead-band hysteresis auto-recovery (`budget - 9.7 ms` for `48` steady frames / `~2 s`) so heavy full-frame `16:9` IMAX film-grain shots automatically upgrade back to full `FP32` tetrahedral interpolation once normal scenes resume. Full details in [docs/CANDIDATE-08.3.md](docs/CANDIDATE-08.3.md).
 
 ## What's New in Candidate-08.2 (12-Bit GPU Precision Upgrade & Per-Display Auto-Mapping)
 
@@ -48,7 +53,7 @@ NIGHT ARC turns the HDMI input of a third-generation Amazon Fire TV Cube (gazell
 ## Recommended First Run
 
 1. Use a third-generation Fire TV Cube (`gazelle`) prepared for USB boot. Check firmware eligibility and USB boot instructions in the [original XDA guide](https://xdaforums.com/t/usb-emmc-bootable-os-coreelec-22-beta2-for-firetv-3nd-gen-cube-gazelle.4800618/) and [CoreELEC hardware thread](https://discourse.coreelec.org/t/firetv-3rd-gen-cube-soc-t7-pop1-g-a311d2-variant/59617).
-2. Download `NIGHT-ARC-Candidate-08.2-full.zip` from [GitHub Releases](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.2), verify `NAC-20261224-Candidate-08.2.img` against [checksums/NAC-20261224-Candidate-08.2.img.sha256](checksums/NAC-20261224-Candidate-08.2.img.sha256), and write it to a spare USB drive with [Rufus](https://rufus.ie/) (writing erases the target USB drive).
+2. Download `NIGHT-ARC-Candidate-08.3-full.zip` from [GitHub Releases](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.3), verify `NAC-20261225-Candidate-08.3.img` against [checksums/NAC-20261225-Candidate-08.3.img.sha256](checksums/NAC-20261225-Candidate-08.3.img.sha256), and write it to a spare USB drive with [Rufus](https://rufus.ie/) (writing erases the target USB drive).
 3. Connect **Player HDMI OUT → AVR → Cube HDMI IN**, and **Cube HDMI OUT → Projector or TV**. Open the IPv4 address shown on the OSD in a browser on your LAN (HTTP port 80, no passcode).
 4. Play an HDR10, HDR10+, HLG, or LLDV movie, open **Picture Processing**, and enable **Dynamic Tone Mapping**. Set your screen's measured peak luminance, black level, and target SDR gamut (`Follow Display`, `BT.709`, `DCI-P3`, or `BT.2020`). Leave **VPP Low-Latency Mode** on **Auto (`81³` Priority)** unless you want all HDR/LLDV forced onto the low-latency VPP hardware engine.
 5. Keep manual EDID injection off initially unless your player needs explicit LLDV / HDR10 / HDR10+ capability overrides.

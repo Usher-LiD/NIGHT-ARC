@@ -130,73 +130,108 @@ class Candidate082PrecisionTests(unittest.TestCase):
         self.assertLessEqual(abs(len(distinct_fp32_tetra) - len(ideal_codes)), 1)
 
     def test_03_dual_gear_policy_osd_guard_and_budget_backoff(self):
-        # Verify exact gear policy logic & hysteresis backoff contract
-        def eval_base_gear(w: int, rate100: int, pref: str = "auto") -> int:
-            p = pref.strip().lower()
-            if p in ("1", "true", "on"):
-                return 1
-            if p in ("0", "false", "off"):
-                return 0
-            return 1 if (w < 3840 or rate100 <= 2550) else 0
+        # Execute the exact production gear policy & hysteresis state machine extracted from foreground-reader.py
+        reader_text = (HERE / "foreground-reader.py").read_text()
+        start = reader_text.index("        self.tetra_uniforms=[]")
+        end = reader_text.index("        def compile_pass(", start)
+        block = "\n".join(line[8:] for line in reader_text[start:end].splitlines())
 
-        self.assertEqual(eval_base_gear(1920, 3000), 1)
-        self.assertEqual(eval_base_gear(2560, 3000), 1)
-        self.assertEqual(eval_base_gear(3840, 2398), 1)
-        self.assertEqual(eval_base_gear(3840, 2400), 1)
-        self.assertEqual(eval_base_gear(3840, 2500), 1)
-        self.assertEqual(eval_base_gear(3840, 2997), 0)
-        self.assertEqual(eval_base_gear(3840, 3000), 0)
-        self.assertEqual(eval_base_gear(3840, 3000, "on"), 1)
-        self.assertEqual(eval_base_gear(3840, 2400, "0"), 0)
+        def make_harness(frame_w: int, rate100: int, pref: str = "auto"):
+            calls = []
+            obj = types.SimpleNamespace(table_rebuilt=False, restore=lambda: None, program=lambda _p: None)
 
-        # Simulate runtime gear state machine (OSD toggle + 4-frame >(period-2.5ms) budget backoff)
-        budget_24p = (100000.0 / 2400) - 2.5  # 39.167 ms
-        state = {"active": 1, "base": 1, "streak": 0, "backoff": False, "calls": []}
+            def fake_fun(_lib, name, _ret, _args):
+                if name == "glUniform1i":
+                    return lambda _loc, val: calls.append(val)
+                raise AssertionError(name)
 
-        def set_gear(flag):
-            g = 1 if flag else 0
-            if g != state["active"]:
-                state["active"] = g
-                state["calls"].append(g)
+            ns = {
+                "self": obj,
+                "os": types.SimpleNamespace(environ={"NAC_FRAME_RATE100": str(rate100), "NAC_GPU_TETRA": pref}),
+                "FRAME_W": frame_w,
+                "fun": fake_fun,
+                "lib": None,
+                "i": int,
+            }
+            exec(block, ns)
+            obj.tetra_uniforms.append((101, 7))
+            return obj, calls
 
-        def step_frame(gpu_ms: float, panel_open: bool):
-            want = 0 if (panel_open or state["backoff"]) else state["base"]
-            set_gear(want)
-            if not panel_open and not state["backoff"]:
-                if gpu_ms > budget_24p:
-                    state["streak"] += 1
-                    if state["streak"] >= 4:
-                        state["backoff"] = True
-                        set_gear(0)
-                else:
-                    state["streak"] = 0
+        # 1. Static resolution / refresh gear selection
+        for w, r, pref, expected in (
+            (1920, 3000, "auto", 1),
+            (2560, 3000, "auto", 1),
+            (3840, 2398, "auto", 1),
+            (3840, 2400, "auto", 1),
+            (3840, 2500, "auto", 1),
+            (3840, 2997, "auto", 0),
+            (3840, 3000, "auto", 0),
+            (3840, 3000, "on", 1),
+            (3840, 2400, "0", 0),
+        ):
+            m, _ = make_harness(w, r, pref)
+            self.assertEqual(m.base_use_tetra, expected, (w, r, pref))
 
-        # Steady 35ms 4K24 -> well below 39.17ms budget, stays gear 1, 0 uniform updates
-        for _ in range(6):
-            step_frame(35.0, panel_open=False)
-        self.assertEqual((state["active"], state["calls"], state["backoff"]), (1, [], False))
+        # 2. Live 4K24 runtime state machine (period = 41.667ms, budget = 40.167ms, recover = 30.467ms)
+        m, calls = make_harness(3840, 2400, "auto")
+        self.assertAlmostEqual(m.tetra_budget_ms, (100000.0 / 2400) - 1.5, places=4)
+        self.assertAlmostEqual(m.tetra_recover_ms, m.tetra_budget_ms - 9.7, places=4)
 
-        # Open 4K OSD (even if frame is 40ms while uploading OSD) -> drops to 0, does NOT latch backoff
+        def render_step(gpu_ms: float, *, panel_open: bool = False, rebuilt: bool = False):
+            want = 0 if (panel_open or m.tetra_budget_backoff) else m.base_use_tetra
+            m.set_tetra_gear(want)
+            m.table_rebuilt = rebuilt
+            m.note_frame_gpu_ms(gpu_ms, panel_open=panel_open)
+
+        # Steady 37.9ms 4K24 -> stays gear 1, 0 uniform updates
+        for _ in range(8):
+            render_step(37.9, panel_open=False, rebuilt=False)
+        self.assertEqual((m.active_use_tetra, calls, m.tetra_budget_backoff), (1, [], False))
+
+        # 24 consecutive fade-in / dynamic peak frames with 81^3 LUT rebuild (37.9 + 4.9 = 42.8ms raw, 37.8ms steady)
+        # MUST NOT falsely trip backoff!
+        for _ in range(24):
+            render_step(42.8, panel_open=False, rebuilt=True)
+        self.assertEqual((m.active_use_tetra, m.tetra_budget_backoff, m.tetra_slow_streak), (1, False, 0))
+
+        # Open 4K OSD (44ms while uploading OSD) -> drops temporarily to 0, does NOT latch backoff
+        for _ in range(8):
+            render_step(44.0, panel_open=True, rebuilt=False)
+        self.assertEqual((m.active_use_tetra, m.tetra_budget_backoff), (0, False))
+
+        # Close OSD -> immediately restores gear 1 on the very next frame!
+        render_step(34.6, panel_open=False, rebuilt=False)
+        self.assertEqual((m.active_use_tetra, m.tetra_budget_backoff), (1, False))
+
+        # Five transient 41.0ms steady spikes reset by a 36ms frame -> does NOT latch backoff (threshold is 6)
         for _ in range(5):
-            step_frame(40.2, panel_open=True)
-        self.assertEqual((state["active"], state["backoff"]), (0, False))
+            render_step(41.0, panel_open=False, rebuilt=False)
+        render_step(36.0, panel_open=False, rebuilt=False)
+        self.assertEqual((m.active_use_tetra, m.tetra_budget_backoff, m.tetra_slow_streak), (1, False, 0))
 
-        # Close OSD -> immediately restores gear 1!
-        step_frame(26.5, panel_open=False)
-        self.assertEqual((state["active"], state["backoff"]), (1, False))
+        # Heavy 16:9 IMAX film grain (44.88ms steady / 48.66ms during dynamic pan rebuild) -> latches backoff in 6 frames
+        for k in range(6):
+            render_step(48.66 if k % 2 else 44.88, panel_open=False, rebuilt=bool(k % 2))
+        self.assertEqual((m.active_use_tetra, m.tetra_budget_backoff), (0, True))
 
-        # Three transient 39.5ms spikes reset by a 26ms frame -> does NOT latch backoff
-        for _ in range(3):
-            step_frame(39.5, panel_open=False)
-        step_frame(26.0, panel_open=False)
-        self.assertEqual((state["active"], state["backoff"], state["streak"]), (1, False, 0))
+        # Anti-oscillation dead-band: while heavy grain persists in GL_LINEAR (35.82ms or 32.06ms > 30.47ms),
+        # even across 100 frames it MUST stay locked at gear 0 without oscillating!
+        for _ in range(100):
+            render_step(32.06, panel_open=False, rebuilt=False)
+        self.assertEqual((m.active_use_tetra, m.tetra_budget_backoff, m.tetra_fast_streak), (0, True, 0))
 
-        # Four consecutive >39.17ms non-OSD frames -> latches backoff=True and stays at gear 0 without oscillation
-        for _ in range(4):
-            step_frame(39.6, panel_open=False)
-        self.assertEqual((state["active"], state["backoff"]), (0, True))
-        step_frame(22.0, panel_open=False)
-        self.assertEqual((state["active"], state["backoff"]), (0, True))
+        # Opening OSD during backoff must NOT advance recovery streak even if a frame is 28ms
+        for _ in range(20):
+            render_step(28.0, panel_open=True, rebuilt=False)
+        self.assertEqual((m.tetra_budget_backoff, m.tetra_fast_streak), (True, 0))
+
+        # Scene returns to normal movie shot (GL_LINEAR 28.5ms steady, or 33.4ms with LUT rebuild -> 28.4ms steady):
+        # after 47 frames still backed off; on frame 48 (~2.0s) automatically upgrades back to TETRA_FP32 (gear 1)!
+        for k in range(47):
+            render_step(33.4 if k % 4 == 0 else 28.5, panel_open=False, rebuilt=(k % 4 == 0))
+        self.assertEqual((m.active_use_tetra, m.tetra_budget_backoff, m.tetra_fast_streak), (0, True, 47))
+        render_step(28.5, panel_open=False, rebuilt=False)
+        self.assertEqual((m.active_use_tetra, m.tetra_budget_backoff, m.tetra_fast_streak), (1, False, 0))
 
     def test_04_source_structure_cosited_chroma_and_reader_hashes(self):
         mapper_c = (REPO / "src/gpu/placebo/mapper.c").read_text()

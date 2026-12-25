@@ -39,6 +39,7 @@ READER_HASHES = {
     '675c1394ecee0b54541b2861678e4291ee2c3755a7134e009e9f928500bba3a1',  # candidate-07 dynamic grant pool bound check
     '20d40021af3a9fa4bdf64de82e08eb0cefdc0f8b7dcd2b3466ae2452d87d5e48',  # candidate-08 mid-stream HDCP/VPP handoff check
     'b53324ec7b6302bec5f365b50e92e2fa9ad5a99871934d58d19ee2a14bd8d959',  # candidate-08.2 dual-gear FP32 tetra + cosited 4:2:2
+    '333372915c6aa97d7c2289b22e1e18fd864d9e984b78fb41fb0a2cb7eb4cfaa4',  # candidate-08.3 rebuild-aware hysteresis gear recovery
 }
 LIB_SHA = 'fd1c47e6cf77595d14b02eaf0e2716e78b37b476ec29bd9a5e2d32b434ec8fc7'
 CLOCK = Path('/sys/kernel/debug/clk/mali/clk_rate')

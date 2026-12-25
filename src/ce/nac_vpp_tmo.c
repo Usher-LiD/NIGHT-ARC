@@ -669,10 +669,10 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 	nac_program_preblend_gamut(b->gmut_coef, gamut_mode, out_range,
 				   nac_effective_tx_rgb(), vpp_index);
 
-	/* Keep OSD1_HDR in bypass under HDR10 Peak output so overlay.py's
-	 * PQ-attenuated output_ink() displays at ~115 nits without double LUTs. */
-	if (out_range == 1)
-		VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(OSD1_HDR2_CTRL, 1, 13, 1, vpp_index);
+	/* Leave OSD1_HDR2_CTRL (0x38a0) bit 13 untouched (0 = HDR_BYPASS, as
+	 * programmed by amcsc_pip.c). Setting bit 13 = 1 enables the HDR2 core
+	 * while MATRIXO is off, stripping the +512 Cb/Cr offset and turning
+	 * the OSD menu bright green under VPP HDR10 Peak output. */
 
 	{
 		int want_dither = READ_ONCE(nac_cfg.dither_8bit) ? 1 : 0;

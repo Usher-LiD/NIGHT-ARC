@@ -660,8 +660,9 @@ class Candidate08VerificationSuite(unittest.TestCase):
         self.assertEqual(st_ll["signal_mode"], "lldv")
         self.assertEqual(st_ll["output_range"], "hdr10_peak")
         self.assertEqual(st_ll["gamut_mode"], "bt2020")
-        # OSD1_HDR2_CTRL (0x38a0) bit 13 == 1 (HDR_BYPASS) so overlay.py output_ink() isn't double-attenuated
-        self.assertEqual((k.sim_get_vpp_reg(0x38a0) >> 13) & 1, 1)
+        # OSD1_HDR2_CTRL (0x38a0) bit 13 must stay 0 (HDR_BYPASS as configured by amcsc_pip.c);
+        # setting bit 13 = 1 enables HDR2 core with MATRIXO off and turns OSD bright green!
+        self.assertEqual((k.sim_get_vpp_reg(0x38a0) >> 13) & 1, 0)
 
         # 5. Closed-loop T7 HPLL_CTRL1 PI Genlock Servo test
         # Plant model: vtotal=2250, target=2250/6=375. Start at line=415 (+40 lines phase offset).

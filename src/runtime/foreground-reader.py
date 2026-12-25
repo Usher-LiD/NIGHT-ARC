@@ -639,8 +639,12 @@ void main(){
             # 1080p/2K <=30p and 4K23.976/24/25 use FP32 Tetrahedral; 4K29.97/30 stays single-fetch GL_LINEAR.
             self.base_use_tetra=1 if (FRAME_W<3840 or rate100<=2550) else 0
         self.active_use_tetra=self.base_use_tetra
-        self.tetra_budget_ms=(100000.0/max(rate100,2390))-2.5
+        period_ms=100000.0/max(rate100,2390)
+        self.tetra_budget_ms=period_ms-1.5
+        self.tetra_recover_ms=self.tetra_budget_ms-9.7
+        self.tetra_rebuild_credit_ms=5.0
         self.tetra_slow_streak=0
+        self.tetra_fast_streak=0
         self.tetra_budget_backoff=False
         set_u1i=fun(lib,'glUniform1i',None,[i,i])
         def set_tetra_gear(flag):
@@ -652,17 +656,34 @@ void main(){
                 self.program(prog_id)
                 set_u1i(loc_id,gear)
             self.restore()
-        def note_frame_gpu_ms(gpu_ms,panel_open=False):
+        def note_frame_gpu_ms(gpu_ms,panel_open=False,rebuilt=None):
             if not self.tetra_auto or self.base_use_tetra==0 or FRAME_W<3840:
                 return
-            if not panel_open and not self.tetra_budget_backoff:
-                if gpu_ms>self.tetra_budget_ms:
+            if panel_open:
+                self.tetra_fast_streak=0
+                return
+            is_rebuilt=bool(getattr(self,'table_rebuilt',False)) if rebuilt is None else bool(rebuilt)
+            steady_ms=max(0.0,gpu_ms-(self.tetra_rebuild_credit_ms if is_rebuilt else 0.0))
+            if not self.tetra_budget_backoff:
+                if steady_ms>self.tetra_budget_ms:
                     self.tetra_slow_streak+=1
-                    if self.tetra_slow_streak>=4:
+                    if self.tetra_slow_streak>=6:
                         self.tetra_budget_backoff=True
+                        self.tetra_slow_streak=0
+                        self.tetra_fast_streak=0
                         set_tetra_gear(0)
                 else:
                     self.tetra_slow_streak=0
+            else:
+                if steady_ms<=self.tetra_recover_ms:
+                    self.tetra_fast_streak+=1
+                    if self.tetra_fast_streak>=48:
+                        self.tetra_budget_backoff=False
+                        self.tetra_fast_streak=0
+                        self.tetra_slow_streak=0
+                        set_tetra_gear(self.base_use_tetra)
+                else:
+                    self.tetra_fast_streak=0
         self.set_tetra_gear=set_tetra_gear
         self.note_frame_gpu_ms=note_frame_gpu_ms
         def compile_pass(body,vertex=None):
@@ -1570,7 +1591,7 @@ void storePair(ivec2 k,uvec4 code){
         self.map_selected()
         fixed_new=self.observe()
         print('metadata_control',json.dumps([fixed_old,fixed_new]),flush=True)
-        if abs(fixed_old['rgb_pq'][0]-fixed_new['rgb_pq'][0])<1/1023:
+        if max(abs(a-b) for a,b in zip(fixed_old['rgb_pq'],fixed_new['rgb_pq']))<1/1023:
             raise RuntimeError('Changing only scene metadata did not affect the curve')
         self.restore()
         self.clear_pair(0x1800,0,(C.c_uint*4)(560,512,560,512))
