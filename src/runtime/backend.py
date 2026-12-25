@@ -684,6 +684,12 @@ def calibration_value(screen,key):
     if key=="vpp_adapt_speed":
         val=_read_setting(screen,key)
         return val if val in VPP_ADAPT_SPEEDS else "normal"
+    if key=="lut3d_enabled":
+        val=_read_setting(screen,key)
+        return val if val in LUT3D_ENABLED_OPTIONS else "on"
+    if key=="lut3d_trc":
+        val=_read_setting(screen,key)
+        return val if val in LUT3D_TRC_OPTIONS else "auto"
     return _read_setting(screen,key)
 
 
@@ -788,6 +794,15 @@ def save_calibration(screen,key,value):
         if value not in VPP_HIGHLIGHT_COLORS: raise ValueError("无效的高光色彩倾向")
     elif key=="vpp_adapt_speed":
         if value not in VPP_ADAPT_SPEEDS: raise ValueError("无效的动态适应速度")
+    elif key=="lut3d_enabled":
+        if value not in LUT3D_ENABLED_OPTIONS: raise ValueError("无效的 3D-LUT 开关")
+    elif key in ("lut3d_trc","lut3d_bt709_trc","lut3d_dci_p3_trc","lut3d_bt2020_trc"):
+        if value not in LUT3D_TRC_OPTIONS: raise ValueError("无效的 3D-LUT Gamma 基准")
+        migrate_legacy_lut3d(screen)
+        if key=="lut3d_trc":
+            tslot,_=resolve_active_lut3d_slot(screen)
+            eff_slot=tslot if tslot in LUT3D_SLOTS else _first_bound_lut3d_slot(screen) or "bt2020"
+            key=f"lut3d_{eff_slot}_trc"
     elif key in ("peak","black"):
         try:
             other = "black" if key=="peak" else "peak"
@@ -1092,6 +1107,11 @@ def vpp_status():
         "hdr10p_active": 0,
         "output_range": 0,
         "gamut_mode": 0,
+        "lut3d_en": 0,
+        "sdr_lut3d_en": 0,
+        "lut3d_loaded": 0,
+        "lut3d_active": 0,
+        "lut3d_active_slot": -1,
         "scene_peak_nits": 0,
         "scene_avg_nits": 0,
         "cut_count": 0,
@@ -1220,6 +1240,27 @@ def vpp_engine_active(rx=None):
     return vpp_status().get("active") == 1
 
 
+LUT3D_SLOTS = ("bt709", "dci_p3", "bt2020")
+LUT3D_SLOT_LABELS = {
+    "bt709": "BT.709",
+    "dci_p3": "DCI-P3",
+    "bt2020": "BT.2020",
+}
+LUT3D_ENABLED_OPTIONS = {"on": "开启", "off": "关闭"}
+LUT3D_TRC_OPTIONS = {
+    "auto": "自动识别",
+    "bt1886": "BT.1886",
+    "gamma22": "Gamma 2.2",
+    "gamma24": "Gamma 2.4",
+}
+LUT3D_TRC_LABELS = {"bt1886": "BT.1886", "gamma22": "Gamma 2.2", "gamma24": "Gamma 2.4"}
+LUT3D_MAX_BYTES = 12 * 1024 * 1024
+_CACHED_CUBE_BYTES = {}
+_CACHED_VPP_BLOBS = (None, None, None, None, None, 0)
+_CACHED_DIRECT_LUT3D_BLOBS = {}
+_LAST_VPP_LUT3D_DIGEST = [None, None, None]
+
+
 def _load_vpp_blob_builder():
     for candidate in (Path(__file__).with_name("night-arc-map.so"), Path.cwd() / "night-arc-map.so"):
         if candidate.is_file():
@@ -1243,6 +1284,709 @@ def _load_vpp_blob_builder():
                 fn.restype = ctypes.c_int
                 return fn
     return None
+
+
+def _load_vpp_calibrated_blob_builder():
+    for candidate in (Path(__file__).with_name("night-arc-map.so"), Path.cwd() / "night-arc-map.so"):
+        if candidate.is_file():
+            try:
+                lib = ctypes.CDLL(str(candidate))
+            except OSError:
+                continue
+            if hasattr(lib, "nac_vpp_build_calibrated_blobs"):
+                fn = lib.nac_vpp_build_calibrated_blobs
+                fn.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_int),
+                ]
+                fn.restype = ctypes.c_int
+                return fn
+    return None
+
+
+def _load_vpp_direct_lut3d_builder():
+    for candidate in (Path(__file__).with_name("night-arc-map.so"), Path.cwd() / "night-arc-map.so"):
+        if candidate.is_file():
+            try:
+                lib = ctypes.CDLL(str(candidate))
+            except OSError:
+                continue
+            if hasattr(lib, "nac_vpp_build_direct_lut3d_blob"):
+                fn = lib.nac_vpp_build_direct_lut3d_blob
+                fn.argtypes = [
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                ]
+                fn.restype = ctypes.c_int
+                return fn
+    return None
+
+
+def _load_cube_validator():
+    for candidate in (Path(__file__).with_name("night-arc-map.so"), Path.cwd() / "night-arc-map.so"):
+        if candidate.is_file():
+            try:
+                lib = ctypes.CDLL(str(candidate))
+            except OSError:
+                continue
+            if hasattr(lib, "nac_validate_cube_lut_ex"):
+                fn = lib.nac_validate_cube_lut_ex
+                fn.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int)]
+                fn.restype = ctypes.c_int
+                return fn
+    return None
+
+
+def _python_validate_cube_bytes(raw_bytes):
+    if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError("无效的 .cube 校色文件")
+    data = bytes(raw_bytes)
+    if not (0 < len(data) <= LUT3D_MAX_BYTES):
+        raise ValueError("无效的 .cube 校色文件（大小须在 12 MiB 以内）")
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("无效的 .cube 校色文件（非 UTF-8 文本）") from exc
+    lines = text.splitlines()
+    has_1d = False
+    size_3d = 0
+    dmin = [0.0, 0.0, 0.0]
+    dmax = [1.0, 1.0, 1.0]
+    data_start = None
+    for idx, raw_line in enumerate(lines):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        c0 = stripped[0]
+        if c0 in "0123456789-+." and (len(stripped) == 1 or stripped[1] in "0123456789.eE "):
+            if raw_line[0] not in "0123456789-":
+                raise ValueError("无效的 .cube 校色文件（数据行首列格式异常）")
+            data_start = idx
+            break
+        if c0 == "#":
+            continue
+        up = stripped.split(None, 1)
+        kw = up[0]
+        rest = up[1].strip() if len(up) > 1 else ""
+        if kw == "LUT_1D_SIZE":
+            has_1d = True
+        elif kw == "LUT_3D_SIZE":
+            if not rest.isdecimal():
+                raise ValueError("无效的 .cube 校色文件（LUT_3D_SIZE 格式错误）")
+            size_3d = int(rest)
+        elif kw in ("LUT_1D_INPUT_RANGE", "LUT_3D_INPUT_RANGE"):
+            parts = rest.split()
+            if len(parts) != 2:
+                raise ValueError("不支持自定义 INPUT_RANGE 的 .cube 校色表")
+            try:
+                r0, r1 = float(parts[0]), float(parts[1])
+            except ValueError as exc:
+                raise ValueError("不支持自定义 INPUT_RANGE 的 .cube 校色表") from exc
+            if abs(r0) > 1e-4 or abs(r1 - 1.0) > 1e-4:
+                raise ValueError("不支持非 [0, 1] 输入范围的 .cube 校色表")
+        elif kw in ("DOMAIN_MIN", "DOMAIN_MAX"):
+            parts = rest.split()
+            if len(parts) != 3:
+                raise ValueError("无效的 .cube DOMAIN 范围声明")
+            try:
+                vals = [float(x) for x in parts]
+            except ValueError as exc:
+                raise ValueError("无效的 .cube DOMAIN 范围声明") from exc
+            if kw == "DOMAIN_MIN":
+                dmin = vals
+            else:
+                dmax = vals
+    if has_1d:
+        raise ValueError("检测到 1D 或 1D+3D 复合校色表，请导出纯 3D .cube 格式（17³ 至 65³）")
+    if size_3d < 17 or size_3d > 65:
+        raise ValueError("仅支持 17³ 至 65³ 标准三维立方 .cube 校色表")
+    if any((dmax[c] - dmin[c]) < 1e-6 for c in range(3)):
+        raise ValueError("无效的 .cube DOMAIN 范围声明")
+    if data_start is None:
+        raise ValueError("无效的 .cube 校色文件（缺少三维网格数据）")
+    tokens = " ".join(lines[data_start:]).split()
+    expected = size_3d * size_3d * size_3d * 3
+    if len(tokens) < expected:
+        raise ValueError("无效的 .cube 校色文件（网格顶点数量不足）")
+    for tok in (tokens[0], tokens[1], tokens[2], tokens[expected - 3], tokens[expected - 2], tokens[expected - 1]):
+        try:
+            float(tok)
+        except ValueError as exc:
+            raise ValueError("无效的 .cube 校色文件（包含非法浮点数值）") from exc
+    return size_3d
+
+
+def validate_cube_bytes(raw_bytes):
+    if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError("无效的 .cube 校色文件")
+    data = bytes(raw_bytes)
+    if not (0 < len(data) <= LUT3D_MAX_BYTES):
+        raise ValueError("无效的 .cube 校色文件（大小须在 12 MiB 以内）")
+    c_val = _load_cube_validator()
+    if c_val is not None:
+        err = ctypes.c_int(0)
+        grid = int(c_val(data, len(data), ctypes.byref(err)))
+        if grid >= 17 and grid <= 65:
+            return grid
+        code = err.value
+        if code == -2:
+            raise ValueError("检测到 1D 或 1D+3D 复合校色表，请导出纯 3D .cube 格式（17³ 至 65³）")
+        if code == -3:
+            raise ValueError("不支持非 [0, 1] 输入范围的 .cube 校色表")
+        if code == -4:
+            raise ValueError("仅支持 17³ 至 65³ 标准三维立方 .cube 校色表")
+        raise ValueError("无效的 .cube 校色文件，仅支持 17³ 至 65³ 标准三维立方表")
+    return _python_validate_cube_bytes(data)
+
+
+def detect_cube_trc(raw_bytes, filename=""):
+    head = bytes(raw_bytes[:16384]).decode("utf-8", errors="ignore") if raw_bytes else ""
+    header_lines = []
+    for line in head.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s[0] in "0123456789-+" and not s.upper().startswith(("1886", "2.2", "2.4")):
+            break
+        if s.startswith("#") or s.upper().startswith("TITLE"):
+            header_lines.append(s)
+    for corpus in ("\n".join(header_lines), str(filename or "")):
+        if not corpus:
+            continue
+        low = corpus.lower()
+        if re.search(r"(?:bt|rec)\.?\s*1886|\b1886\b", low):
+            return "bt1886", True
+        if re.search(r"(?:gamma|trc|tone\s*curve|eotf)[^0-9\n]{0,14}2\.4\b|\bg2\.?4\b|(?:^|[-_ (\[])2\.4(?:$|[-_ )\]\.])", low):
+            return "gamma24", True
+        if re.search(r"(?:gamma|trc|tone\s*curve|eotf)[^0-9\n]{0,14}2\.2\b|\bsrgb\b|\bg2\.?2\b|(?:^|[-_ (\[])2\.2(?:$|[-_ )\]\.])", low):
+            return "gamma22", True
+    return "bt1886", False
+
+
+def detect_cube_gamut(raw_bytes, filename=""):
+    head = bytes(raw_bytes[:16384]).decode("utf-8", errors="ignore") if raw_bytes else ""
+    header_lines = []
+    for line in head.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s[0] in "0123456789-+":
+            break
+        if s.startswith("#") or s.upper().startswith("TITLE"):
+            header_lines.append(s)
+    for corpus in ("\n".join(header_lines), str(filename or "")):
+        if not corpus:
+            continue
+        low = corpus.lower()
+        if re.search(r"(?:bt|rec)\.?\s*2020|\b2020\b", low):
+            return "bt2020"
+        if re.search(r"dci[-_ ]*p3|display[-_ ]*p3|\bp3[-_ ]*d65\b|(?:^|[-_ (\[])p3(?:$|[-_ )\]\.])", low):
+            return "dci_p3"
+        if re.search(r"(?:bt|rec)\.?\s*709|\b709\b", low):
+            return "bt709"
+    return ""
+
+
+def lut3d_slot_cube_path(screen, slot):
+    if slot not in LUT3D_SLOTS:
+        raise ValueError("未知的 3D-LUT 色域槽位")
+    return Path(screen) / f"lut3d_{slot}.cube"
+
+
+def _lut3d_slot_meta_key(slot, field):
+    return f"lut3d_{slot}_{field}"
+
+
+def _first_bound_lut3d_slot(screen):
+    if screen is None:
+        return None
+    for slot in ("bt2020", "dci_p3", "bt709"):
+        if (Path(screen) / f"lut3d_{slot}.cube").is_file():
+            return slot
+    return None
+
+
+def _resolve_mapped_gamut_slot(screen=None, edid=None):
+    pref = (calibration_value(screen, "sdr_gamut") if screen is not None else "") or "auto"
+    if pref in LUT3D_SLOTS:
+        return pref
+    try:
+        if edid is None:
+            edid = downstream_edid()
+        from nac_output_format import RX_COLORSPACE_MAP, resolve_sdr_gamut
+        tx = fields("/sys/class/amhdmitx/amhdmitx0/config")
+        cs = RX_COLORSPACE_MAP.get(tx.get("Colourspace", ""), "") or os.environ.get("NAC_ACTIVE_COLORSPACE") or "y444"
+        gm, _ = resolve_sdr_gamut(edid, color_space=cs, sdr_gamut_pref=pref)
+        if gm in LUT3D_SLOTS:
+            return gm
+    except (OSError, ValueError, ImportError):
+        pass
+    return "bt2020"
+
+
+def migrate_legacy_lut3d(screen, edid=None):
+    if screen is None:
+        return
+    screen = Path(screen)
+    legacy_cube = screen / "display.cube"
+    if not legacy_cube.is_file():
+        return
+    if any((screen / f"lut3d_{s}.cube").is_file() for s in LUT3D_SLOTS):
+        _safe_unlink(legacy_cube)
+        return
+    raw = b""
+    try:
+        raw = legacy_cube.read_bytes()
+    except OSError:
+        return
+    old_name = _read_setting(screen, "lut3d_name") or "display.cube"
+    det_gamut = detect_cube_gamut(raw, old_name)
+    slot = det_gamut if det_gamut in LUT3D_SLOTS else _resolve_mapped_gamut_slot(screen, edid)
+    try:
+        os.replace(legacy_cube, screen / f"lut3d_{slot}.cube")
+        for old_k, field in (
+            ("lut3d_name", "name"),
+            ("lut3d_grid", "grid"),
+            ("lut3d_trc", "trc"),
+            ("lut3d_detected_trc", "detected_trc"),
+            ("lut3d_detected_auto", "detected_auto"),
+        ):
+            val = _read_setting(screen, old_k)
+            if val:
+                _write_setting(screen, _lut3d_slot_meta_key(slot, field), val)
+            _safe_unlink(screen / old_k)
+        if det_gamut:
+            _write_setting(screen, _lut3d_slot_meta_key(slot, "detected_gamut"), det_gamut)
+    except OSError:
+        pass
+
+
+def effective_lut3d_trc(screen=None, slot=None):
+    if screen is None:
+        try:
+            screen = calibration_path()
+        except (OSError, ValueError):
+            return "bt1886"
+    migrate_legacy_lut3d(screen)
+    if slot not in LUT3D_SLOTS:
+        tslot, _ = resolve_active_lut3d_slot(screen)
+        slot = tslot if tslot in LUT3D_SLOTS else (_first_bound_lut3d_slot(screen) or "bt2020")
+    pref = calibration_value(screen, _lut3d_slot_meta_key(slot, "trc")) or "auto"
+    if pref in ("bt1886", "gamma22", "gamma24"):
+        return pref
+    det = _read_setting(screen, _lut3d_slot_meta_key(slot, "detected_trc"))
+    return det if det in ("bt1886", "gamma22", "gamma24") else "bt1886"
+
+
+def _is_sdr2020_passthrough(rx_now):
+    try:
+        st = vpp_status()
+        if st.get("signal_mode") == "sdr2020":
+            return True
+    except (OSError, ValueError):
+        pass
+    tx = fields("/sys/class/amhdmitx/amhdmitx0/config")
+    if "BT.2020" in str(tx.get("Colourimetry", "")).upper():
+        return True
+    if rx_now and "2020" in str(rx_now.get("Colorimetry", "")):
+        return True
+    return False
+
+
+def resolve_active_lut3d_slot(screen=None, *, edid=None, rx=None, route=None):
+    """Determine (target_slot, route_stage) for the live video path.
+
+    route_stage is one of:
+    - 'gpu_65'                  : GPU 81^3 HDR/LLDV -> SDR tone mapping
+    - 'vpp_hybrid_17'           : VPP 149pt+17^3 HDR/LLDV -> SDR tone mapping
+    - 'vpp_direct_17'           : VPP Direct 17^3 SDR native passthrough
+    - 'bypassed_hdr10_peak'     : VPP HDR10 Peak-Capped PQ output (auto-bypassed)
+    - 'bypassed_hdr_passthrough': HDR10 / 10+ / HLG / Vivid / LLDV / TV-LED DV passthrough (auto-bypassed)
+    - 'waiting_signal'          : No locked HDMI input yet (armed)
+    """
+    if edid is None:
+        try:
+            edid = downstream_edid()
+        except (OSError, ValueError):
+            edid = None
+    if screen is None and edid is not None:
+        screen = CONFIG_DIR / "screens" / hashlib.sha256(edid).hexdigest()
+
+    route_now = route if isinstance(route, str) else display_route()
+    rx_now = locked_input() if rx is None else rx
+    vpp_mapped = route_now == "VPP 映射"
+    gpu_mapped = (route_now in ("81³ 映射", "逐帧映射")) or (mapping_requested() and _in_gpu_film_session())
+    vpp_now = vpp_mapped or vpp_engine_active(rx_now)
+    eff_range = effective_vpp_output_range(screen, edid)
+
+    if (vpp_mapped or (vpp_now and mapping_requested())) and eff_range == "hdr10_peak":
+        return None, "bypassed_hdr10_peak"
+
+    if vpp_mapped or gpu_mapped:
+        details = mapped_route_details()
+        gm = details.get("gamut_mode") if isinstance(details, dict) else None
+        if gm not in LUT3D_SLOTS:
+            gm = _resolve_mapped_gamut_slot(screen, edid)
+        return gm, ("vpp_hybrid_17" if vpp_mapped else "gpu_65")
+
+    # Native passthrough / waiting state
+    rate_s = str((rx_now or {}).get("Frame Rate", "")).strip()
+    has_live_rx = bool(rx_now) and rate_s.isdecimal() and int(rate_s) > 0
+    if not has_live_rx:
+        # When mocked in tests with route == "原生直通" and no hardware sysfs, check if HDR EOTF was provided
+        if rx_now and rx_now.get("HDR EOTF") == "SDR" and str(rx_now.get("Dolby Vision", "0")).strip() in ("0", ""):
+            slot = "bt2020" if _is_sdr2020_passthrough(rx_now) else "bt709"
+            return slot, "vpp_direct_17"
+        return "bt709", "waiting_signal"
+
+    hdr_now = input_hdr_text(rx_now)
+    dv_raw = str(rx_now.get("Dolby Vision", "0")).strip()
+    eotf_raw = str(rx_now.get("HDR EOTF", "")).strip()
+    tx_eotf = str(fields("/sys/class/amhdmitx/amhdmitx0/config").get("EOTF", "")).strip().upper()
+    if (
+        hdr_now != "SDR"
+        or dv_raw not in ("0", "")
+        or eotf_raw not in ("SDR", "", "—")
+        or tx_eotf.startswith(("HDR", "HLG", "DOLBY", "DV", "PQ"))
+    ):
+        return None, "bypassed_hdr_passthrough"
+
+    slot = "bt2020" if _is_sdr2020_passthrough(rx_now) else "bt709"
+    return slot, "vpp_direct_17"
+
+
+def list_lut3d_catalog():
+    search_env = os.environ.get("NAC_LUT_SEARCH_DIRS", "").strip()
+    cand_dirs = []
+    if search_env:
+        for part in search_env.split(os.pathsep):
+            if part.strip():
+                cand_dirs.append((Path(part.strip()), "NAC-LUT"))
+    else:
+        for media_root in (Path("/var/media"), Path("/media"), Path("/run/media")):
+            try:
+                mounts = sorted(media_root.iterdir()) if media_root.is_dir() else []
+            except OSError:
+                mounts = []
+            for mnt in mounts:
+                if not mnt.is_dir():
+                    continue
+                try:
+                    for sub in sorted(mnt.iterdir()):
+                        if sub.is_dir() and not sub.is_symlink() and sub.name.lower() == "nac-lut":
+                            cand_dirs.append((sub, mnt.name))
+                except OSError:
+                    continue
+        for local_parent, label in (
+            (Path("/storage"), "本机存储"),
+            (CONFIG_DIR, "本机配置"),
+            (Path(__file__).resolve().parent.parent.parent, "内置测试"),
+        ):
+            try:
+                entries = sorted(local_parent.iterdir()) if local_parent.is_dir() else []
+            except OSError:
+                entries = []
+            for sub in entries:
+                if sub.is_dir() and not sub.is_symlink() and sub.name.lower() == "nac-lut":
+                    cand_dirs.append((sub, label))
+
+    seen = set()
+    items = []
+    for folder, src_label in cand_dirs:
+        try:
+            files = sorted(folder.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            continue
+        for f in files:
+            fname = f.name
+            if fname.startswith(".") or fname.startswith("._") or not fname.lower().endswith(".cube"):
+                continue
+            try:
+                if f.is_symlink() or not f.is_file():
+                    continue
+                resolved = str(f.resolve())
+                if resolved in seen:
+                    continue
+                st = f.stat()
+            except OSError:
+                continue
+            if not (0 < st.st_size <= LUT3D_MAX_BYTES):
+                continue
+            seen.add(resolved)
+            items.append({
+                "name": fname,
+                "stem": fname[:-5],
+                "path": resolved,
+                "source": src_label,
+                "size": st.st_size,
+            })
+    return items
+
+
+def _sanitize_cube_filename(filename):
+    base = Path(str(filename or "display.cube")).name.strip()
+    base = "".join(ch for ch in base if ord(ch) >= 32 and ch not in '/\\:*?"<>|')
+    if not base or base in (".", ".."):
+        base = "display.cube"
+    if not base.lower().endswith(".cube"):
+        base += ".cube"
+    return base[:96]
+
+
+def save_screen_lut3d(screen, filename, raw_bytes, slot=None):
+    if screen != calibration_path():
+        raise ValueError("显示设备已更换，请刷新后重试")
+    migrate_legacy_lut3d(screen)
+    if slot is None:
+        tslot, _ = resolve_active_lut3d_slot(screen)
+        slot = tslot if tslot in LUT3D_SLOTS else _resolve_mapped_gamut_slot(screen)
+    if slot not in LUT3D_SLOTS:
+        raise ValueError("无效的 3D-LUT 色域槽位")
+    data = bytes(raw_bytes)
+    grid_n = validate_cube_bytes(data)
+    safe_name = _sanitize_cube_filename(filename)
+    det_trc, det_auto = detect_cube_trc(data, safe_name)
+    det_gamut = detect_cube_gamut(data, safe_name)
+    screen.mkdir(parents=True, exist_ok=True)
+    dest_cube = lut3d_slot_cube_path(screen, slot)
+    tmp_cube = screen / f"lut3d_{slot}.cube.tmp"
+    with tmp_cube.open("wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_cube, dest_cube)
+    _write_setting(screen, _lut3d_slot_meta_key(slot, "name"), safe_name)
+    _write_setting(screen, _lut3d_slot_meta_key(slot, "grid"), str(grid_n))
+    _write_setting(screen, _lut3d_slot_meta_key(slot, "detected_trc"), det_trc)
+    _write_setting(screen, _lut3d_slot_meta_key(slot, "detected_auto"), "1" if det_auto else "0")
+    if det_gamut:
+        _write_setting(screen, _lut3d_slot_meta_key(slot, "detected_gamut"), det_gamut)
+    else:
+        _safe_unlink(screen / _lut3d_slot_meta_key(slot, "detected_gamut"))
+    _write_setting(screen, "lut3d_enabled", "on")
+    if not _read_setting(screen, _lut3d_slot_meta_key(slot, "trc")):
+        _write_setting(screen, _lut3d_slot_meta_key(slot, "trc"), "auto")
+    sync_vpp_hardware(screen)
+    return {
+        "ok": True,
+        "slot": slot,
+        "name": safe_name,
+        "grid": grid_n,
+        "detected_trc": det_trc,
+        "detected_auto": det_auto,
+        "detected_gamut": det_gamut,
+    }
+
+
+def import_screen_lut3d_from_path(screen, src_path, slot=None):
+    target = Path(str(src_path))
+    allowed = {item["path"] for item in list_lut3d_catalog()}
+    try:
+        resolved = str(target.resolve())
+    except OSError as exc:
+        raise ValueError("无法读取所选 .cube 文件") from exc
+    if resolved not in allowed:
+        raise ValueError("仅允许从专用 NAC-LUT 目录导入 .cube 校色文件")
+    try:
+        raw_bytes = Path(resolved).read_bytes()
+    except OSError as exc:
+        raise ValueError("读取 .cube 校色文件失败") from exc
+    return save_screen_lut3d(screen, Path(resolved).name, raw_bytes, slot=slot)
+
+
+def clear_screen_lut3d(screen, slot=None):
+    global _LAST_VPP_HW_COMMIT, _LAST_VPP_LUT3D_DIGEST
+    if screen != calibration_path():
+        raise ValueError("显示设备已更换，请刷新后重试")
+    migrate_legacy_lut3d(screen)
+    if slot in (None, "", "all"):
+        target_slots = LUT3D_SLOTS
+    elif slot in LUT3D_SLOTS:
+        target_slots = (slot,)
+    else:
+        raise ValueError("无效的 3D-LUT 色域槽位")
+
+    for s in target_slots:
+        for fname in (
+            f"lut3d_{s}.cube",
+            f"lut3d_{s}.cube.tmp",
+            _lut3d_slot_meta_key(s, "name"),
+            _lut3d_slot_meta_key(s, "grid"),
+            _lut3d_slot_meta_key(s, "trc"),
+            _lut3d_slot_meta_key(s, "detected_trc"),
+            _lut3d_slot_meta_key(s, "detected_auto"),
+            _lut3d_slot_meta_key(s, "detected_gamut"),
+        ):
+            _safe_unlink(screen / fname)
+    if len(target_slots) == len(LUT3D_SLOTS):
+        for legacy_f in ("display.cube", "display.cube.tmp", "lut3d_name", "lut3d_grid",
+                         "lut3d_trc", "lut3d_detected_trc", "lut3d_detected_auto"):
+            _safe_unlink(screen / legacy_f)
+
+    _LAST_VPP_HW_COMMIT = ("", None, "")
+    _LAST_VPP_LUT3D_DIGEST = [None, None, None]
+    if not _in_gpu_film_session() and VPP_SYSFS_CFG.exists():
+        try:
+            if len(target_slots) == len(LUT3D_SLOTS):
+                VPP_SYSFS_CFG.write_text("lut3d_en=0 sdr_lut3d_en=0 lut3d_clear=1\n")
+            else:
+                clear_cmds = []
+                if slot == "bt709":
+                    clear_cmds.append("lut3d_clear_slot=1")
+                elif slot == "bt2020":
+                    clear_cmds.append("lut3d_clear_slot=2")
+                if slot == _resolve_mapped_gamut_slot(screen):
+                    clear_cmds.append("lut3d_clear_slot=0")
+                if clear_cmds:
+                    VPP_SYSFS_CFG.write_text(" ".join(clear_cmds) + "\n")
+        except OSError:
+            pass
+    sync_vpp_hardware(screen)
+    return {"ok": True, "cleared": list(target_slots)}
+
+
+def _read_slot_lut3d_info(screen, slot):
+    cube_file = lut3d_slot_cube_path(screen, slot)
+    present = cube_file.is_file()
+    name = _read_setting(screen, _lut3d_slot_meta_key(slot, "name")) if present else ""
+    if present and not name:
+        name = f"lut3d_{slot}.cube"
+    grid_s = _read_setting(screen, _lut3d_slot_meta_key(slot, "grid")) if present else ""
+    grid = int(grid_s) if grid_s.isdecimal() else 0
+    trc_pref = calibration_value(screen, _lut3d_slot_meta_key(slot, "trc")) or "auto"
+    if trc_pref not in LUT3D_TRC_OPTIONS:
+        trc_pref = "auto"
+    det_trc = _read_setting(screen, _lut3d_slot_meta_key(slot, "detected_trc")) or "bt1886"
+    if det_trc not in ("bt1886", "gamma22", "gamma24"):
+        det_trc = "bt1886"
+    det_auto = (_read_setting(screen, _lut3d_slot_meta_key(slot, "detected_auto")) == "1") if present else False
+    det_gamut = (_read_setting(screen, _lut3d_slot_meta_key(slot, "detected_gamut")) or "") if present else ""
+    eff_trc = trc_pref if trc_pref in ("bt1886", "gamma22", "gamma24") else det_trc
+    return {
+        "slot": slot,
+        "label": LUT3D_SLOT_LABELS[slot],
+        "present": present,
+        "name": name,
+        "grid": grid,
+        "trc": trc_pref,
+        "effective_trc": eff_trc,
+        "detected_trc": det_trc,
+        "detected_auto": det_auto,
+        "detected_gamut": det_gamut,
+    }
+
+
+def lut3d_status(screen=None, *, rx=None, route=None):
+    edid = None
+    try:
+        edid = downstream_edid()
+        if screen is None and edid is not None:
+            screen = CONFIG_DIR / "screens" / hashlib.sha256(edid).hexdigest()
+    except (OSError, ValueError):
+        pass
+    catalog = list_lut3d_catalog()
+    empty_slots = {
+        s: {
+            "slot": s,
+            "label": LUT3D_SLOT_LABELS[s],
+            "present": False,
+            "name": "",
+            "grid": 0,
+            "trc": "auto",
+            "effective_trc": "bt1886",
+            "detected_trc": "bt1886",
+            "detected_auto": False,
+            "detected_gamut": "",
+        }
+        for s in LUT3D_SLOTS
+    }
+    if screen is None:
+        return {
+            "present": False,
+            "any_present": False,
+            "bound_count": 0,
+            "bound_slots": [],
+            "enabled": False,
+            "master_enabled": True,
+            "target_slot": "bt709",
+            "route_stage": "waiting_signal",
+            "slots": empty_slots,
+            "name": "",
+            "grid": 0,
+            "trc": "auto",
+            "effective_trc": "bt1886",
+            "detected_trc": "bt1886",
+            "detected_auto": False,
+            "active_engine_mode": "off",
+            "catalog": catalog,
+        }
+
+    migrate_legacy_lut3d(screen, edid)
+    slots_info = {s: _read_slot_lut3d_info(screen, s) for s in LUT3D_SLOTS}
+    bound_slots = [s for s in LUT3D_SLOTS if slots_info[s]["present"]]
+    any_present = len(bound_slots) > 0
+    master_on = (calibration_value(screen, "lut3d_enabled") or "on") != "off"
+    enabled = any_present and master_on
+
+    target_slot, route_stage = resolve_active_lut3d_slot(screen, edid=edid, rx=rx, route=route)
+    focus_slot = target_slot if target_slot in LUT3D_SLOTS else (_first_bound_lut3d_slot(screen) or "bt2020")
+    focus_info = slots_info[focus_slot]
+
+    if not any_present or not master_on:
+        mode = "off"
+    elif route_stage == "bypassed_hdr10_peak":
+        mode = "bypassed_hdr10_peak"
+    elif route_stage == "bypassed_hdr_passthrough":
+        mode = "bypassed_hdr_passthrough"
+    elif target_slot in LUT3D_SLOTS and not slots_info[target_slot]["present"]:
+        mode = "slot_empty"
+    elif route_stage == "waiting_signal":
+        mode = "waiting_signal"
+    else:
+        mode = route_stage
+
+    return {
+        "present": any_present,
+        "slot_present": bool(target_slot in LUT3D_SLOTS and slots_info[target_slot]["present"]),
+        "any_present": any_present,
+        "bound_count": len(bound_slots),
+        "bound_slots": bound_slots,
+        "enabled": enabled,
+        "master_enabled": master_on,
+        "target_slot": target_slot,
+        "focus_slot": focus_slot,
+        "route_stage": route_stage,
+        "slots": slots_info,
+        "name": focus_info["name"],
+        "grid": focus_info["grid"],
+        "trc": focus_info["trc"],
+        "effective_trc": focus_info["effective_trc"],
+        "detected_trc": focus_info["detected_trc"],
+        "detected_auto": focus_info["detected_auto"],
+        "active_engine_mode": mode,
+        "catalog": catalog,
+    }
 
 
 def sync_vpp_hardware(screen=None, *, rx=None):
@@ -1419,37 +2163,115 @@ def sync_vpp_hardware(screen=None, *, rx=None):
     hl_int = {"vivid": 0, "natural": 1, "film": 2}.get(hl_color, 1)
     adapt_int = {"normal": 0, "calm": 1, "fast": 2}.get(adapt_speed, 0)
 
-    ctrl_text = (
-        f"enable={vpp_dtm_en} "
-        f"lldv_dtm={lldv_dtm_en} "
-        f"hdr10p_mode={hdr10p_mode_int} "
-        f"output_range={out_range_int} "
-        f"adapt_speed={adapt_int} "
-        f"genlock={1 if genlock_en else 0} "
-        f"dither_8bit={dither_8bit} "
-        f"gamut_mode={gamut_mode_int} "
-        f"{'' if _in_gpu_film_session() else 'll422_carrier=0 '}"
-        f"tx_rgb=-1 "
-        f"peak_nits={peak_int}\n"
-    )
-    global _LAST_VPP_HW_COMMIT
-    if vpp_dtm_en == 0 and _in_gpu_film_session() and VPP_SYSFS_CFG.exists():
+    global _LAST_VPP_HW_COMMIT, _LAST_VPP_LUT3D_DIGEST, _CACHED_CUBE_BYTES, _CACHED_VPP_BLOBS, _CACHED_DIRECT_LUT3D_BLOBS
+    in_gpu_session = _in_gpu_film_session()
+    if vpp_dtm_en == 0 and in_gpu_session and VPP_SYSFS_CFG.exists():
         try:
             cur_cfg = VPP_SYSFS_CFG.read_text()
             if (
                 ("enable=0\n" in cur_cfg or "enable=0 " in cur_cfg)
                 and ("lldv_dtm=0\n" in cur_cfg or "lldv_dtm=0 " in cur_cfg)
+                and ("sdr_lut3d_en=0\n" in cur_cfg or "sdr_lut3d_en=0 " in cur_cfg or "sdr_lut3d_en=" not in cur_cfg)
             ):
                 return
         except OSError:
             pass
+
+    if screen is not None:
+        migrate_legacy_lut3d(screen, edid)
+
+    def _read_cached_slot_cube(slot_name):
+        if screen is None or slot_name not in LUT3D_SLOTS:
+            return b"", None
+        cfile = lut3d_slot_cube_path(screen, slot_name)
+        if not cfile.is_file():
+            return b"", None
+        try:
+            st = cfile.stat()
+            if not (0 < st.st_size <= LUT3D_MAX_BYTES):
+                return b"", None
+            ckey = (str(cfile), st.st_mtime_ns, st.st_size)
+            cached = _CACHED_CUBE_BYTES.get(slot_name)
+            if cached and cached[0] == ckey:
+                return cached[1], ckey
+            raw = cfile.read_bytes()
+            _CACHED_CUBE_BYTES[slot_name] = (ckey, raw)
+            return raw, ckey
+        except OSError:
+            return b"", None
+
+    lut_master_on = (screen is not None) and ((calibration_value(screen, "lut3d_enabled") or "on") != "off")
+    cube_bytes = b""
+    cube_key = None
+    trc_code = 0
+    if lut_master_on and out_range_int == 0 and gamut_str in LUT3D_SLOTS:
+        cube_bytes, cube_key = _read_cached_slot_cube(gamut_str)
+        if cube_bytes:
+            eff_trc = effective_lut3d_trc(screen, slot=gamut_str)
+            trc_code = {"bt1886": 0, "gamma22": 1, "gamma24": 2}.get(eff_trc, 0)
+
     raw_blob = None
     blob_digest = None
-    builder = _load_vpp_blob_builder()
-    if builder is not None:
+    slot_blobs = [None, None, None]
+    slot_digests = [None, None, None]
+    has_lut3d = 0
+
+    cal_builder = _load_vpp_calibrated_blob_builder() if cube_bytes else None
+    std_builder = None if cal_builder is not None else _load_vpp_blob_builder()
+    active_builder_id = id(cal_builder) if cal_builder is not None else id(std_builder)
+    build_key = (
+        active_builder_id,
+        active_curve,
+        round(float(peak_nits), 4),
+        round(float(black_nits), 7),
+        round(float(gamma), 4),
+        out_range_int,
+        hl_int,
+        gamut_mode_int,
+        cube_key,
+        trc_code,
+    )
+    if (cal_builder is not None or std_builder is not None) and _CACHED_VPP_BLOBS[0] == build_key and cube_key is not None:
+        _, raw_blob, blob_digest, slot_blobs[0], slot_digests[0], has_lut3d = _CACHED_VPP_BLOBS
+    elif cal_builder is not None:
+        buf = ctypes.create_string_buffer(65536)
+        lut_buf = ctypes.create_string_buffer(32768)
+        has_flag = ctypes.c_int(0)
+        try:
+            n = cal_builder(
+                active_curve.encode("ascii"),
+                float(peak_nits),
+                float(black_nits),
+                float(gamma),
+                out_range_int,
+                hl_int,
+                gamut_mode_int,
+                cube_bytes,
+                len(cube_bytes),
+                trc_code,
+                buf,
+                65536,
+                lut_buf,
+                32768,
+                ctypes.byref(has_flag),
+            )
+        except Exception:
+            n = 0
+        if n > 0:
+            raw_blob = buf.raw[:n]
+            blob_digest = hashlib.sha256(raw_blob).hexdigest()
+            if has_flag.value == 1:
+                lut3d_size = 16 + 4913 * 3 * 2
+                if lut3d_size % 4:
+                    lut3d_size += 4 - (lut3d_size % 4)
+                slot_blobs[0] = lut_buf.raw[:lut3d_size]
+                slot_digests[0] = hashlib.sha256(slot_blobs[0]).hexdigest()
+                has_lut3d = 1
+            _CACHED_VPP_BLOBS = (build_key, raw_blob, blob_digest, slot_blobs[0], slot_digests[0], has_lut3d)
+    elif std_builder is not None:
         buf = ctypes.create_string_buffer(65536)
         try:
-            n = builder(
+            n = std_builder(
                 active_curve.encode("ascii"),
                 float(peak_nits),
                 float(black_nits),
@@ -1466,21 +2288,108 @@ def sync_vpp_hardware(screen=None, *, rx=None):
             raw_blob = buf.raw[:n]
             blob_digest = hashlib.sha256(raw_blob).hexdigest()
 
-    already_synced = False
+    # Build Direct 17^3 blobs for SDR Native Passthrough (slot 1 = BT.709, slot 2 = BT.2020)
+    direct_builder = _load_vpp_direct_lut3d_builder() if lut_master_on else None
+    if direct_builder is not None:
+        for slot_idx, gamut_slot in ((1, "bt709"), (2, "bt2020")):
+            s_bytes, s_key = _read_cached_slot_cube(gamut_slot)
+            if not s_bytes:
+                continue
+            d_cache_key = (id(direct_builder), slot_idx, s_key)
+            cached_d = _CACHED_DIRECT_LUT3D_BLOBS.get(slot_idx)
+            if cached_d and cached_d[0] == d_cache_key:
+                slot_blobs[slot_idx], slot_digests[slot_idx] = cached_d[1], cached_d[2]
+            else:
+                lut_buf = ctypes.create_string_buffer(32768)
+                try:
+                    dn = direct_builder(s_bytes, len(s_bytes), slot_idx, lut_buf, 32768)
+                except Exception:
+                    dn = 0
+                if dn > 0:
+                    raw_d = lut_buf.raw[:dn]
+                    dig_d = hashlib.sha256(raw_d).hexdigest()
+                    slot_blobs[slot_idx] = raw_d
+                    slot_digests[slot_idx] = dig_d
+                    _CACHED_DIRECT_LUT3D_BLOBS[slot_idx] = (d_cache_key, raw_d, dig_d)
+
+    has_any_sdr_direct = (slot_blobs[1] is not None) or (slot_blobs[2] is not None)
+    dv_raw_now = str((rx_now or {}).get("Dolby Vision", "0")).strip()
+    eotf_raw_now = str((rx_now or {}).get("HDR EOTF", "")).strip()
+    rate_raw_now = str((rx_now or {}).get("Frame Rate", "")).strip()
+    has_live_rx_now = bool(rx_now) and rate_raw_now.isdecimal() and int(rate_raw_now) > 0
+    is_hdr_passthrough_now = (
+        has_live_rx_now
+        and (
+            hdr_now != "SDR"
+            or dv_raw_now not in ("0", "")
+            or eotf_raw_now not in ("SDR", "", "—")
+        )
+    )
+    lut3d_en_int = 1 if (vpp_dtm_en and has_lut3d == 1) else 0
+    sdr_lut3d_en_int = 1 if (
+        not in_gpu_session
+        and vpp_dtm_en == 0
+        and mapping_en == 0
+        and lut_master_on
+        and has_any_sdr_direct
+        and not is_hdr_passthrough_now
+    ) else 0
+
+    clear_slot_tokens = []
     cfg_key = str(VPP_SYSFS_CFG)
-    if _LAST_VPP_HW_COMMIT == (cfg_key, blob_digest, ctrl_text):
+    for s_idx in range(3):
+        if slot_blobs[s_idx] is None and _LAST_VPP_LUT3D_DIGEST[s_idx] is not None:
+            clear_slot_tokens.append(f"lut3d_clear_slot={s_idx} ")
+            _LAST_VPP_LUT3D_DIGEST[s_idx] = None
+
+    ctrl_text = (
+        f"enable={vpp_dtm_en} "
+        f"lldv_dtm={lldv_dtm_en} "
+        f"hdr10p_mode={hdr10p_mode_int} "
+        f"output_range={out_range_int} "
+        f"adapt_speed={adapt_int} "
+        f"genlock={1 if genlock_en else 0} "
+        f"dither_8bit={dither_8bit} "
+        f"gamut_mode={gamut_mode_int} "
+        f"lut3d_en={lut3d_en_int} "
+        f"sdr_lut3d_en={sdr_lut3d_en_int} "
+        f"{''.join(clear_slot_tokens)}"
+        f"{'' if in_gpu_session else 'll422_carrier=0 '}"
+        f"tx_rgb=-1 "
+        f"peak_nits={peak_int}\n"
+    )
+
+    slots_match = all(
+        (slot_blobs[i] is None) or (_LAST_VPP_LUT3D_DIGEST[i] == (cfg_key, slot_digests[i]))
+        for i in range(3)
+    )
+    already_synced = False
+    if _LAST_VPP_HW_COMMIT == (cfg_key, blob_digest, ctrl_text) and slots_match and not clear_slot_tokens:
         try:
             cur_cfg = VPP_SYSFS_CFG.read_text()
             if (
                 ("blob_ready=1" in cur_cfg or raw_blob is None)
                 and (f"enable={vpp_dtm_en}\n" in cur_cfg or f"enable={vpp_dtm_en} " in cur_cfg)
                 and (f"lldv_dtm={lldv_dtm_en}\n" in cur_cfg or f"lldv_dtm={lldv_dtm_en} " in cur_cfg)
+                and (f"sdr_lut3d_en={sdr_lut3d_en_int}\n" in cur_cfg or f"sdr_lut3d_en={sdr_lut3d_en_int} " in cur_cfg or "sdr_lut3d_en=" not in cur_cfg)
             ):
                 already_synced = True
         except OSError:
             already_synced = False
 
     if not already_synced:
+        for s_idx in (1, 2, 0):
+            s_blob = slot_blobs[s_idx]
+            s_dig = slot_digests[s_idx]
+            if s_blob is not None and _LAST_VPP_LUT3D_DIGEST[s_idx] != (cfg_key, s_dig):
+                try:
+                    if VPP_SYSFS_CFG.exists():
+                        with VPP_SYSFS_CFG.open("wb", buffering=0) as f:
+                            for off in range(0, len(s_blob), 4096):
+                                f.write(s_blob[off:off + 4096])
+                        _LAST_VPP_LUT3D_DIGEST[s_idx] = (cfg_key, s_dig)
+                except OSError:
+                    pass
         if raw_blob is not None and _LAST_VPP_HW_COMMIT[:2] != (cfg_key, blob_digest):
             try:
                 if VPP_SYSFS_CFG.exists():

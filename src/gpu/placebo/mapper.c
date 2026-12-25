@@ -6,12 +6,18 @@
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
 #include <libplacebo/shaders/sampling.h>
+#include <libplacebo/shaders/lut.h>
 #include "scene-stats.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <ctype.h>
 #include <math.h>
+
+struct pl_custom_lut *nac_parse_cube_checked(pl_log log, const char *cube_text,
+                                             size_t cube_len, int *out_err);
+void nac_free_cube_lut(struct pl_custom_lut **lut);
 
 struct mapper {
     pl_log log;
@@ -32,6 +38,9 @@ struct mapper {
     pl_shader_obj hybrid_state;
     struct pl_color_adjustment adjustment;
     int output_bit_depth;
+    struct pl_custom_lut *cal_lut;
+    uint64_t cal_lut_hash;
+    enum pl_color_transfer target_trc;
 };
 
 int nac_set_sdr_gamut(struct mapper *m, const char *gamut_mode, const char *wire_primaries);
@@ -48,6 +57,8 @@ void night_arc_destroy(struct mapper *m)
     }
     pl_shader_obj_destroy(&m->hybrid_state);
     if (m->hybrid) pl_dispatch_destroy(&m->hybrid);
+    m->dst.lut = NULL;
+    nac_free_cube_lut(&m->cal_lut);
     if (m->renderer) pl_renderer_destroy(&m->renderer);
     if (m->gl) {
         pl_tex_destroy(m->gl->gpu, &m->atlas_in);
@@ -78,6 +89,7 @@ struct mapper *night_arc_create(pl_voidfunc_t (*resolve)(const char *),
     const char *live = getenv("NIGHT_ARC_LIVE_VOLUME");
     bool live_sdr = live && !strcmp(live, "1") && profile && !strcmp(profile, "sdr-bt2020");
     m->output_bit_depth = 10;
+    m->target_trc = PL_COLOR_TRC_BT_1886;
     m->gl = pl_opengl_create(m->log, pl_opengl_params(.get_proc_addr=resolve,
         .no_compute=live_sdr || (native_peak && !strcmp(native_peak, "1"))));
     if (!m->gl) goto fail;
@@ -148,22 +160,29 @@ int night_arc_map(struct mapper *m)
     return !pl_renderer_get_errors(m->renderer).errors;
 }
 
+static bool is_sdr_trc(enum pl_color_transfer trc)
+{
+    return trc == PL_COLOR_TRC_BT_1886 ||
+           trc == PL_COLOR_TRC_GAMMA22 ||
+           trc == PL_COLOR_TRC_GAMMA24;
+}
+
 int night_arc_is_sdr2020(const struct mapper *m)
 {
     return m->dst.color.primaries == PL_COLOR_PRIM_BT_2020 &&
-           m->dst.color.transfer == PL_COLOR_TRC_BT_1886;
+           is_sdr_trc(m->dst.color.transfer);
 }
 
 int nac_is_sdr709(const struct mapper *m)
 {
     return m->dst.color.primaries == PL_COLOR_PRIM_BT_709 &&
-           m->dst.color.transfer == PL_COLOR_TRC_BT_1886;
+           is_sdr_trc(m->dst.color.transfer);
 }
 
 int nac_is_sdr_p3(const struct mapper *m)
 {
     return m->dst.color.primaries == PL_COLOR_PRIM_DISPLAY_P3 &&
-           m->dst.color.transfer == PL_COLOR_TRC_BT_1886;
+           is_sdr_trc(m->dst.color.transfer);
 }
 
 static bool sdr_target(const struct mapper *m)
@@ -203,7 +222,66 @@ int nac_set_sdr_gamut(struct mapper *m, const char *gamut_mode, const char *wire
         prim = PL_COLOR_PRIM_BT_2020;
     }
     m->dst.color.primaries = prim;
-    m->dst.color.transfer = PL_COLOR_TRC_BT_1886;
+    m->dst.color.transfer = is_sdr_trc(m->target_trc) ? m->target_trc : PL_COLOR_TRC_BT_1886;
+    return 1;
+}
+
+static enum pl_color_transfer nac_trc_from_code(int trc_code)
+{
+    if (trc_code == 1) return PL_COLOR_TRC_GAMMA22;
+    if (trc_code == 2) return PL_COLOR_TRC_GAMMA24;
+    return PL_COLOR_TRC_BT_1886;
+}
+
+static uint64_t nac_fnv1a64(const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++)
+        h = (h ^ (uint64_t)p[i]) * 1099511628211ULL;
+    return h ? h : 1ULL;
+}
+
+/* Pass cube_text == NULL or cube_len == 0 to disable active LUT while keeping
+ * the parsed table cached in memory for zero-CPU A/B comparison toggles.
+ * Pass trc_code < 0 with NULL/0 to purge the cached table explicitly. */
+int nac_set_display_lut(struct mapper *m, const char *cube_text, size_t cube_len, int trc_code)
+{
+    if (!m || !sdr_target(m))
+        return 0;
+    if (!cube_text || cube_len == 0) {
+        m->dst.lut = NULL;
+        m->dst.lut_type = PL_LUT_UNKNOWN;
+        m->target_trc = PL_COLOR_TRC_BT_1886;
+        m->dst.color.transfer = PL_COLOR_TRC_BT_1886;
+        if (trc_code < 0) {
+            nac_free_cube_lut(&m->cal_lut);
+            m->cal_lut_hash = 0;
+        }
+        return 1;
+    }
+    if (cube_len > (12u * 1024u * 1024u))
+        return 0;
+    enum pl_color_transfer trc = nac_trc_from_code(trc_code);
+    uint64_t h = nac_fnv1a64(cube_text, cube_len);
+    if (m->cal_lut && m->cal_lut_hash == h) {
+        m->dst.lut = m->cal_lut;
+        m->dst.lut_type = PL_LUT_NATIVE;
+        m->target_trc = trc;
+        m->dst.color.transfer = trc;
+        return 1;
+    }
+    struct pl_custom_lut *lut = nac_parse_cube_checked(m->log, cube_text, cube_len, NULL);
+    if (!lut)
+        return 0;
+    struct pl_custom_lut *old = m->cal_lut;
+    m->cal_lut = lut;
+    m->cal_lut_hash = h;
+    m->dst.lut = m->cal_lut;
+    m->dst.lut_type = PL_LUT_NATIVE;
+    m->target_trc = trc;
+    m->dst.color.transfer = trc;
+    nac_free_cube_lut(&old);
     return 1;
 }
 
@@ -525,6 +603,10 @@ int night_arc_save_shader_cache(struct mapper *m, const char *path)
 }
 
 #ifdef PL_TONE_MAP_CONSTANTS
+#include <ctype.h>
+#include <stdio.h>
+#include <libplacebo/shaders/lut.h>
+
 #define NAC_VPP_BLOB_MAGIC    0x38505056U
 #define NAC_VPP_BLOB_VERSION  1U
 #define NAC_VPP_PEAK_BINS     16
@@ -533,6 +615,19 @@ int night_arc_save_shader_cache(struct mapper *m, const char *path)
 #define NAC_VPP_HLG_AVG_BINS  4
 #define NAC_VPP_OE_POINTS     149
 #define NAC_VPP_CGAIN_POINTS  65
+
+#define NAC_VPP_LUT3D_MAGIC   0x334c414eU
+#define NAC_VPP_LUT3D_VERSION 1U
+#define NAC_VPP_LUT3D_SIDE    17
+#define NAC_VPP_LUT3D_NODES   (17 * 17 * 17)
+
+struct nac_vpp_lut3d_blob {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t flags;
+    uint32_t lut_hash;
+    uint16_t rgb12[NAC_VPP_LUT3D_NODES][3];
+};
 
 struct nac_vpp_blob {
     uint32_t magic;
@@ -589,9 +684,21 @@ static inline float nac_pl_tone_map_eval(float in_pq, const struct pl_tone_map_p
 {
     return pl_tone_map_sample(in_pq, tm);
 }
+
+static inline struct pl_custom_lut *nac_raw_parse_cube(pl_log log, const char *s, size_t n)
+{
+    return pl_lut_parse_cube(log, s, n);
+}
+
+void nac_free_cube_lut(struct pl_custom_lut **lut)
+{
+    pl_lut_free(lut);
+}
 #else
 __attribute__((weak)) void pl_tone_map_params_infer(struct pl_tone_map_params *params);
 __attribute__((weak)) float pl_tone_map_sample(float x, const struct pl_tone_map_params *params);
+__attribute__((weak)) struct pl_custom_lut *pl_lut_parse_cube(pl_log log, const char *str, size_t str_len);
+__attribute__((weak)) void pl_lut_free(struct pl_custom_lut **lut);
 
 static inline void nac_pl_tone_map_infer(struct pl_tone_map_params *tm)
 {
@@ -603,7 +710,287 @@ static inline float nac_pl_tone_map_eval(float in_pq, const struct pl_tone_map_p
 {
     return pl_tone_map_sample ? pl_tone_map_sample(in_pq, tm) : in_pq;
 }
+
+/* Host unit-test fallback matching libplacebo's pl_lut_parse_cube() float[3] layout */
+struct nac_host_lut_alloc {
+    struct pl_custom_lut pub;
+    uint32_t magic;
+    float *owned_data;
+};
+
+static struct pl_custom_lut *nac_host_fallback_parse_cube(const char *cstr, size_t cstr_len)
+{
+    const char *p = cstr, *end = cstr + cstr_len;
+    int size3d = 0;
+    float dmin[3] = { 0.f, 0.f, 0.f }, dmax[3] = { 1.f, 1.f, 1.f };
+
+    while (p < end && !((*p >= '0' && *p <= '9') || *p == '-')) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        while (len > 0 && isspace((unsigned char)p[0])) { p++; len--; }
+        while (len > 0 && isspace((unsigned char)p[len - 1])) len--;
+        if (len >= 11 && !strncmp(p, "LUT_3D_SIZE", 11) && isspace((unsigned char)p[11])) {
+            char tmp[64] = {0};
+            size_t clen = len - 11 < sizeof(tmp) - 1 ? len - 11 : sizeof(tmp) - 1;
+            memcpy(tmp, p + 11, clen);
+            char *ep = NULL;
+            long v = strtol(tmp, &ep, 10);
+            if (!ep || v <= 0 || v > 1024) return NULL;
+            size3d = (int)v;
+        } else if (len >= 10 && !strncmp(p, "DOMAIN_MIN", 10) && isspace((unsigned char)p[10])) {
+            char tmp[128] = {0};
+            size_t clen = len - 10 < sizeof(tmp) - 1 ? len - 10 : sizeof(tmp) - 1;
+            memcpy(tmp, p + 10, clen);
+            if (sscanf(tmp, "%f %f %f", &dmin[0], &dmin[1], &dmin[2]) != 3) return NULL;
+        } else if (len >= 10 && !strncmp(p, "DOMAIN_MAX", 10) && isspace((unsigned char)p[10])) {
+            char tmp[128] = {0};
+            size_t clen = len - 10 < sizeof(tmp) - 1 ? len - 10 : sizeof(tmp) - 1;
+            memcpy(tmp, p + 10, clen);
+            if (sscanf(tmp, "%f %f %f", &dmax[0], &dmax[1], &dmax[2]) != 3) return NULL;
+        }
+        p = nl ? (nl + 1) : end;
+    }
+    if (size3d <= 0) return NULL;
+    for (int c = 0; c < 3; c++) {
+        if ((dmax[c] - dmin[c]) < 1e-6f) return NULL;
+    }
+    size_t entries = (size_t)size3d * (size_t)size3d * (size_t)size3d;
+    struct nac_host_lut_alloc *box = calloc(1, sizeof(*box));
+    if (!box) return NULL;
+    box->magic = 0x4e4c5554u;
+    box->owned_data = malloc(entries * 3u * sizeof(float));
+    if (!box->owned_data) { free(box); return NULL; }
+    box->pub.size[0] = box->pub.size[1] = box->pub.size[2] = size3d;
+    box->pub.data = box->owned_data;
+
+    char numbuf[64];
+    for (size_t n = 0; n < entries; n++) {
+        for (int c = 0; c < 3; c++) {
+            while (p < end && isspace((unsigned char)*p)) p++;
+            const char *s0 = p;
+            while (p < end && ((*p >= '0' && *p <= '9') || *p == '.' || *p == '-' || *p == '+' || *p == 'e' || *p == 'E'))
+                p++;
+            size_t flen = (size_t)(p - s0);
+            if (flen == 0 || flen >= sizeof(numbuf)) {
+                free(box->owned_data); free(box); return NULL;
+            }
+            memcpy(numbuf, s0, flen);
+            numbuf[flen] = '\0';
+            char *ep = NULL;
+            float val = strtof(numbuf, &ep);
+            if (!ep || *ep != '\0') {
+                free(box->owned_data); free(box); return NULL;
+            }
+            box->owned_data[n * 3u + (size_t)c] = (val - dmin[c]) / (dmax[c] - dmin[c]);
+        }
+    }
+    return &box->pub;
+}
+
+static inline struct pl_custom_lut *nac_raw_parse_cube(pl_log log, const char *s, size_t n)
+{
+    if (pl_lut_parse_cube)
+        return pl_lut_parse_cube(log, s, n);
+    return nac_host_fallback_parse_cube(s, n);
+}
+
+void nac_free_cube_lut(struct pl_custom_lut **lut)
+{
+    if (!lut || !*lut) return;
+    if (pl_lut_free) {
+        pl_lut_free(lut);
+        return;
+    }
+    struct nac_host_lut_alloc *box = (struct nac_host_lut_alloc *)(*lut);
+    if (box->magic == 0x4e4c5554u) {
+        free(box->owned_data);
+        box->owned_data = NULL;
+        free(box);
+    }
+    *lut = NULL;
+}
 #endif
+
+/* Pre-screen .cube headers before pl_lut_parse_cube():
+ * 1) Strip leading UTF-8 BOM (\xEF\xBB\xBF)
+ * 2) Reject 1D LUTs and 1D+3D combo .cube files (which pl_lut_parse_cube misreads silently!)
+ * 3) Reject non-[0,1] LUT_*_INPUT_RANGE keywords
+ * Error codes: 0 = OK, -1 = invalid/oversize, -2 = 1D or 1D+3D combo LUT, -3 = custom INPUT_RANGE
+ */
+static int nac_preprocess_cube_header(const char **p_str, size_t *p_len)
+{
+    if (!p_str || !*p_str || !p_len)
+        return -1;
+    const char *s = *p_str;
+    size_t n = *p_len;
+    if (n == 0 || n > (12u * 1024u * 1024u))
+        return -1;
+    if (n >= 3 && (uint8_t)s[0] == 0xEFu && (uint8_t)s[1] == 0xBBu && (uint8_t)s[2] == 0xBFu) {
+        s += 3;
+        n -= 3;
+    }
+    if (n == 0)
+        return -1;
+
+    const char *p = s, *end = s + n;
+    bool has_1d = false, has_3d = false;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *ls = p;
+        size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        while (len > 0 && (ls[0] == ' ' || ls[0] == '\t' || ls[0] == '\r')) { ls++; len--; }
+        while (len > 0 && (ls[len - 1] == ' ' || ls[len - 1] == '\t' || ls[len - 1] == '\r')) len--;
+        if (len > 0) {
+            char c0 = ls[0];
+            if ((c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' || c0 == '.') {
+                /* pl_lut_parse_cube checks raw column-0 str.buf[0] for [0-9-]; ensure compatibility */
+                if (!((p[0] >= '0' && p[0] <= '9') || p[0] == '-'))
+                    return -1;
+                break;
+            }
+            if (c0 != '#') {
+                if (len >= 11 && !strncmp(ls, "LUT_1D_SIZE", 11) && (len == 11 || isspace((unsigned char)ls[11])))
+                    has_1d = true;
+                else if (len >= 11 && !strncmp(ls, "LUT_3D_SIZE", 11) && (len == 11 || isspace((unsigned char)ls[11])))
+                    has_3d = true;
+                else if ((len >= 18 && !strncmp(ls, "LUT_1D_INPUT_RANGE", 18)) ||
+                         (len >= 18 && !strncmp(ls, "LUT_3D_INPUT_RANGE", 18))) {
+                    char rbuf[96] = {0};
+                    size_t rlen = len - 18 < sizeof(rbuf) - 1 ? len - 18 : sizeof(rbuf) - 1;
+                    memcpy(rbuf, ls + 18, rlen);
+                    float r0 = -1.f, r1 = -1.f;
+                    if (sscanf(rbuf, "%f %f", &r0, &r1) != 2 || fabs((double)r0) > 1e-4 || fabs((double)r1 - 1.0) > 1e-4)
+                        return -3;
+                }
+            }
+        }
+        p = nl ? (nl + 1) : end;
+    }
+    if (has_1d)
+        return -2;
+    if (!has_3d)
+        return -1;
+    *p_str = s;
+    *p_len = n;
+    return 0;
+}
+
+struct pl_custom_lut *nac_parse_cube_checked(pl_log log, const char *cube_text,
+                                             size_t cube_len, int *out_err)
+{
+    if (out_err) *out_err = -1;
+    const char *s = cube_text;
+    size_t n = cube_len;
+    int pre = nac_preprocess_cube_header(&s, &n);
+    if (pre != 0) {
+        if (out_err) *out_err = pre;
+        return NULL;
+    }
+    struct pl_custom_lut *lut = nac_raw_parse_cube(log, s, n);
+    if (!lut) {
+        if (out_err) *out_err = -1;
+        return NULL;
+    }
+    int nx = lut->size[0], ny = lut->size[1], nz = lut->size[2];
+    if (nx != ny || ny != nz || nx < 17 || nx > 65 || !lut->data) {
+        nac_free_cube_lut(&lut);
+        if (out_err) *out_err = -4;
+        return NULL;
+    }
+    if (out_err) *out_err = 0;
+    return lut;
+}
+
+int nac_validate_cube_lut_ex(const char *cube_text, size_t cube_len, int *out_err)
+{
+    int err = -1;
+    struct pl_custom_lut *lut = nac_parse_cube_checked(NULL, cube_text, cube_len, &err);
+    if (out_err) *out_err = err;
+    if (!lut)
+        return 0;
+    int nx = lut->size[0];
+    nac_free_cube_lut(&lut);
+    return nx;
+}
+
+/* Returns cubic LUT side N (17..65) if valid, or 0 if invalid / unsupported size. */
+int nac_validate_cube_lut(const char *cube_text, size_t cube_len)
+{
+    return nac_validate_cube_lut_ex(cube_text, cube_len, NULL);
+}
+
+/* Sample pl_custom_lut (float[3] RGB per vertex; R-innermost, G-middle, B-outermost)
+ * with exact FP64 tetrahedral interpolation. */
+static void nac_sample_pl_lut_tetra(const struct pl_custom_lut *lut,
+                                    double rx, double gx, double bx,
+                                    double out_rgb[3])
+{
+    int n = lut->size[0];
+    double pr = fmin(fmax(rx, 0.0), 1.0) * (double)(n - 1);
+    double pg = fmin(fmax(gx, 0.0), 1.0) * (double)(n - 1);
+    double pb = fmin(fmax(bx, 0.0), 1.0) * (double)(n - 1);
+
+    int ir = (int)floor(pr); if (ir > n - 2) ir = n - 2; if (ir < 0) ir = 0;
+    int ig = (int)floor(pg); if (ig > n - 2) ig = n - 2; if (ig < 0) ig = 0;
+    int ib = (int)floor(pb); if (ib > n - 2) ib = n - 2; if (ib < 0) ib = 0;
+
+    double fr = fmin(fmax(pr - (double)ir, 0.0), 1.0);
+    double fg = fmin(fmax(pg - (double)ig, 0.0), 1.0);
+    double fb = fmin(fmax(pb - (double)ib, 0.0), 1.0);
+
+    int s1r, s1g, s1b, s2r, s2g, s2b;
+    double f1, f2, f3;
+    if (fr >= fg) {
+        if (fg >= fb)      { s1r=1;s1g=0;s1b=0; s2r=1;s2g=1;s2b=0; f1=fr;f2=fg;f3=fb; }
+        else if (fr >= fb) { s1r=1;s1g=0;s1b=0; s2r=1;s2g=0;s2b=1; f1=fr;f2=fb;f3=fg; }
+        else               { s1r=0;s1g=0;s1b=1; s2r=1;s2g=0;s2b=1; f1=fb;f2=fr;f3=fg; }
+    } else {
+        if (fr >= fb)      { s1r=0;s1g=1;s1b=0; s2r=1;s2g=1;s2b=0; f1=fg;f2=fr;f3=fb; }
+        else if (fg >= fb) { s1r=0;s1g=1;s1b=0; s2r=0;s2g=1;s2b=1; f1=fg;f2=fb;f3=fr; }
+        else               { s1r=0;s1g=0;s1b=1; s2r=0;s2g=1;s2b=1; f1=fb;f2=fg;f3=fr; }
+    }
+
+    #define NAC_LUT_RGB_PTR(dr, dg, db) \
+        (&lut->data[(((size_t)(ib + (db)) * (size_t)n + (size_t)(ig + (dg))) * (size_t)n + (size_t)(ir + (dr))) * 3u])
+    const float *c0 = NAC_LUT_RGB_PTR(0, 0, 0);
+    const float *c1 = NAC_LUT_RGB_PTR(s1r, s1g, s1b);
+    const float *c2 = NAC_LUT_RGB_PTR(s2r, s2g, s2b);
+    const float *c3 = NAC_LUT_RGB_PTR(1, 1, 1);
+    #undef NAC_LUT_RGB_PTR
+
+    for (int ch = 0; ch < 3; ch++) {
+        double v = (double)c0[ch]
+                 + ((double)c1[ch] - (double)c0[ch]) * f1
+                 + ((double)c2[ch] - (double)c1[ch]) * f2
+                 + ((double)c3[ch] - (double)c2[ch]) * f3;
+        out_rgb[ch] = fmin(fmax(v, 0.0), 1.0);
+    }
+}
+
+static double nac_eval_1d_linear(const double f[257], double x)
+{
+    double p = fmin(fmax(x, 0.0), 1.0) * 256.0;
+    int idx = (int)floor(p);
+    if (idx >= 256) return f[256];
+    if (idx < 0) return f[0];
+    double t = p - (double)idx;
+    return f[idx] * (1.0 - t) + f[idx + 1] * t;
+}
+
+static double nac_invert_1d_monotonic(const double f[257], double u)
+{
+    if (u <= f[0]) return 0.0;
+    if (u >= f[256]) return 1.0;
+    int lo = 0, hi = 256;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) >> 1;
+        if (f[mid] <= u) lo = mid;
+        else hi = mid;
+    }
+    double span = f[hi] - f[lo];
+    double t = (span > 1e-12) ? ((u - f[lo]) / span) : 0.0;
+    return ((double)lo + fmin(fmax(t, 0.0), 1.0)) / 256.0;
+}
 
 static uint16_t nac_vpp_eval_ogain_point(const struct pl_tone_map_params *tm,
                                          double x_norm, double full_nits,
@@ -637,12 +1024,18 @@ static uint16_t nac_vpp_eval_ogain_point(const struct pl_tone_map_params *tm,
     return (uint16_t)llround(gain);
 }
 
-/* Pure-CPU VPP hardware LUT generator powered 100% by native libplacebo math.
- * Returns sizeof(struct nac_vpp_blob) on success, 0 on invalid arguments. */
-int nac_vpp_build_blob(const char *curve_name, double peak_nits, double black_nits,
-                       double gamma_value, int output_range, int highlight_color,
-                       int gamut_mode, void *out_buf, size_t out_cap)
+static int nac_vpp_build_blob_internal(const char *curve_name,
+                                       double peak_nits, double black_nits,
+                                       double gamma_value, int output_range,
+                                       int highlight_color, int gamut_mode,
+                                       const struct pl_custom_lut *cal_lut,
+                                       int trc_code,
+                                       void *out_buf, size_t out_cap,
+                                       void *out_lut3d_blob, size_t lut3d_cap,
+                                       int *out_has_lut3d)
 {
+    if (out_has_lut3d)
+        *out_has_lut3d = 0;
     if (!out_buf || out_cap < sizeof(struct nac_vpp_blob))
         return 0;
     const char *cname = (curve_name && *curve_name) ? curve_name : "spline";
@@ -707,7 +1100,8 @@ int nac_vpp_build_blob(const char *curve_name, double peak_nits, double black_ni
     }
 
     /* 2. Exposure factor K avoids 12-bit OGAIN ceiling (4095/64 = 63.98x) on
-     * low-nit projectors (< 160 nits) while preserving full log-knot density. */
+     * low-nit projectors (< 160 nits) while preserving full log-knot density.
+     * Shared identically between OGAIN and OETF so calibrated 3D-LUT never blows out. */
     double exposure_k = (peak_nits < 200.0) ? (200.0 / peak_nits) : 1.0;
     if (exposure_k > 8.0)
         exposure_k = 8.0;
@@ -810,7 +1204,57 @@ int nac_vpp_build_blob(const char *curve_name, double peak_nits, double black_ni
         }
     }
 
-    /* 5. 149-point 12-bit OETF LUT (ITU-R BT.1886 SDR + libplacebo gamma, or HDR10 Peak PQ) */
+    /* Optional 1D (149pt OETF) + 3D (17^3 x 12-bit) hybrid decomposition when
+     * an SDR display calibration .cube is active. */
+    bool use_lut3d = (cal_lut != NULL &&
+                      output_range == 0 &&
+                      out_lut3d_blob != NULL &&
+                      lut3d_cap >= sizeof(struct nac_vpp_lut3d_blob));
+    double f_gray[257];
+    if (use_lut3d) {
+        static const double luma_w[3][3] = {
+            { 0.2627, 0.6780, 0.0593 }, /* 0 = bt2020 */
+            { 0.2126, 0.7152, 0.0722 }, /* 1 = bt709  */
+            { 0.2290, 0.6917, 0.0793 }, /* 2 = dci_p3 */
+        };
+        const double *w = luma_w[(gamut_mode >= 0 && gamut_mode <= 2) ? gamut_mode : 0];
+        double g_raw[257];
+        for (int i = 0; i <= 256; i++) {
+            double x = (double)i / 256.0;
+            double rgb[3];
+            nac_sample_pl_lut_tetra(cal_lut, x, x, x, rgb);
+            g_raw[i] = w[0] * rgb[0] + w[1] * rgb[1] + w[2] * rgb[2];
+        }
+        if ((g_raw[256] - g_raw[0]) < 0.50) {
+            for (int i = 0; i <= 256; i++)
+                f_gray[i] = (double)i / 256.0;
+        } else {
+            /* Two-sided bounded-slope regularization [0.25, 4.0]: extracts smooth
+             * gamma curvature into 149pt OETF while preventing near-black dead-zone
+             * tables from stretching 17^3 dark cells. */
+            double base0 = g_raw[0];
+            double span0 = g_raw[256] - g_raw[0];
+            double prev_norm = 0.0;
+            f_gray[0] = 0.0;
+            for (int i = 1; i <= 256; i++) {
+                double norm = (g_raw[i] - base0) / span0;
+                if (norm < 0.0) norm = 0.0;
+                if (norm > 1.0) norm = 1.0;
+                double step = norm - prev_norm;
+                prev_norm = norm;
+                if (step < (0.25 / 256.0)) step = 0.25 / 256.0;
+                if (step > (4.0 / 256.0))  step = 4.0 / 256.0;
+                f_gray[i] = f_gray[i - 1] + step;
+            }
+            double top = f_gray[256];
+            for (int i = 1; i < 256; i++)
+                f_gray[i] /= top;
+            f_gray[256] = 1.0;
+        }
+    }
+
+    /* 5. 149-point 12-bit OETF LUT (ITU-R BT.1886 / Gamma 2.2 / Gamma 2.4 + 1D shaper, or HDR10 Peak PQ) */
+    int eff_trc = use_lut3d ? trc_code : 0;
     double lw_g = pow(peak_nits, 1.0 / 2.4);
     double lb_g = black_nits > 0.0 ? pow(black_nits, 1.0 / 2.4) : 0.0;
     double denom = (lw_g - lb_g) > 1e-9 ? (lw_g - lb_g) : 1.0;
@@ -829,11 +1273,20 @@ int nac_vpp_build_blob(const char *curve_name, double peak_nits, double black_ni
             double luma = y_adj * peak_nits;
             code_01 = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, (float)luma);
         } else {
-            double luma = black_nits + y * (peak_nits - black_nits);
-            double v = pow(fmax(luma, black_nits) / bt1886_a, 1.0 / 2.4) - bt1886_b;
+            double v;
+            if (eff_trc == 1) {
+                v = (y > 0.0) ? pow(y, 1.0 / 2.2) : 0.0;
+            } else if (eff_trc == 2) {
+                v = (y > 0.0) ? pow(y, 1.0 / 2.4) : 0.0;
+            } else {
+                double luma = black_nits + y * (peak_nits - black_nits);
+                v = pow(fmax(luma, black_nits) / bt1886_a, 1.0 / 2.4) - bt1886_b;
+            }
             if (v < 0.0) v = 0.0;
             if (v > 1.0) v = 1.0;
             code_01 = (adj_gamma != 1.0 && v > 0.0) ? pow(v, 1.0 / adj_gamma) : v;
+            if (use_lut3d)
+                code_01 = nac_eval_1d_linear(f_gray, fmin(fmax(code_01, 0.0), 1.0));
         }
         if (code_01 < 0.0) code_01 = 0.0;
         if (code_01 > 1.0) code_01 = 1.0;
@@ -863,6 +1316,141 @@ int nac_vpp_build_blob(const char *curve_name, double peak_nits, double black_ni
         b->cgain_lut[i] = (uint16_t)cv;
     }
 
+    /* 7. Bake T7 SRAM-ordered 17^3 x 12-bit residual 3D-LUT (R outer, G mid, B inner) */
+    if (use_lut3d) {
+        struct nac_vpp_lut3d_blob *lb = (struct nac_vpp_lut3d_blob *)out_lut3d_blob;
+        memset(lb, 0, sizeof(*lb));
+        double inv_axis[17];
+        for (int m = 0; m < 17; m++)
+            inv_axis[m] = nac_invert_1d_monotonic(f_gray, (double)m / 16.0);
+
+        uint32_t fnv = 2166136261u;
+        for (int r = 0; r < 17; r++) {
+            for (int g = 0; g < 17; g++) {
+                for (int bl = 0; bl < 17; bl++) {
+                    int addr = (r * 17 + g) * 17 + bl;
+                    double rgb[3];
+                    nac_sample_pl_lut_tetra(cal_lut, inv_axis[r], inv_axis[g], inv_axis[bl], rgb);
+                    for (int ch = 0; ch < 3; ch++) {
+                        long q = lround(rgb[ch] * 4095.0);
+                        if (q < 0) q = 0;
+                        if (q > 4095) q = 4095;
+                        lb->rgb12[addr][ch] = (uint16_t)q;
+                        fnv = (fnv ^ (uint32_t)q) * 16777619u;
+                    }
+                }
+            }
+        }
+        if (fnv == 0) fnv = 1u;
+        lb->magic = NAC_VPP_LUT3D_MAGIC;
+        lb->version = NAC_VPP_LUT3D_VERSION;
+        lb->flags = 1u;
+        lb->lut_hash = fnv;
+        if (out_has_lut3d)
+            *out_has_lut3d = 1;
+    }
+
     return (int)sizeof(*b);
+}
+
+/* Pure-CPU VPP hardware LUT generator powered 100% by native libplacebo math.
+ * Returns sizeof(struct nac_vpp_blob) on success, 0 on invalid arguments. */
+int nac_vpp_build_blob(const char *curve_name, double peak_nits, double black_nits,
+                       double gamma_value, int output_range, int highlight_color,
+                       int gamut_mode, void *out_buf, size_t out_cap)
+{
+    return nac_vpp_build_blob_internal(curve_name, peak_nits, black_nits,
+                                       gamma_value, output_range,
+                                       highlight_color, gamut_mode,
+                                       NULL, 0, out_buf, out_cap,
+                                       NULL, 0, NULL);
+}
+
+int nac_vpp_build_calibrated_blobs(const char *curve_name,
+                                   double peak_nits, double black_nits,
+                                   double gamma_value, int output_range,
+                                   int highlight_color, int gamut_mode,
+                                   const char *cube_text, size_t cube_len,
+                                   int trc_code,
+                                   void *out_vpp_blob, size_t vpp_cap,
+                                   void *out_lut3d_blob, size_t lut3d_cap,
+                                   int *out_has_lut3d)
+{
+    if (out_has_lut3d)
+        *out_has_lut3d = 0;
+    struct pl_custom_lut *lut = NULL;
+    if (cube_text && cube_len > 0 && output_range == 0 &&
+        out_lut3d_blob && lut3d_cap >= sizeof(struct nac_vpp_lut3d_blob)) {
+        lut = nac_parse_cube_checked(NULL, cube_text, cube_len, NULL);
+    }
+    int bytes = nac_vpp_build_blob_internal(curve_name, peak_nits, black_nits,
+                                            gamma_value, output_range,
+                                            highlight_color, gamut_mode,
+                                            lut, trc_code,
+                                            out_vpp_blob, vpp_cap,
+                                            out_lut3d_blob, lut3d_cap,
+                                            out_has_lut3d);
+    nac_free_cube_lut(&lut);
+    return bytes;
+}
+
+/* Build an un-decoupled Direct 17^3 x 12-bit NAL3 hardware 3D-LUT blob for
+ * SDR Native Passthrough (where VD1_HDR2 OETF is bypassed and pixels entering
+ * VPP_LUT3D are already Gamma-encoded [0, 1] in the target SDR gamut).
+ * slot_index: 1 = SDR BT.709, 2 = SDR BT.2020 (encoded in flags bits [3:2]).
+ * Returns sizeof(struct nac_vpp_lut3d_blob) (29496) on success, 0 on error. */
+int nac_vpp_build_direct_lut3d_blob(const char *cube_text, size_t cube_len,
+                                    int slot_index,
+                                    void *out_lut3d_blob, size_t lut3d_cap)
+{
+    if (!cube_text || cube_len == 0 || slot_index < 0 || slot_index > 2 ||
+        !out_lut3d_blob || lut3d_cap < sizeof(struct nac_vpp_lut3d_blob))
+        return 0;
+    struct pl_custom_lut *lut = nac_parse_cube_checked(NULL, cube_text, cube_len, NULL);
+    if (!lut)
+        return 0;
+
+    struct nac_vpp_lut3d_blob *lb = (struct nac_vpp_lut3d_blob *)out_lut3d_blob;
+    memset(lb, 0, sizeof(*lb));
+    uint32_t fnv = 2166136261u ^ ((uint32_t)(slot_index + 1) * 2654435761u);
+    for (int r = 0; r < 17; r++) {
+        double rx = (double)r / 16.0;
+        for (int g = 0; g < 17; g++) {
+            double gx = (double)g / 16.0;
+            for (int bl = 0; bl < 17; bl++) {
+                double bx = (double)bl / 16.0;
+                int addr = (r * 17 + g) * 17 + bl;
+                double rgb[3];
+                nac_sample_pl_lut_tetra(lut, rx, gx, bx, rgb);
+                for (int ch = 0; ch < 3; ch++) {
+                    long q = lround(rgb[ch] * 4095.0);
+                    if (q < 0) q = 0;
+                    if (q > 4095) q = 4095;
+                    lb->rgb12[addr][ch] = (uint16_t)q;
+                    fnv = (fnv ^ (uint32_t)q) * 16777619u;
+                }
+            }
+        }
+    }
+    nac_free_cube_lut(&lut);
+    if (fnv == 0)
+        fnv = 1u;
+    lb->magic = NAC_VPP_LUT3D_MAGIC;
+    lb->version = NAC_VPP_LUT3D_VERSION;
+    lb->flags = 1u | (((uint32_t)slot_index & 0x3u) << 2);
+    lb->lut_hash = fnv;
+    return (int)sizeof(*lb);
+}
+#else
+struct pl_custom_lut *nac_parse_cube_checked(pl_log log, const char *cube_text,
+                                             size_t cube_len, int *out_err)
+{
+    (void)log; (void)cube_text; (void)cube_len;
+    if (out_err) *out_err = -1;
+    return NULL;
+}
+void nac_free_cube_lut(struct pl_custom_lut **lut)
+{
+    if (lut) *lut = NULL;
 }
 #endif /* PL_TONE_MAP_CONSTANTS */

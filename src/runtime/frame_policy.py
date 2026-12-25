@@ -3,6 +3,7 @@ import os
 import time
 import struct
 from backend import calibration_path, calibration_value, curve_settings, downstream_edid, mapping_style
+import backend as _backend_mod
 from nac_output_format import resolve_sdr_gamut
 
 _GAMUT_CODE = {"bt709": 1, "dci_p3": 2, "bt2020": 3}
@@ -37,6 +38,7 @@ class FramePolicy:
         self.sdr_gamut_pref = "auto"
         self.gamut_mode = init_mode
         self.wire_primaries = init_wire
+        self.lut3d_spec = ("", 0, 0, 0)
 
     def _resolve_gamut(self, pref):
         if pref in ("bt709", "dci_p3", "bt2020"):
@@ -68,6 +70,32 @@ class FramePolicy:
                 raise ValueError('display range')
             self.default_flags=int(not p) | (int(not b)<<1)
             gamut_pref=calibration_value(screen,'sdr_gamut') or "auto"
+            resolved_gamut,resolved_wire=self._resolve_gamut(gamut_pref)
+            mig_fn=getattr(_backend_mod,"migrate_legacy_lut3d",None)
+            if callable(mig_fn):
+                mig_fn(screen)
+            lut_en=(calibration_value(screen,'lut3d_enabled') or "on") != "off"
+            slot_fn=getattr(_backend_mod,"lut3d_slot_cube_path",None)
+            cube_file=slot_fn(screen,resolved_gamut) if callable(slot_fn) else (screen/f"lut3d_{resolved_gamut}.cube")
+            if not cube_file.is_file() and not callable(slot_fn) and (screen/"display.cube").is_file():
+                cube_file=screen/"display.cube"
+            eff_trc_fn=getattr(_backend_mod,"effective_lut3d_trc",None)
+            if callable(eff_trc_fn):
+                try:
+                    trc_str=eff_trc_fn(screen,slot=resolved_gamut)
+                except TypeError:
+                    trc_str=eff_trc_fn(screen)
+            else:
+                trc_str=calibration_value(screen,f'lut3d_{resolved_gamut}_trc') or calibration_value(screen,'lut3d_trc') or "bt1886"
+            trc_code={"bt1886":0,"gamma22":1,"gamma24":2}.get(trc_str,0)
+            if lut_en and cube_file.is_file():
+                st=cube_file.stat()
+                if 0<st.st_size<=12*1024*1024:
+                    lut_spec=(str(cube_file),st.st_mtime_ns,st.st_size,trc_code)
+                else:
+                    lut_spec=("",0,0,0)
+            else:
+                lut_spec=("",0,0,0)
         except (OSError,ValueError):
             peak,black=0.,0.
             self.default_flags=3
@@ -75,9 +103,12 @@ class FramePolicy:
             self.prefer_authored=True
             self.plus_curve="source"
             gamut_pref="auto"
+            resolved_gamut,resolved_wire=self._resolve_gamut(gamut_pref)
+            lut_spec=("",0,0,0)
         self.display=peak,black
         self.sdr_gamut_pref=gamut_pref
-        self.gamut_mode,self.wire_primaries=self._resolve_gamut(gamut_pref)
+        self.gamut_mode,self.wire_primaries=resolved_gamut,resolved_wire
+        self.lut3d_spec=lut_spec
 
     def display_packet(self):
         if self.effective_display is None: return b""

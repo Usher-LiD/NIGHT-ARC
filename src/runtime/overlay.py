@@ -10,7 +10,10 @@ from ui_language import translate
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from settings import (ROOT, TABS, SYSTEM_PAGES, Settings, EDIT_LABELS, ENTER, BACK,
-                      VIDEO_SWITCHES, DEFAULT_MAPPING_SWITCH, DEPTH_SWITCH, GAMUT_SWITCH, option_text, CURVE_CHOICES,
+                      VIDEO_SWITCHES, DEFAULT_MAPPING_SWITCH, DEPTH_SWITCH, GAMUT_SWITCH,
+                      LUT3D_SWITCH, LUT3D_FILE_SWITCH, LUT3D_SLOT_ROW_NAMES, LUT3D_SLOT_GAMMA_NAMES,
+                      LUT3D_TRC_KEYS, LUT3D_TRC_OPTIONS, lut3d_status_value, lut3d_route_banner,
+                      option_text, CURVE_CHOICES,
                       VPP_LOW_LATENCY_SWITCH, VPP_OUTPUT_RANGE_SWITCH, VPP_HIGHLIGHT_COLOR_SWITCH,
                       VPP_ADAPT_SPEED_SWITCH, VPP_GENLOCK_SWITCH, VPP_LOW_LATENCY_OPTIONS,
                       VPP_LOW_LATENCY_HINTS, VPP_OUTPUT_RANGE_OPTIONS, VPP_HIGHLIGHT_COLOR_OPTIONS,
@@ -120,7 +123,7 @@ class Overlay(Settings):
         if self.paint_width<=0 or self.paint_height<=0 or self.y<0 or pitch<width*4:
             raise ValueError("Invalid overlay geometry")
         self.fb=mmap.mmap(fd,pitch*height,offset=offset)
-        self.font={size:ImageFont.truetype(str(ROOT/"ui.ttf"),size*self.scale) for size in (16,18,19,22)}
+        self.font={size:ImageFont.truetype(str(ROOT/"ui.ttf"),size*self.scale) for size in (16,17,18,19,22)}
         with Image.open(ROOT/"night-arc-logo.png") as brand:
             arc=brand.getchannel("A").crop((0,0,114,brand.height))
             arc=arc.crop(arc.getbbox())
@@ -138,7 +141,7 @@ class Overlay(Settings):
 
     def _video_viewport_first(self,visible=None):
         if visible is None:
-            visible=max(17,len(self.rows))
+            visible=max(19,len(self.rows))
         max_first=max(0,len(self.rows)-visible)
         scroll=getattr(self,"video_scroll",0)
         if self.index<scroll:
@@ -218,8 +221,10 @@ class Overlay(Settings):
 
     def refresh_overview(self):
         overview=self.overview_rows()
-        changed=overview!=getattr(self,"overview",None)
+        ink=output_ink()
+        changed=overview!=getattr(self,"overview",None) or ink!=getattr(self,"overview_ink",None)
         self.overview=overview
+        self.overview_ink=ink
         return changed
 
     def clear_panel(self):
@@ -346,11 +351,17 @@ class Overlay(Settings):
                     if action in ("peak","black"): required+=64
                     if action in _PICKER_OPTIONS:
                         required=max(required,max(measure(option_text(action,key),size=18) for key in _PICKER_OPTIONS[action])+34)
+                    if action in LUT3D_TRC_KEYS:
+                        required=max(required,max(measure(option_text(action,key),size=18) for key in LUT3D_TRC_OPTIONS)+34)
+                    if (action=="lut3d_select" or (isinstance(action,str) and action.startswith("lut3d_slot:"))) and self.picker and self.picker[1]==action:
+                        required=max(required,min(340,max((measure(option_text(action,opt),size=16) for opt in self.picker[2]),default=160)+34))
                     if action in ("ordinary_curve","hdr10plus_choice"):
                         required=max(required,max(measure(option_text(action,key),size=18) for key in CURVE_CHOICES if key!="source" or action=="hdr10plus_choice")+34)
                 options_width=max(options_width,required)
             pane=min(900,max(content_x+pane,controls+options_width+24))
             if self.pending or self.edit: pane=max(pane,360)
+            if TABS[self.tab]=="画面处理" and self.detail and self.detail[0]=="lut3d":
+                pane=max(pane,520)
             val_width=pane-controls-22
         rect(0,0,720+pane,528,(20,27,35,160))
         rect(0,0,3,528,ink.get("#7bd1ff","#7bd1ff"))
@@ -382,6 +393,14 @@ class Overlay(Settings):
                 pic_lines.append("幕面标定  "+value("幕面亮度峰值")+" / "+value("幕面黑位亮度"))
             else:
                 pic_lines.extend(k+"  "+value(k) for k in ("幕面亮度峰值","幕面黑位亮度") if k in values)
+        lut_ov=lut3d_status_value()
+        if lut_ov.get("any_present"):
+            l_mode=lut_ov.get("active_engine_mode") or "off"
+            l_slot={"bt709":"BT.709","dci_p3":"DCI-P3","bt2020":"BT.2020"}.get(lut_ov.get("target_slot"),"")
+            if l_mode=="vpp_direct_17" and l_slot:
+                pic_lines.append(f"3D-LUT  {l_slot} 直通激活")
+            elif l_mode in ("gpu_65","vpp_hybrid_17") and l_slot:
+                pic_lines.append(f"3D-LUT  {l_slot} 映射激活")
         groups=[
             (("HDMI 输入",[value("HDMI 输入"),value("输入格式"),"色域  "+value("输入色域")]),
              ("HDMI 输出",[value("HDMI 输出"),value("输出格式"),"色域  "+value("输出色域")])),
@@ -481,15 +500,25 @@ class Overlay(Settings):
             im.paste(self.usage_row(*values_in_row,ink),(0,(self.usage_top+i*self.usage_row_height)*z))
         origin_x=720
         if TABS[self.tab]=="画面处理":
-            compact_rows=len(self.rows)>16
-            row_top=45 if compact_rows else 47
-            row_height=25 if compact_rows else 27
-            first=self._video_viewport_first()
+            in_lut_detail=bool(self.detail and self.detail[0]=="lut3d")
+            if in_lut_detail:
+                lut_banner_info=lut3d_status_value()
+                cell_text(22,44,210,24,"‹ 3D-LUT 校色表",18,"#97dbff",left=True)
+                cell_text(236,44,pane-256,24,lut3d_route_banner(lut_banner_info),16,"#c3d0da")
+                rect(16,71,pane-32,1,"#304452")
+                row_top,row_height,row_font=78,28,18
+            elif len(self.rows)>17:
+                row_top,row_height,row_font=44,23,17
+            elif len(self.rows)>16:
+                row_top,row_height,row_font=45,25,18
+            else:
+                row_top,row_height,row_font=47,27,18
+            first=0 if in_lut_detail else self._video_viewport_first()
             visible=len(self.rows)-first
             for j,(name,value,action) in enumerate(self.rows[first:first+visible],first):
                 y=row_top+row_height*(j-first)
                 if self.in_list and self.index==j: rect(12,y-1,pane-24,row_height-1,(48,76,96,215))
-                cell_text(22,y-1,names,row_height-1,name,18,left=True)
+                cell_text(22,y-1,names,row_height-1,name,row_font,left=True)
                 if name in VIDEO_SWITCHES and action not in (None,"edid_restore"):
                     for i,item in enumerate(VIDEO_SWITCHES[name]):
                         w=(val_width-4)//2
@@ -499,21 +528,38 @@ class Overlay(Settings):
                             rect(x,y-1,w,row_height-2,(52,82,72,240) if ink else (69,103,93,240))
                         color="#97dbff" if item==value else "#b7d3e4"
                         if i==0 and action=="bypass_only": color="#66727d"
-                        cell_text(x,y-1,w,row_height-2,item,18,color)
+                        cell_text(x,y-1,w,row_height-2,item,row_font,color)
                 else:
-                    cell_text(controls,y-1,val_width-18,row_height-1,value+(" cd/m²" if action in ("peak","black") and value!="未标定" else ""),18,"#b7d3e4" if action else "#66727d")
-                    if action and action!="edid_restore": cell_text(controls+val_width-18,y-1,18,row_height-1,"▾")
+                    is_sub=isinstance(action,tuple) and action[0]=="lut3d_menu"
+                    cell_text(controls,y-1,val_width-18,row_height-1,value+(" cd/m²" if action in ("peak","black") and value!="未标定" else ""),row_font,"#b7d3e4" if action else "#66727d")
+                    if action and action!="edid_restore":
+                        cell_text(controls+val_width-18,y-1,18,row_height-1,"▸" if is_sub else "▾",row_font)
             hint=self.message
             if self.picker and self.picker[1]=="vpp_low_latency_mode" and hint in ("","操作完成"):
                 hint=VPP_LOW_LATENCY_HINTS.get(self.picker[2][self.choice],"")
             elif self.in_list and self.rows and hint in ("","操作完成"):
-                row_name,_,row_act=self.rows[self.index]
+                row_name,row_val,row_act=self.rows[self.index]
                 if row_name==VPP_LOW_LATENCY_SWITCH:
                     hint=VPP_LOW_LATENCY_HINTS.get(vpp_low_latency_mode_value(),"")
                 elif row_name==VPP_OUTPUT_RANGE_SWITCH:
                     hint="当前显示设备不支持 HDR10 PQ，已锁定 SDR" if row_act is None else "SDR 为投影标准输出；HDR10 限峰适配支持 PQ 的电视"
                 elif row_name==GAMUT_SWITCH:
                     hint="HDR10 限峰模式下容器固定为 BT.2020" if row_act is None else "观影中实时生效"
+                elif row_name==LUT3D_SWITCH:
+                    if row_act is None:
+                        hint="HDR10 限峰输出时自动旁路 SDR 3D-LUT" if "旁路" in str(row_val) else "请先在下方槽位从 NAC-LUT 目录导入 .cube 文件"
+                    else:
+                        hint="实时切换对比校色前后画面（支持 SDR 直通与动态映射）"
+                elif row_name==LUT3D_FILE_SWITCH:
+                    hint="按确定进入 BT.709 / DCI-P3 / BT.2020 三色域校色表管理"
+                elif row_name==LUT3D_SLOT_ROW_NAMES["bt709"]:
+                    hint="覆盖普通 SDR 原生直通与 BT.709 映射输出（按返回键回上一级）"
+                elif row_name==LUT3D_SLOT_ROW_NAMES["dci_p3"]:
+                    hint="覆盖「映射输出色域 = DCI-P3」时的动态映射输出（按返回键回上一级）"
+                elif row_name==LUT3D_SLOT_ROW_NAMES["bt2020"]:
+                    hint="覆盖 BT.2020 动态映射输出与 SDR2020 原生直通（按返回键回上一级）"
+                elif row_name in LUT3D_SLOT_GAMMA_NAMES.values():
+                    hint="自动识别 .cube 头部或文件名标注的目标 Gamma，也可手动指定"
                 elif row_name==VPP_HIGHLIGHT_COLOR_SWITCH:
                     hint="控制 VPP 高光饱和度滚降，仅 VPP 模式生效"
                 elif row_name==VPP_ADAPT_SPEED_SWITCH:

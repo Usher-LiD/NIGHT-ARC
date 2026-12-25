@@ -8,6 +8,7 @@ const VPP_MODE_HINTS={
 };
 let tab='status', section='网络';
 let state=null, system=null, pending=null, busy=false, refreshId=0, systemAt=0;
+let selectedLutSlot=null, userPickedLutSlot=false;
 async function api(path,body){
   const options={headers:{},cache:'no-store'};
   if(body){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body)}
@@ -241,7 +242,82 @@ function draw(){
   el('vppGenlock').setAttribute('aria-checked',String(genlock));
   label('vppGenlock',genlock?'开启':'关闭');
   label('vppGenlockState',s.vpp_genlock_status||'微调像素时钟相位防止帧重复或丢帧');
-  label('summaryCal','幕面亮度峰值 '+(s.values.peak?s.values.peak+' cd/m²':'未标定')+'　·　幕面黑位亮度 '+(s.values.black?s.values.black+' cd/m²':'未标定'));
+  const lut=s.lut3d||{},anyLut=lut.any_present===true||lut.present===true,lutCat=Array.isArray(lut.catalog)?lut.catalog:[];
+  const slotsMap=lut.slots||{},slotLabels={bt709:'BT.709',dci_p3:'DCI-P3',bt2020:'BT.2020'};
+  const targetSlot=lut.target_slot||null,focusSlot=lut.focus_slot||targetSlot||'bt709';
+  if(!selectedLutSlot||(!userPickedLutSlot&&focusSlot in slotLabels))selectedLutSlot=focusSlot;
+  if(!(selectedLutSlot in slotLabels))selectedLutSlot='bt709';
+  const curSlotInfo=slotsMap[selectedLutSlot]||{present:false,name:'',grid:0,trc:'auto',effective_trc:'bt1886',detected_trc:'bt1886',detected_auto:false};
+  const slotPresent=curSlotInfo.present===true;
+  const badge=el('lut3dBadge'),trcNames={bt1886:'BT.1886',gamma22:'Gamma 2.2',gamma24:'Gamma 2.4'};
+  const engMode=lut.active_engine_mode||'off',tSlotName=slotLabels[targetSlot]||'';
+  if(!anyLut){badge.dataset.state='off';label('lut3dBadge','未导入')}
+  else if(engMode==='gpu_65'){badge.dataset.state='gpu';el('lut3dBadge').textContent=`${tr('GPU 81³ 四面体激活')}${tSlotName?' · '+tSlotName:''}`}
+  else if(engMode==='vpp_hybrid_17'){badge.dataset.state='vpp';el('lut3dBadge').textContent=`${tr('VPP 149pt+17³ 硬件激活')}${tSlotName?' · '+tSlotName:''}`}
+  else if(engMode==='vpp_direct_17'){badge.dataset.state='vpp';el('lut3dBadge').textContent=`${tr('VPP 17³ 直通激活')}${tSlotName?' · '+tSlotName:''}`}
+  else if(engMode==='slot_empty'){badge.dataset.state='ready';el('lut3dBadge').textContent=`${tSlotName||'BT.709'} ${tr('槽位未导入')}`}
+  else if(engMode==='waiting_signal'){badge.dataset.state='ready';label('lut3dBadge','已就绪（按色域自动匹配）')}
+  else if(engMode==='bypassed_hdr_passthrough'){badge.dataset.state='off';label('lut3dBadge','HDR 原生直通自动旁路')}
+  else if(engMode==='bypassed_hdr10_peak'){badge.dataset.state='off';label('lut3dBadge','HDR10 限峰自动旁路')}
+  else{badge.dataset.state='off';label('lut3dBadge','已关闭')}
+  const routeStage=lut.route_stage||'';
+  if(routeStage==='vpp_direct_17'&&tSlotName)el('lut3dRouteHint').textContent=`${tr('当前信号：SDR 原生直通 → 自动调用')} ${tSlotName} ${tr('校色表')}`;
+  else if((routeStage==='gpu_65'||routeStage==='vpp_hybrid_17')&&tSlotName)el('lut3dRouteHint').textContent=`${tr('当前信号：动态映射 → 自动调用')} ${tSlotName} ${tr('校色表')}`;
+  else if(routeStage==='bypassed_hdr_passthrough')label('lut3dRouteHint','当前为 HDR / DV 原生直通，SDR 3D-LUT 已自动硬件旁路');
+  else if(routeStage==='bypassed_hdr10_peak')label('lut3dRouteHint','HDR10 限峰输出时自动旁路 SDR 3D-LUT');
+  else label('lut3dRouteHint','实时对比校色前后画面（支持 SDR 直通与动态映射）');
+  const slotTabTitles={bt709:'BT.709 · SDR 直通 / 709',dci_p3:'DCI-P3 · P3 映射',bt2020:'BT.2020 · 2020 映射'};
+  el('lut3dSlots').querySelectorAll('button[data-lut-slot]').forEach(btn=>{
+    const sk=btn.dataset.lutSlot,sp=slotsMap[sk]?.present===true,isAct=targetSlot===sk&&(routeStage==='vpp_direct_17'||routeStage==='gpu_65'||routeStage==='vpp_hybrid_17');
+    btn.setAttribute('aria-selected',String(sk===selectedLutSlot));
+    btn.dataset.bound=sp?'1':'0';
+    btn.dataset.live=isAct?'1':'0';
+    btn.textContent=(sp?'● ':'')+tr(slotTabTitles[sk]||sk);
+  });
+  el('lut3dSlotTitle').textContent=`${slotLabels[selectedLutSlot]} ${tr('槽位校色表')}${targetSlot===selectedLutSlot?' · '+tr('当前调用'):''}`;
+  const effTrcLabel=trcNames[curSlotInfo.effective_trc]||'BT.1886';
+  el('lut3dFileState').textContent=slotPresent
+    ?`${curSlotInfo.name||'lut3d.cube'}${curSlotInfo.grid?' · '+curSlotInfo.grid+'³':''} · ${effTrcLabel}`
+    :tr('此色域槽位未导入校色表');
+  el('lut3dUploadBtn').disabled=!s.screen;
+  el('lut3dClearBtn').hidden=!slotPresent;
+  el('lut3dClearBtn').disabled=!s.screen||!slotPresent;
+  const catSel=el('lut3dCatalog'),impBtn=el('lut3dImportBtn');
+  const catStamp=locale+JSON.stringify(lutCat.map(x=>[x.path,x.name,x.source]));
+  if(catSel.dataset.stamp!==catStamp){
+    if(lutCat.length){
+      catSel.replaceChildren(...lutCat.map(x=>new Option(`${x.name} (${tr(x.source)})`,x.path)));
+    }else{
+      catSel.replaceChildren(new Option(tr('未检测到 NAC-LUT 文件'),''));
+    }
+    catSel.dataset.stamp=catStamp;
+  }
+  catSel.disabled=!s.screen||lutCat.length===0;
+  impBtn.disabled=!s.screen||lutCat.length===0||!catSel.value;
+  label('lut3dCatalogHint',lutCat.length?'选择 .cube 后点击导入并绑定当前色域槽位':'将 .cube 放入 U 盘根目录 NAC-LUT 文件夹即可识别');
+  const enCtrl=el('lut3d_enabled'),enChoices=s.options?.lut3d_enabled;
+  if(enChoices){
+    const items=Object.entries(enChoices).map(([v,n])=>[v,tr(n)]),stamp=locale+JSON.stringify(items);
+    if(enCtrl.dataset.stamp!==stamp){enCtrl.replaceChildren(...items.map(([v,n])=>new Option(n,v)));enCtrl.dataset.stamp=stamp}
+  }
+  enCtrl.disabled=!s.screen||!anyLut||gamutLocked;
+  if(document.activeElement!==enCtrl||enCtrl.disabled)enCtrl.value=s.values.lut3d_enabled||'on';
+  const trcCtrl=el('lut3d_trc'),trcKey=`lut3d_${selectedLutSlot}_trc`,trcChoices=s.options?.[trcKey]||s.options?.lut3d_trc;
+  trcCtrl.dataset.action=trcKey;
+  if(trcChoices){
+    const items=Object.entries(trcChoices).map(([v,n])=>[v,v==='auto'&&slotPresent
+      ?`${tr('自动识别')} (${trcNames[curSlotInfo.detected_trc]||'BT.1886'})`:tr(n)]);
+    const stamp=locale+selectedLutSlot+JSON.stringify(items);
+    if(trcCtrl.dataset.stamp!==stamp){trcCtrl.replaceChildren(...items.map(([v,n])=>new Option(n,v)));trcCtrl.dataset.stamp=stamp}
+  }
+  trcCtrl.disabled=!s.screen||!slotPresent;
+  if(document.activeElement!==trcCtrl||trcCtrl.disabled)trcCtrl.value=curSlotInfo.trc||s.values[trcKey]||'auto';
+  label('lut3dTrcHint',slotPresent&&curSlotInfo.trc==='auto'
+    ?(curSlotInfo.detected_auto?'已从文件自动识别目标基准':'文件未标注基准，已自动回退 BT.1886')
+    :'制作该 .cube 时校色软件设定的目标 Gamma');
+  const boundCnt=Number(lut.bound_count||0);
+  const lutCalSummary=anyLut?`　·　3D-LUT ${lut.master_enabled!==false?tr('开启'):tr('已关闭')} (${boundCnt}/3)`:'';
+  label('summaryCal','幕面亮度峰值 '+(s.values.peak?s.values.peak+' cd/m²':'未标定')+'　·　幕面黑位亮度 '+(s.values.black?s.values.black+' cd/m²':'未标定')+lutCalSummary);
   label('lan',s.lan);
   drawUsage(s.usage);
   el('map').disabled=!s.ready;el('bypass').disabled=!s.requested&&!mapped;
@@ -264,7 +340,44 @@ function draw(){
     ?tr('没有有效的 HDR10+ 片源曲线时使用')+' '+s.options.curve[s.values.ordinary_curve]
     :tr(curves[name]?.[1]||'曲线和 Gamma 由支持它们的映射引擎提供。');
 }
-for(const k of ['default_mapping','curve','gamma','peak','black','lldv_depth','sdr_gamut','vpp_output_range','vpp_highlight_color','vpp_adapt_speed'])el(k).onchange=()=>{const v=el(k).value;el(k).blur();action(el(k).dataset.action||k,v,{screen:state.screen})};
+for(const k of ['default_mapping','curve','gamma','peak','black','lldv_depth','sdr_gamut','vpp_output_range','vpp_highlight_color','vpp_adapt_speed','lut3d_enabled','lut3d_trc'])el(k).onchange=()=>{const v=el(k).value;el(k).blur();action(el(k).dataset.action||k,v,{screen:state.screen})};
+el('lut3dSlots').querySelectorAll('button[data-lut-slot]').forEach(btn=>{
+  btn.onclick=()=>{selectedLutSlot=btn.dataset.lutSlot;userPickedLutSlot=true;if(state)draw()};
+});
+el('lut3dImportBtn').onclick=()=>{const v=el('lut3dCatalog').value;if(v&&state?.screen)action('lut3d-import-usb',v,{screen:state.screen,slot:selectedLutSlot||'bt709'})};
+el('lut3dUploadBtn').onclick=()=>{if(!busy&&state?.screen){el('lut3dFile').value='';el('lut3dFile').click()}};
+el('lut3dFile').onchange=async()=>{
+  const file=el('lut3dFile').files?.[0],slotNow=selectedLutSlot||'bt709';
+  if(!file||busy||!state?.screen)return;
+  if(file.size<=0||file.size>12*1024*1024){message('无效的 .cube 校色文件（大小须在 12 MiB 以内）');return}
+  busy=true;refreshId++;el('console').inert=true;message('正在校验并导入 .cube 校色表…');
+  try{
+    const r=await fetch('/api/lut3d',{method:'POST',cache:'no-store',body:file,headers:{
+      'Content-Type':'application/octet-stream',
+      'X-NAC-Screen':state.screen,
+      'X-NAC-Slot':slotNow,
+      'X-NAC-Filename':encodeURIComponent(file.name)
+    }});
+    const data=await r.json();
+    if(!r.ok)throw Error(data.error||'导入失败');
+    message('3D-LUT 校色表已导入并生效');
+  }catch(e){message(e.message)}
+  finally{busy=false;el('console').inert=false;await refresh()}
+};
+el('lut3dClearBtn').onclick=()=>{
+  const slotNow=selectedLutSlot||'bt709';
+  ask('清除此槽位 3D-LUT 校色表？','将移除当前色域槽位绑定的 .cube 校色表，不影响其他色域槽位。',async()=>{
+    if(busy||!state?.screen)return;
+    busy=true;refreshId++;el('console').inert=true;message('正在执行…');
+    try{
+      const r=await fetch('/api/lut3d',{method:'DELETE',cache:'no-store',headers:{'X-NAC-Screen':state.screen,'X-NAC-Slot':slotNow}});
+      const data=await r.json();
+      if(!r.ok)throw Error(data.error||'清除失败');
+      message('已清除当前色域槽位 3D-LUT 校色表');
+    }catch(e){message(e.message)}
+    finally{busy=false;el('console').inert=false;await refresh()}
+  });
+};
 el('vppLowLatency').onchange=()=>{const v=el('vppLowLatency').value;el('vppLowLatency').blur();action('vpp-low-latency',v)};
 el('vppGenlock').onclick=()=>action('vpp-genlock',el('vppGenlock').getAttribute('aria-checked')!=='true');
 el('map').onclick=()=>action('mapping',true);el('bypass').onclick=()=>action('mapping',false);

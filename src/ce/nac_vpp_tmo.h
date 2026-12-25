@@ -34,11 +34,37 @@ struct nac_vpp_blob {
 	u16 cgain_lut[NAC_VPP_CGAIN_POINTS];
 };
 
+#define NAC_VPP_LUT3D_MAGIC   0x334c414eU /* "NAL3" little-endian */
+#define NAC_VPP_LUT3D_VERSION 1U
+#define NAC_VPP_LUT3D_SIDE    17
+#define NAC_VPP_LUT3D_NODES   (17 * 17 * 17) /* 4913 */
+
+#define NAC_VPP_LUT3D_SLOT_DTM_RESIDUAL 0U /* Hybrid 149pt + 17^3 for VPP HDR->SDR DTM */
+#define NAC_VPP_LUT3D_SLOT_SDR_BT709    1U /* Direct 17^3 for SDR BT.709/601 Passthrough */
+#define NAC_VPP_LUT3D_SLOT_SDR_BT2020   2U /* Direct 17^3 for SDR BT.2020 Passthrough */
+#define NAC_VPP_LUT3D_NUM_SLOTS         3U
+#define NAC_VPP_LUT3D_SLOT_SHIFT        2U
+#define NAC_VPP_LUT3D_SLOT_MASK         0x3U
+
+struct nac_vpp_lut3d_blob {
+	u32 magic;
+	u32 version;
+	u32 flags;    /* bit 0: valid 12-bit table; bits [3:2]: target slot (0..2) */
+	u32 lut_hash; /* FNV-1a hash for idempotent SRAM skip */
+	u16 rgb12[NAC_VPP_LUT3D_NODES][3]; /* [addr][0=R, 1=G, 2=B] in 0..4095, addr=(r*17+g)*17+b */
+};
+
 void nac_vpp_tmo_init(void);
 bool nac_vpp_dtm_enabled(void);
 bool nac_vpp_lldv_dtm_enabled(void);
+bool nac_vpp_sdr_lut3d_enabled(void);
 bool nac_vpp_ll422_carrier_active(void);
+bool nac_vpp_peek_policy_dirty(void);
 bool nac_vpp_consume_policy_dirty(void);
+bool nac_vpp_post_lut3d_needs_service(void);
+bool nac_vpp_post_lut3d_needs_teardown(void);
+void nac_vpp_disable_post_lut3d_vsync(int vpp_index);
+void nac_vpp_force_bypass_post_lut3d(void);
 int  nac_vpp_output_range_mode(void); /* 0 = SDR, 1 = HDR10_PEAK */
 int  nac_vpp_gamut_mode_get(void);    /* 0 = bt2020, 1 = bt709, 2 = p3_d65 */
 int  nac_vpp_hdr10p_curve_mode(void); /* 0 = authored, 1 = manual */

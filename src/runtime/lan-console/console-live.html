@@ -23,7 +23,18 @@
 <div class="row"><label for="gamma">Gamma 修正</label><select id="gamma"></select></div>
 <div class="row"><div><label for="cecLipSync">音画同步（CEC+EDID）</label><small id="cecLipSyncStatus"></small></div><input id="cecLipSync" type="checkbox" role="switch" aria-describedby="cecLipSyncStatus" disabled></div>
 <div class="row"><div><span>建议前端音频延迟</span><small>无功放场景可直接参考此值设置播放器音频延迟</small></div><strong id="pictureDelay">—</strong></div></div>
-<div class="panel"><h2>幕面标定</h2><p>—</p><div class="row"><label for="peak">幕面亮度峰值</label><select id="peak"></select></div><div class="row"><label for="black">幕面黑位亮度</label><select id="black"></select></div></div></div>
+<div class="panel"><h2>幕面标定</h2><p>—</p><div class="row"><label for="peak">幕面亮度峰值</label><select id="peak"></select></div><div class="row"><label for="black">幕面黑位亮度</label><select id="black"></select></div>
+<div class="lut-group"><div class="line"><h2>3D-LUT 物理校色</h2><span class="lut-badge" id="lut3dBadge">未启用</span></div>
+<div class="row"><div><label for="lut3d_enabled">3D-LUT 校色开关</label><small id="lut3dRouteHint">实时对比校色前后画面（支持 SDR 直通与动态映射）</small></div><select id="lut3d_enabled" disabled><option value="on">开启</option><option value="off">关闭</option></select></div>
+<div class="lut-slots" id="lut3dSlots" role="tablist" aria-label="3D-LUT 色域槽位">
+<button type="button" data-lut-slot="bt709" role="tab" aria-selected="true">BT.709 · SDR 直通 / 709</button>
+<button type="button" data-lut-slot="dci_p3" role="tab" aria-selected="false">DCI-P3 · P3 映射</button>
+<button type="button" data-lut-slot="bt2020" role="tab" aria-selected="false">BT.2020 · 2020 映射</button>
+</div>
+<div class="row"><div><span id="lut3dSlotTitle">当前槽位校色表</span><small id="lut3dFileState">未导入校色表</small></div><div class="actions"><button id="lut3dUploadBtn" type="button">本地上传 .cube</button><input id="lut3dFile" type="file" accept=".cube" hidden><button id="lut3dClearBtn" type="button" class="danger" hidden>清除此槽位</button></div></div>
+<div class="row"><div><label for="lut3dCatalog">U 盘 NAC-LUT 目录</label><small id="lut3dCatalogHint">识别 U 盘根目录 NAC-LUT 文件夹中的 .cube 文件</small></div><div class="actions"><select id="lut3dCatalog" disabled><option value="">未检测到 NAC-LUT 文件</option></select><button id="lut3dImportBtn" type="button" disabled>导入</button></div></div>
+<div class="row"><div><label for="lut3d_trc">校色 Gamma 基准</label><small id="lut3dTrcHint">自动识别 .cube 头部注释或文件名</small></div><select id="lut3d_trc" disabled><option value="auto">自动识别</option><option value="bt1886">BT.1886</option><option value="gamma22">Gamma 2.2</option><option value="gamma24">Gamma 2.4</option></select></div>
+</div></div></div>
 <div class="panel"><div class="row" id="lldvDepthRow"><div><label for="lldv_depth">LLDV 映射输出位深</label><small>下次播放 LLDV 时生效</small></div><select id="lldv_depth" disabled><option value="auto">12-bit 优先</option><option value="10">10-bit 兼容</option></select></div>
 <div class="row"><div><label for="sdr_gamut">映射输出色域</label><small id="sdrGamutHint">观影中实时生效</small></div><select id="sdr_gamut" disabled><option value="auto">跟随显示设备</option><option value="bt709">BT.709</option><option value="dci_p3">DCI-P3</option><option value="bt2020">强制 BT.2020</option></select></div></div>
 <div class="panel vpp-panel" id="vppPanel" hidden><h2>VPP 实时引擎专属设置</h2>

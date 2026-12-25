@@ -11,10 +11,13 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
+#include <linux/delay.h>
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/math64.h>
 #include <linux/jiffies.h>
+#include <linux/workqueue.h>
 #include <linux/amlogic/media/vfm/vframe.h>
 #include <linux/amlogic/media/amvecm/amvecm.h>
 #include <linux/amlogic/media/registers/regs/viu_regs.h>
@@ -38,6 +41,7 @@ extern void hd21_write_reg(u32 vaddr, u32 val);
 extern u32 get_tvin_delay(void);
 extern void vpp_dither_bits_comp_mode(bool mode);
 extern bool nac_hdmitx21_is_rgb(void);
+extern bool nac_hdmitx21_is_hdr_or_dv(void);
 
 #define NAC_HPLL_CTRL0          ((5u << 24) + (0x70u << 2))
 #define NAC_HPLL_CTRL1          ((5u << 24) + (0x71u << 2))
@@ -45,10 +49,48 @@ extern bool nac_hdmitx21_is_rgb(void);
 #define NAC_ENCP_INFO_READ_REG  0x271d
 #define NAC_GL_PLL_MAX          6500
 
+#ifndef VPP_POST_MATRIX_COEF00_01
+#define VPP_POST_MATRIX_COEF00_01      0x32b0
+#define VPP_POST_MATRIX_COEF02_10      0x32b1
+#define VPP_POST_MATRIX_COEF11_12      0x32b2
+#define VPP_POST_MATRIX_COEF20_21      0x32b3
+#define VPP_POST_MATRIX_COEF22         0x32b4
+#define VPP_POST_MATRIX_OFFSET0_1      0x32b9
+#define VPP_POST_MATRIX_OFFSET2        0x32ba
+#define VPP_POST_MATRIX_PRE_OFFSET0_1  0x32bb
+#define VPP_POST_MATRIX_PRE_OFFSET2    0x32bc
+#define VPP_POST_MATRIX_EN_CTRL        0x32bd
+#endif
+
+#ifndef VPP_POST2_MATRIX_COEF00_01
+#define VPP_POST2_MATRIX_COEF00_01     0x39a0
+#define VPP_POST2_MATRIX_COEF02_10     0x39a1
+#define VPP_POST2_MATRIX_COEF11_12     0x39a2
+#define VPP_POST2_MATRIX_COEF20_21     0x39a3
+#define VPP_POST2_MATRIX_COEF22        0x39a4
+#define VPP_POST2_MATRIX_OFFSET0_1     0x39a9
+#define VPP_POST2_MATRIX_OFFSET2       0x39aa
+#define VPP_POST2_MATRIX_PRE_OFFSET0_1 0x39ab
+#define VPP_POST2_MATRIX_PRE_OFFSET2   0x39ac
+#define VPP_POST2_MATRIX_EN_CTRL       0x39ad
+#endif
+
+#ifndef VPP_LUT3D_CTRL
+#define VPP_LUT3D_CTRL                 0x39d0
+#define VPP_LUT3D_CBUS2RAM_CTRL        0x39d1
+#define VPP_LUT3D_RAM_ADDR             0x39d2
+#define VPP_LUT3D_RAM_DATA             0x39d3
+#endif
+
 /* Double-buffered LUT storage in BSS (~96 KB total, zero IRQ alloc risk). */
 static struct nac_vpp_blob nac_vpp_blobs[2];
 static int nac_vpp_active_slot = -1;
 static DEFINE_SPINLOCK(nac_vpp_cfg_lock);
+
+/* Pre-staged 17^3 3D-LUT slots in BSS (~88.5 KB total: DTM residual + SDR709 + SDR2020). */
+static struct nac_vpp_lut3d_blob nac_lut3d_slots[NAC_VPP_LUT3D_NUM_SLOTS];
+static int nac_lut3d_slot_valid[NAC_VPP_LUT3D_NUM_SLOTS];
+static u32 nac_lut3d_slot_hash[NAC_VPP_LUT3D_NUM_SLOTS];
 
 static struct {
 	int enable;
@@ -59,6 +101,8 @@ static struct {
 	int genlock_en;    /* 1 = on (default), 0 = off */
 	int dither_8bit;   /* 0 = 10/12-bit, 1 = 8-bit VPP dither */
 	int gamut_mode;    /* 0 = bt2020, 1 = bt709, 2 = p3_d65 */
+	int lut3d_en;      /* 1 = enable post-DTM 17^3 hardware 3D-LUT (slot 0) */
+	int sdr_lut3d_en;  /* 1 = enable direct 17^3 hardware 3D-LUT on SDR passthrough (slots 1/2) */
 	int ll422_carrier; /* 1 only during active GPU 81³ 12-bit YUV422 byte-carrier */
 	int tx_rgb;        /* -1 = auto from live hdmitx21, 0 = YUV TX, 1 = RGB TX */
 	int policy_dirty;
@@ -72,6 +116,8 @@ static struct {
 	.genlock_en = 1,
 	.dither_8bit = 0,
 	.gamut_mode = 0,
+	.lut3d_en = 0,
+	.sdr_lut3d_en = 0,
 	.ll422_carrier = 0,
 	.tx_rgb = -1,
 	.peak_nits = 100,
@@ -79,9 +125,16 @@ static struct {
 
 static struct {
 	int active;
-	int signal_mode; /* 0=none, 1=sdr, 2=hdr10, 3=hdr10plus, 4=hlg, 5=lldv */
+	int signal_mode; /* 0=none, 1=sdr, 2=hdr10, 3=hdr10plus, 4=hlg, 5=lldv, 6=sdr2020 */
 	int hdr10p_active;
 	int applied_dither;
+	int lut3d_loaded;
+	int lut3d_sram_slot;
+	int lut3d_desired_slot;
+	u32 lut3d_hash;
+	int lut3d_hw_active;
+	int lut3d_active_slot;
+	int lut3d_dirty_teardown;
 	u32 smooth_peak_q8;
 	u32 smooth_avg_q8;
 	u32 prev_hist[128];
@@ -89,7 +142,16 @@ static struct {
 	u32 cut_count;
 	u64 frames;
 	unsigned long last_vsync_jiffies;
-} nac_rt;
+	unsigned long last_lut3d_jiffies;
+} nac_rt = {
+	.lut3d_sram_slot = -1,
+	.lut3d_desired_slot = -1,
+	.lut3d_active_slot = -1,
+};
+
+static DEFINE_MUTEX(nac_lut3d_hw_mtx);
+static struct work_struct nac_lut3d_sram_work;
+static void nac_lut3d_sram_work_fn(struct work_struct *work);
 
 /* Integer PI Genlock servo state */
 static DEFINE_SPINLOCK(nac_gl_lock);
@@ -118,6 +180,7 @@ static struct {
 
 static u8 *nac_staging_buf;
 static size_t nac_staging_len;
+static size_t nac_staging_expected;
 static DEFINE_MUTEX(nac_staging_mtx);
 
 static inline s64 nac_clamp64(s64 v, s64 lo, s64 hi)
@@ -277,6 +340,10 @@ void nac_vpp_tmo_init(void)
 {
 	nac_rt.smooth_peak_q8 = 1000u << 8;
 	nac_rt.smooth_avg_q8 = 80u << 8;
+	nac_rt.lut3d_sram_slot = -1;
+	nac_rt.lut3d_desired_slot = -1;
+	nac_rt.lut3d_active_slot = -1;
+	INIT_WORK(&nac_lut3d_sram_work, nac_lut3d_sram_work_fn);
 }
 
 bool nac_vpp_dtm_enabled(void)
@@ -290,6 +357,16 @@ bool nac_vpp_lldv_dtm_enabled(void)
 	return READ_ONCE(nac_cfg.enable) != 0 && READ_ONCE(nac_cfg.lldv_dtm) != 0;
 }
 EXPORT_SYMBOL(nac_vpp_lldv_dtm_enabled);
+
+bool nac_vpp_sdr_lut3d_enabled(void)
+{
+	return READ_ONCE(nac_cfg.enable) == 0 &&
+	       READ_ONCE(nac_cfg.sdr_lut3d_en) != 0 &&
+	       !READ_ONCE(nac_cfg.ll422_carrier) &&
+	       (READ_ONCE(nac_lut3d_slot_valid[NAC_VPP_LUT3D_SLOT_SDR_BT709]) != 0 ||
+		READ_ONCE(nac_lut3d_slot_valid[NAC_VPP_LUT3D_SLOT_SDR_BT2020]) != 0);
+}
+EXPORT_SYMBOL(nac_vpp_sdr_lut3d_enabled);
 
 bool nac_vpp_ll422_carrier_active(void)
 {
@@ -306,6 +383,12 @@ static bool nac_effective_tx_rgb(void)
 	return nac_hdmitx21_is_rgb();
 }
 
+bool nac_vpp_peek_policy_dirty(void)
+{
+	return READ_ONCE(nac_cfg.policy_dirty) != 0;
+}
+EXPORT_SYMBOL(nac_vpp_peek_policy_dirty);
+
 bool nac_vpp_consume_policy_dirty(void)
 {
 	if (!READ_ONCE(nac_cfg.policy_dirty))
@@ -314,6 +397,291 @@ bool nac_vpp_consume_policy_dirty(void)
 	return true;
 }
 EXPORT_SYMBOL(nac_vpp_consume_policy_dirty);
+
+void nac_vpp_force_bypass_post_lut3d(void)
+{
+	WRITE_VPP_REG(VPP_LUT3D_CBUS2RAM_CTRL, 0);
+	WRITE_VPP_REG(VPP_LUT3D_CTRL, READ_VPP_REG(VPP_LUT3D_CTRL) & ~1u);
+	WRITE_VPP_REG(VPP_POST2_MATRIX_EN_CTRL,
+		      READ_VPP_REG(VPP_POST2_MATRIX_EN_CTRL) & ~1u);
+	WRITE_VPP_REG(VPP_POST_MATRIX_EN_CTRL,
+		      READ_VPP_REG(VPP_POST_MATRIX_EN_CTRL) & ~1u);
+	if (READ_ONCE(nac_rt.lut3d_hw_active)) {
+		WRITE_ONCE(nac_rt.lut3d_hw_active, 0);
+		WRITE_ONCE(nac_rt.lut3d_active_slot, -1);
+		WRITE_ONCE(nac_rt.lut3d_dirty_teardown, 1);
+	}
+}
+EXPORT_SYMBOL(nac_vpp_force_bypass_post_lut3d);
+
+bool nac_vpp_post_lut3d_needs_service(void)
+{
+	return READ_ONCE(nac_rt.lut3d_hw_active) != 0 ||
+	       READ_ONCE(nac_rt.lut3d_dirty_teardown) != 0;
+}
+EXPORT_SYMBOL(nac_vpp_post_lut3d_needs_service);
+
+bool nac_vpp_post_lut3d_needs_teardown(void)
+{
+	bool want_dtm = nac_vpp_dtm_enabled() &&
+			READ_ONCE(nac_cfg.lut3d_en) != 0 &&
+			READ_ONCE(nac_lut3d_slot_valid[NAC_VPP_LUT3D_SLOT_DTM_RESIDUAL]) != 0 &&
+			READ_ONCE(nac_cfg.output_range) == 0 &&
+			!nac_vpp_ll422_carrier_active();
+	bool want_sdr = nac_vpp_sdr_lut3d_enabled();
+
+	return !(want_dtm || want_sdr) && nac_vpp_post_lut3d_needs_service();
+}
+EXPORT_SYMBOL(nac_vpp_post_lut3d_needs_teardown);
+
+void nac_vpp_disable_post_lut3d_vsync(int vpp_sel)
+{
+	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VPP_LUT3D_CTRL, 0, 0, 1, vpp_sel);
+	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VPP_POST2_MATRIX_EN_CTRL, 0, 0, 1, vpp_sel);
+	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VPP_POST_MATRIX_EN_CTRL, 0, 0, 1, vpp_sel);
+	WRITE_ONCE(nac_rt.lut3d_hw_active, 0);
+	WRITE_ONCE(nac_rt.lut3d_active_slot, -1);
+	WRITE_ONCE(nac_rt.lut3d_dirty_teardown, 0);
+}
+EXPORT_SYMBOL(nac_vpp_disable_post_lut3d_vsync);
+
+enum nac_post_csc_e {
+	NAC_POST_CSC_BT709_LIM  = 0,
+	NAC_POST_CSC_BT2020_LIM = 1,
+	NAC_POST_CSC_BT601_LIM  = 2,
+	NAC_POST_CSC_BT709_FULL = 3,
+};
+
+static void nac_write_post2_ycc_to_rgb(enum nac_post_csc_e in_csc, int vpp_sel)
+{
+	switch (in_csc) {
+	case NAC_POST_CSC_BT2020_LIM:
+		/* BT.2020 Limited YCbCr -> Full RGB [1197, 0, 1726; 1197, -193, -668; 1197, 2202, 0] */
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF00_01,     0x04ad0000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF02_10,     0x06be04adu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF11_12,     0x1f3f1d64u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF20_21,     0x04ad089au, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF22,        0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_OFFSET0_1,     0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_OFFSET2,       0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_PRE_OFFSET0_1, 0x07c00600u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_PRE_OFFSET2,   0x00000600u, vpp_sel);
+		break;
+	case NAC_POST_CSC_BT601_LIM:
+		/* BT.601 Limited YCbCr -> Full RGB [1197, 0, 1641; 1197, -403, -836; 1197, 2073, -1] */
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF00_01,     0x04ad0000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF02_10,     0x066904adu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF11_12,     0x1e6d1cbcu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF20_21,     0x04ad0819u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF22,        0x00001fffu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_OFFSET0_1,     0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_OFFSET2,       0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_PRE_OFFSET0_1, 0x07c00600u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_PRE_OFFSET2,   0x00000600u, vpp_sel);
+		break;
+	case NAC_POST_CSC_BT709_FULL:
+		/* BT.709 Full-Range YCbCr -> Full RGB [1024, 0, 1612; 1024, -192, -480; 1024, 1900, -2] */
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF00_01,     0x04000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF02_10,     0x064c0400u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF11_12,     0x1f401e20u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF20_21,     0x0400076cu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF22,        0x00001ffeu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_OFFSET0_1,     0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_OFFSET2,       0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_PRE_OFFSET0_1, 0x00000600u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_PRE_OFFSET2,   0x00000600u, vpp_sel);
+		break;
+	case NAC_POST_CSC_BT709_LIM:
+	default:
+		/* BT.709 Limited YCbCr -> Full RGB [1197, 0, 1844; 1197, -218, -547; 1197, 2172, 3] */
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF00_01,     0x04ad0000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF02_10,     0x073404adu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF11_12,     0x1f261dddu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF20_21,     0x04ad087cu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_COEF22,        0x00000003u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_OFFSET0_1,     0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_OFFSET2,       0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_PRE_OFFSET0_1, 0x07c00600u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST2_MATRIX_PRE_OFFSET2,   0x00000600u, vpp_sel);
+		break;
+	}
+}
+
+static void nac_write_post_rgb_to_ycc(enum nac_post_csc_e out_csc, int vpp_sel)
+{
+	switch (out_csc) {
+	case NAC_POST_CSC_BT2020_LIM:
+		/* Full RGB -> BT.2020 Limited YCbCr [230, 594, 52; -125, -323, 448; 448, -412, -36] */
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF00_01,      0x00e60252u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF02_10,      0x00341f83u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF11_12,      0x1ebd01c0u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF20_21,      0x01c01e64u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF22,         0x00001fdcu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_OFFSET0_1,      0x00400200u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_OFFSET2,        0x00000200u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_PRE_OFFSET0_1,  0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_PRE_OFFSET2,    0x00000000u, vpp_sel);
+		break;
+	case NAC_POST_CSC_BT601_LIM:
+		/* Full RGB -> BT.601 Limited YCbCr [262, 514, 100; -151, -297, 448; 448, -375, -73] */
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF00_01,      0x01060202u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF02_10,      0x00641f69u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF11_12,      0x1ed701c0u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF20_21,      0x01c01e89u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF22,         0x00001fb7u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_OFFSET0_1,      0x00400200u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_OFFSET2,        0x00000200u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_PRE_OFFSET0_1,  0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_PRE_OFFSET2,    0x00000000u, vpp_sel);
+		break;
+	case NAC_POST_CSC_BT709_FULL:
+		/* Full RGB -> BT.709 Full-Range YCbCr [218, 732, 74; -117, -395, 512; 512, -465, -47] */
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF00_01,      0x00da02dcu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF02_10,      0x004a1f8bu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF11_12,      0x1e750200u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF20_21,      0x02001e2fu, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF22,         0x00001fd1u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_OFFSET0_1,      0x00000200u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_OFFSET2,        0x00000200u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_PRE_OFFSET0_1,  0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_PRE_OFFSET2,    0x00000000u, vpp_sel);
+		break;
+	case NAC_POST_CSC_BT709_LIM:
+	default:
+		/* Full RGB -> BT.709 Limited YCbCr [186, 627, 63; -103, -345, 448; 448, -407, -41] */
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF00_01,      0x00ba0273u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF02_10,      0x003f1f99u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF11_12,      0x1ea701c0u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF20_21,      0x01c01e69u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_COEF22,         0x00001fd7u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_OFFSET0_1,      0x00400200u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_OFFSET2,        0x00000200u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_PRE_OFFSET0_1,  0x00000000u, vpp_sel);
+		VSYNC_WRITE_VPP_REG_VPP_SEL(VPP_POST_MATRIX_PRE_OFFSET2,    0x00000000u, vpp_sel);
+		break;
+	}
+}
+
+static bool nac_ensure_lut3d_slot_in_sram_irq(int target_slot)
+{
+	u32 want_hash;
+
+	if (target_slot < 0 || target_slot >= (int)NAC_VPP_LUT3D_NUM_SLOTS)
+		return false;
+	if (!READ_ONCE(nac_lut3d_slot_valid[target_slot]))
+		return false;
+	want_hash = READ_ONCE(nac_lut3d_slot_hash[target_slot]);
+	if (READ_ONCE(nac_rt.lut3d_loaded) &&
+	    READ_ONCE(nac_rt.lut3d_sram_slot) == target_slot &&
+	    READ_ONCE(nac_rt.lut3d_hash) == want_hash)
+		return true;
+
+	WRITE_ONCE(nac_rt.lut3d_desired_slot, target_slot);
+	schedule_work(&nac_lut3d_sram_work);
+	return false;
+}
+
+static void nac_program_post_lut3d_sandwich_vsync(enum nac_post_csc_e in_csc,
+						  enum nac_post_csc_e out_csc,
+						  int active_slot,
+						  bool want_on,
+						  int vpp_sel)
+{
+	if (!want_on) {
+		if (nac_vpp_post_lut3d_needs_service())
+			nac_vpp_disable_post_lut3d_vsync(vpp_sel);
+		return;
+	}
+
+	nac_write_post2_ycc_to_rgb(in_csc, vpp_sel);
+	nac_write_post_rgb_to_ycc(out_csc, vpp_sel);
+
+	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VPP_POST2_MATRIX_EN_CTRL, 1, 0, 1, vpp_sel);
+	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VPP_POST_MATRIX_EN_CTRL,  1, 0, 1, vpp_sel);
+	/* Enable reg_lut3d_en (bit 0) + reg_lut3d_extend_en (bits [6:4] = 0x7) */
+	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VPP_LUT3D_CTRL, (0x7u << 4) | 1u, 0, 7, vpp_sel);
+	WRITE_ONCE(nac_rt.lut3d_hw_active, 1);
+	WRITE_ONCE(nac_rt.lut3d_active_slot, active_slot);
+	WRITE_ONCE(nac_rt.lut3d_dirty_teardown, 0);
+	WRITE_ONCE(nac_rt.last_lut3d_jiffies, jiffies);
+}
+
+static void nac_program_post_lut3d_vsync(int gamut_mode, int output_range,
+					 bool tx_rgb, bool allow_active,
+					 int vpp_sel)
+{
+	bool want_on = allow_active &&
+		       READ_ONCE(nac_cfg.enable) != 0 &&
+		       READ_ONCE(nac_cfg.lut3d_en) != 0 &&
+		       output_range == 0 &&
+		       !nac_vpp_ll422_carrier_active() &&
+		       nac_ensure_lut3d_slot_in_sram_irq(NAC_VPP_LUT3D_SLOT_DTM_RESIDUAL);
+	enum nac_post_csc_e csc = (!tx_rgb && gamut_mode == 0)
+				  ? NAC_POST_CSC_BT2020_LIM
+				  : NAC_POST_CSC_BT709_LIM;
+
+	nac_program_post_lut3d_sandwich_vsync(csc, csc,
+					      NAC_VPP_LUT3D_SLOT_DTM_RESIDUAL,
+					      want_on, vpp_sel);
+}
+
+static void nac_program_sdr_passthrough_lut3d_vsync(struct vframe_s *vf,
+						    int source_format,
+						    int vpp_sel)
+{
+	bool is_sdr2020 = (source_format == HDRTYPE_SDR2020);
+	bool is_sdr709  = (source_format == HDRTYPE_SDR);
+	bool is_dv_or_hdr = false;
+	int target_slot;
+	bool tx_rgb, full_ycc, is_601, want_on;
+	enum nac_post_csc_e in_csc, out_csc;
+	u32 sig_type = vf ? vf->signal_type : 0;
+	u32 prim = (sig_type >> 16) & 0xffu;
+	u32 trc  = (sig_type >> 8) & 0xffu;
+
+	if (vf && (vf->dv_input || vf->vsif.size > 0))
+		is_dv_or_hdr = true;
+	if (trc == 16u || trc == 18u || trc == 0x30u)
+		is_dv_or_hdr = true;
+	if (nac_hdmitx21_is_hdr_or_dv())
+		is_dv_or_hdr = true;
+
+	if (!(is_sdr709 || is_sdr2020) || is_dv_or_hdr ||
+	    READ_ONCE(nac_cfg.enable) != 0 ||
+	    READ_ONCE(nac_cfg.sdr_lut3d_en) == 0 ||
+	    nac_vpp_ll422_carrier_active()) {
+		nac_program_post_lut3d_sandwich_vsync(NAC_POST_CSC_BT709_LIM,
+						      NAC_POST_CSC_BT709_LIM,
+						      -1, false, vpp_sel);
+		return;
+	}
+
+	target_slot = is_sdr2020 ? (int)NAC_VPP_LUT3D_SLOT_SDR_BT2020
+				 : (int)NAC_VPP_LUT3D_SLOT_SDR_BT709;
+	want_on = nac_ensure_lut3d_slot_in_sram_irq(target_slot);
+
+	tx_rgb = nac_effective_tx_rgb();
+	full_ycc = vf && ((((sig_type >> 25) & 1u) != 0) ||
+			  ((vf->type & VIDTYPE_RGB_444) != 0));
+	is_601 = !is_sdr2020 && (prim == 3u || prim == 5u || prim == 6u);
+
+	if (is_sdr2020) {
+		in_csc  = NAC_POST_CSC_BT2020_LIM;
+		out_csc = tx_rgb ? NAC_POST_CSC_BT709_LIM : NAC_POST_CSC_BT2020_LIM;
+	} else if (full_ycc) {
+		in_csc  = NAC_POST_CSC_BT709_FULL;
+		out_csc = tx_rgb ? NAC_POST_CSC_BT709_LIM : NAC_POST_CSC_BT709_FULL;
+	} else if (is_601) {
+		in_csc  = NAC_POST_CSC_BT601_LIM;
+		out_csc = tx_rgb ? NAC_POST_CSC_BT709_LIM : NAC_POST_CSC_BT601_LIM;
+	} else {
+		in_csc  = NAC_POST_CSC_BT709_LIM;
+		out_csc = NAC_POST_CSC_BT709_LIM;
+	}
+
+	nac_program_post_lut3d_sandwich_vsync(in_csc, out_csc, target_slot,
+					      want_on, vpp_sel);
+}
 
 int nac_vpp_output_range_mode(void)
 {
@@ -559,14 +927,23 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 
 	if (!READ_ONCE(nac_cfg.enable) || slot < 0 || !is_hdr) {
 		WRITE_ONCE(nac_rt.active, 0);
-		if (!is_hdr)
-			WRITE_ONCE(nac_rt.signal_mode, source_format == HDRTYPE_SDR ? 1 : 0);
+		if (!is_hdr) {
+			int sm = (source_format == HDRTYPE_SDR2020) ? 6
+			       : (source_format == HDRTYPE_SDR)     ? 1 : 0;
+			WRITE_ONCE(nac_rt.signal_mode, sm);
+			nac_program_sdr_passthrough_lut3d_vsync(vf, source_format,
+								vpp_index);
+		} else {
+			nac_program_post_lut3d_vsync(0, 0, false, false, vpp_index);
+		}
 		return;
 	}
 
 	b = &nac_vpp_blobs[slot & 1];
-	if (b->magic != NAC_VPP_BLOB_MAGIC)
+	if (b->magic != NAC_VPP_BLOB_MAGIC) {
+		nac_program_post_lut3d_vsync(0, 0, false, false, vpp_index);
 		return;
+	}
 
 	if (vf && vf->duration > 0 && vf->duration <= 9600)
 		fps = clamp_t(u32, 96000u / vf->duration, 24u, 120u);
@@ -666,13 +1043,21 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 
 	set_oetf_lut(VD1_HDR, &lut_param, vpp_index);
 	set_c_gain(VD1_HDR, &lut_param, vpp_index);
-	nac_program_preblend_gamut(b->gmut_coef, gamut_mode, out_range,
-				   nac_effective_tx_rgb(), vpp_index);
+	{
+		bool tx_rgb = nac_effective_tx_rgb();
 
-	/* Leave OSD1_HDR2_CTRL (0x38a0) bit 13 untouched (0 = HDR_BYPASS, as
-	 * programmed by amcsc_pip.c). Setting bit 13 = 1 enables the HDR2 core
-	 * while MATRIXO is off, stripping the +512 Cb/Cr offset and turning
-	 * the OSD menu bright green under VPP HDR10 Peak output. */
+		nac_program_preblend_gamut(b->gmut_coef, gamut_mode, out_range,
+					   tx_rgb, vpp_index);
+		nac_program_post_lut3d_vsync(gamut_mode, out_range,
+					     tx_rgb, true, vpp_index);
+	}
+
+	/* NOTE: Do NOT set OSD1_HDR2_CTRL (0x38a0) bit 13 to 1 under HDR10 Peak!
+	 * In Amlogic T7 HDR2 hardware, bit 13 is reg_hdr2_top_en (1 = HDR core ON,
+	 * 0 = HDR_BYPASS). amcsc_pip.c already configures OSD1_HDR in HDR_BYPASS
+	 * (bit 13 = 0, MTX_ONLY = 1, MATRIXI = rgb2ycbcr_709, MATRIXO_EN = 0);
+	 * forcing bit 13 = 1 enables the HDR core without MATRIXO +512 UV offset,
+	 * zeroing Cb/Cr and turning the entire OSD menu bright green. */
 
 	{
 		int want_dither = READ_ONCE(nac_cfg.dither_8bit) ? 1 : 0;
@@ -699,11 +1084,100 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 }
 EXPORT_SYMBOL(nac_vpp_on_vsync_frame);
 
+static void nac_load_lut3d_slot_to_sram_locked(int slot)
+{
+	const struct nac_vpp_lut3d_blob *lb;
+	u32 ctltemp;
+	int i;
+
+	if (slot < 0 || slot >= (int)NAC_VPP_LUT3D_NUM_SLOTS ||
+	    !READ_ONCE(nac_lut3d_slot_valid[slot]))
+		return;
+
+	lb = &nac_lut3d_slots[slot];
+	if (READ_ONCE(nac_rt.lut3d_loaded) &&
+	    READ_ONCE(nac_rt.lut3d_sram_slot) == slot &&
+	    READ_ONCE(nac_rt.lut3d_hash) == lb->lut_hash)
+		return;
+
+	/* Prevent VSYNC IRQ from re-enabling VPP_LUT3D_CTRL during the 16 ms
+	 * drain sleep and 9,826 CBUS SRAM writes.
+	 */
+	WRITE_ONCE(nac_rt.lut3d_loaded, 0);
+	smp_wmb();
+
+	nac_vpp_force_bypass_post_lut3d();
+	ctltemp = READ_VPP_REG(VPP_LUT3D_CTRL) & ~1u;
+	WRITE_VPP_REG(VPP_LUT3D_CTRL, ctltemp);
+	usleep_range(16000, 16001);
+
+	WRITE_VPP_REG(VPP_LUT3D_CBUS2RAM_CTRL, 1);
+	WRITE_VPP_REG(VPP_LUT3D_RAM_ADDR, 0);
+	for (i = 0; i < NAC_VPP_LUT3D_NODES; i++) {
+		u32 r = lb->rgb12[i][0] & 0xfffu;
+		u32 g = lb->rgb12[i][1] & 0xfffu;
+		u32 b = lb->rgb12[i][2] & 0xfffu;
+
+		WRITE_VPP_REG(VPP_LUT3D_RAM_DATA, (g << 16) | b);
+		WRITE_VPP_REG(VPP_LUT3D_RAM_DATA, r);
+	}
+	WRITE_VPP_REG(VPP_LUT3D_CBUS2RAM_CTRL, 0);
+
+	WRITE_ONCE(nac_rt.lut3d_sram_slot, slot);
+	WRITE_ONCE(nac_rt.lut3d_hash, lb->lut_hash);
+	smp_wmb();
+	WRITE_ONCE(nac_rt.lut3d_loaded, 1);
+	if ((READ_ONCE(nac_cfg.enable) || READ_ONCE(nac_cfg.sdr_lut3d_en)) &&
+	    !READ_ONCE(nac_cfg.ll422_carrier))
+		WRITE_ONCE(nac_cfg.policy_dirty, 1);
+}
+
+static int nac_preferred_sram_slot(void)
+{
+	if (READ_ONCE(nac_cfg.ll422_carrier))
+		return -1;
+	if (READ_ONCE(nac_cfg.enable)) {
+		if (READ_ONCE(nac_cfg.lut3d_en) &&
+		    READ_ONCE(nac_cfg.output_range) == 0 &&
+		    READ_ONCE(nac_lut3d_slot_valid[NAC_VPP_LUT3D_SLOT_DTM_RESIDUAL]))
+			return (int)NAC_VPP_LUT3D_SLOT_DTM_RESIDUAL;
+		return -1;
+	}
+	if (READ_ONCE(nac_cfg.sdr_lut3d_en)) {
+		int sm = READ_ONCE(nac_rt.signal_mode);
+
+		if (sm == 6 && READ_ONCE(nac_lut3d_slot_valid[NAC_VPP_LUT3D_SLOT_SDR_BT2020]))
+			return (int)NAC_VPP_LUT3D_SLOT_SDR_BT2020;
+		if (READ_ONCE(nac_lut3d_slot_valid[NAC_VPP_LUT3D_SLOT_SDR_BT709]))
+			return (int)NAC_VPP_LUT3D_SLOT_SDR_BT709;
+		if (READ_ONCE(nac_lut3d_slot_valid[NAC_VPP_LUT3D_SLOT_SDR_BT2020]))
+			return (int)NAC_VPP_LUT3D_SLOT_SDR_BT2020;
+	}
+	return -1;
+}
+
+static void nac_lut3d_sram_work_fn(struct work_struct *work)
+{
+	int target;
+
+	(void)work;
+	mutex_lock(&nac_lut3d_hw_mtx);
+	target = READ_ONCE(nac_rt.lut3d_desired_slot);
+	if (target < 0 || target >= (int)NAC_VPP_LUT3D_NUM_SLOTS ||
+	    !READ_ONCE(nac_lut3d_slot_valid[target]))
+		target = nac_preferred_sram_slot();
+	if (target >= 0)
+		nac_load_lut3d_slot_to_sram_locked(target);
+	mutex_unlock(&nac_lut3d_hw_mtx);
+}
+
 static void nac_parse_kv_config(const char *buf, size_t count)
 {
 	int was_en = READ_ONCE(nac_cfg.enable);
+	int was_sdr_lut = READ_ONCE(nac_cfg.sdr_lut3d_en);
 	bool policy_changed = false;
 	char *kbuf, *cur, *line;
+	int pref_slot;
 
 	kbuf = kstrndup(buf, min_t(size_t, count, 4095), GFP_KERNEL);
 	if (!kbuf)
@@ -758,6 +1232,45 @@ static void nac_parse_kv_config(const char *buf, size_t count)
 			if (nv != READ_ONCE(nac_cfg.gamut_mode))
 				policy_changed = true;
 			WRITE_ONCE(nac_cfg.gamut_mode, nv);
+		} else if (!strcmp(line, "lut3d_en")) {
+			nv = val ? 1 : 0;
+			if (nv != READ_ONCE(nac_cfg.lut3d_en))
+				policy_changed = true;
+			WRITE_ONCE(nac_cfg.lut3d_en, nv);
+		} else if (!strcmp(line, "sdr_lut3d_en")) {
+			nv = val ? 1 : 0;
+			if (nv != READ_ONCE(nac_cfg.sdr_lut3d_en))
+				policy_changed = true;
+			WRITE_ONCE(nac_cfg.sdr_lut3d_en, nv);
+		} else if (!strcmp(line, "lut3d_clear")) {
+			if (val) {
+				int s;
+
+				mutex_lock(&nac_lut3d_hw_mtx);
+				for (s = 0; s < (int)NAC_VPP_LUT3D_NUM_SLOTS; s++) {
+					WRITE_ONCE(nac_lut3d_slot_valid[s], 0);
+					WRITE_ONCE(nac_lut3d_slot_hash[s], 0);
+				}
+				WRITE_ONCE(nac_rt.lut3d_loaded, 0);
+				WRITE_ONCE(nac_rt.lut3d_sram_slot, -1);
+				WRITE_ONCE(nac_rt.lut3d_desired_slot, -1);
+				WRITE_ONCE(nac_rt.lut3d_hash, 0);
+				mutex_unlock(&nac_lut3d_hw_mtx);
+				policy_changed = true;
+			}
+		} else if (!strcmp(line, "lut3d_clear_slot")) {
+			if (val >= 0 && val < (int)NAC_VPP_LUT3D_NUM_SLOTS) {
+				mutex_lock(&nac_lut3d_hw_mtx);
+				WRITE_ONCE(nac_lut3d_slot_valid[val], 0);
+				WRITE_ONCE(nac_lut3d_slot_hash[val], 0);
+				if (READ_ONCE(nac_rt.lut3d_sram_slot) == val) {
+					WRITE_ONCE(nac_rt.lut3d_loaded, 0);
+					WRITE_ONCE(nac_rt.lut3d_sram_slot, -1);
+					WRITE_ONCE(nac_rt.lut3d_hash, 0);
+				}
+				mutex_unlock(&nac_lut3d_hw_mtx);
+				policy_changed = true;
+			}
 		} else if (!strcmp(line, "ll422_carrier")) {
 			WRITE_ONCE(nac_cfg.ll422_carrier, val ? 1 : 0);
 		} else if (!strcmp(line, "tx_rgb")) {
@@ -773,13 +1286,58 @@ static void nac_parse_kv_config(const char *buf, size_t count)
 			WRITE_ONCE(nac_cfg.peak_nits, pv);
 		}
 	}
-	/* Never fire SIG_FORCE_CHG when VPP DTM was disabled and stays disabled,
-	 * or OSD1_HDR2_MATRIXI_EN_CTRL (0x38db) will clobber an active GPU 81³
-	 * 12-bit YUV422 byte-carrier session.
+
+	pref_slot = nac_preferred_sram_slot();
+	if (pref_slot < 0) {
+		nac_vpp_force_bypass_post_lut3d();
+	} else {
+		mutex_lock(&nac_lut3d_hw_mtx);
+		nac_load_lut3d_slot_to_sram_locked(pref_slot);
+		mutex_unlock(&nac_lut3d_hw_mtx);
+	}
+
+	/* Never fire SIG_FORCE_CHG during an active GPU 81³ 12-bit YUV422
+	 * byte-carrier session, or OSD1_HDR2_MATRIXI_EN_CTRL (0x38db) will clobber
+	 * the byte carrier. Only mark policy_dirty when VPP DTM or VPP SDR LUT3D
+	 * was or is active outside ll422_carrier.
 	 */
-	if (policy_changed && (was_en || READ_ONCE(nac_cfg.enable)))
+	if (policy_changed && !READ_ONCE(nac_cfg.ll422_carrier) &&
+	    (was_en || was_sdr_lut ||
+	     READ_ONCE(nac_cfg.enable) || READ_ONCE(nac_cfg.sdr_lut3d_en)))
 		WRITE_ONCE(nac_cfg.policy_dirty, 1);
 	kfree(kbuf);
+}
+
+static bool nac_try_commit_lut3d_blob(const void *buf, size_t len)
+{
+	const struct nac_vpp_lut3d_blob *lb = buf;
+	int slot, pref_slot;
+
+	if (len != sizeof(*lb) || lb->magic != NAC_VPP_LUT3D_MAGIC ||
+	    lb->version != NAC_VPP_LUT3D_VERSION || !(lb->flags & 1u))
+		return false;
+
+	slot = (int)((lb->flags >> NAC_VPP_LUT3D_SLOT_SHIFT) & NAC_VPP_LUT3D_SLOT_MASK);
+	if (slot < 0 || slot >= (int)NAC_VPP_LUT3D_NUM_SLOTS)
+		return false;
+
+	mutex_lock(&nac_lut3d_hw_mtx);
+	if (!READ_ONCE(nac_lut3d_slot_valid[slot]) ||
+	    READ_ONCE(nac_lut3d_slot_hash[slot]) != lb->lut_hash) {
+		memcpy(&nac_lut3d_slots[slot], lb, sizeof(*lb));
+		WRITE_ONCE(nac_lut3d_slot_hash[slot], lb->lut_hash);
+		smp_wmb();
+		WRITE_ONCE(nac_lut3d_slot_valid[slot], 1);
+	}
+
+	pref_slot = nac_preferred_sram_slot();
+	if (pref_slot == slot ||
+	    (pref_slot < 0 && !READ_ONCE(nac_cfg.ll422_carrier) &&
+	     (!READ_ONCE(nac_rt.lut3d_loaded) ||
+	      READ_ONCE(nac_rt.lut3d_sram_slot) == slot)))
+		nac_load_lut3d_slot_to_sram_locked(slot);
+	mutex_unlock(&nac_lut3d_hw_mtx);
+	return true;
 }
 
 static bool nac_try_commit_blob(const void *data, size_t len)
@@ -815,6 +1373,8 @@ ssize_t nac_vpp_cfg_show(struct class *cla, struct class_attribute *attr, char *
 	return scnprintf(buf, PAGE_SIZE,
 		"enable=%d\nlldv_dtm=%d\nhdr10p_mode=%d\noutput_range=%d\n"
 		"adapt_speed=%d\ngenlock=%d\ndither_8bit=%d\ngamut_mode=%d\n"
+		"lut3d_en=%d\nsdr_lut3d_en=%d\nlut3d_loaded=%d\nlut3d_sram_slot=%d\n"
+		"lut3d_slots=%d,%d,%d\nlut3d_active=%d\nlut3d_active_slot=%d\n"
 		"ll422_carrier=%d\ntx_rgb=%d\n"
 		"peak_nits=%u\nblob_ready=%d\nblob_size=%zu\n",
 		READ_ONCE(nac_cfg.enable),
@@ -825,6 +1385,15 @@ ssize_t nac_vpp_cfg_show(struct class *cla, struct class_attribute *attr, char *
 		READ_ONCE(nac_cfg.genlock_en),
 		READ_ONCE(nac_cfg.dither_8bit),
 		READ_ONCE(nac_cfg.gamut_mode),
+		READ_ONCE(nac_cfg.lut3d_en),
+		READ_ONCE(nac_cfg.sdr_lut3d_en),
+		READ_ONCE(nac_rt.lut3d_loaded),
+		READ_ONCE(nac_rt.lut3d_sram_slot),
+		READ_ONCE(nac_lut3d_slot_valid[0]),
+		READ_ONCE(nac_lut3d_slot_valid[1]),
+		READ_ONCE(nac_lut3d_slot_valid[2]),
+		READ_ONCE(nac_rt.lut3d_hw_active),
+		READ_ONCE(nac_rt.lut3d_active_slot),
 		READ_ONCE(nac_cfg.ll422_carrier),
 		READ_ONCE(nac_cfg.tx_rgb),
 		READ_ONCE(nac_cfg.peak_nits),
@@ -835,38 +1404,58 @@ ssize_t nac_vpp_cfg_show(struct class *cla, struct class_attribute *attr, char *
 ssize_t nac_vpp_cfg_store(struct class *cla, struct class_attribute *attr,
 			  const char *buf, size_t count)
 {
+	size_t max_blob = sizeof(struct nac_vpp_blob) > sizeof(struct nac_vpp_lut3d_blob)
+			  ? sizeof(struct nac_vpp_blob)
+			  : sizeof(struct nac_vpp_lut3d_blob);
+
 	(void)cla;
 	(void)attr;
 	if (!count)
 		return 0;
 
 	/* Direct full-blob write or chunked sysfs (PAGE_SIZE=4096) binary upload */
-	if (nac_try_commit_blob(buf, count)) {
+	if (nac_try_commit_blob(buf, count) ||
+	    nac_try_commit_lut3d_blob(buf, count)) {
 		mutex_lock(&nac_staging_mtx);
 		nac_staging_len = 0;
+		nac_staging_expected = 0;
 		mutex_unlock(&nac_staging_mtx);
 		return count;
 	}
 
 	mutex_lock(&nac_staging_mtx);
-	if ((nac_staging_len == 0 && count >= 4 &&
-	     *(const u32 *)buf == NAC_VPP_BLOB_MAGIC) ||
-	    (nac_staging_len > 0 &&
-	     nac_staging_len + count <= sizeof(struct nac_vpp_blob))) {
+	if (nac_staging_len == 0 && count >= 4) {
+		u32 magic = 0;
+
+		memcpy(&magic, buf, sizeof(magic));
+		if (magic == NAC_VPP_BLOB_MAGIC)
+			nac_staging_expected = sizeof(struct nac_vpp_blob);
+		else if (magic == NAC_VPP_LUT3D_MAGIC)
+			nac_staging_expected = sizeof(struct nac_vpp_lut3d_blob);
+		else
+			nac_staging_expected = 0;
+	}
+	if (nac_staging_expected > 0 &&
+	    nac_staging_len + count <= nac_staging_expected) {
 		if (!nac_staging_buf)
-			nac_staging_buf = kmalloc(sizeof(struct nac_vpp_blob), GFP_KERNEL);
+			nac_staging_buf = kmalloc(max_blob, GFP_KERNEL);
 		if (nac_staging_buf) {
 			memcpy(nac_staging_buf + nac_staging_len, buf, count);
 			nac_staging_len += count;
-			if (nac_staging_len == sizeof(struct nac_vpp_blob)) {
-				nac_try_commit_blob(nac_staging_buf, nac_staging_len);
+			if (nac_staging_len == nac_staging_expected) {
+				if (nac_staging_expected == sizeof(struct nac_vpp_blob))
+					nac_try_commit_blob(nac_staging_buf, nac_staging_len);
+				else
+					nac_try_commit_lut3d_blob(nac_staging_buf, nac_staging_len);
 				nac_staging_len = 0;
+				nac_staging_expected = 0;
 			}
 			mutex_unlock(&nac_staging_mtx);
 			return count;
 		}
 	}
 	nac_staging_len = 0;
+	nac_staging_expected = 0;
 	mutex_unlock(&nac_staging_mtx);
 
 	nac_parse_kv_config(buf, count);
@@ -876,13 +1465,14 @@ ssize_t nac_vpp_cfg_store(struct class *cla, struct class_attribute *attr,
 ssize_t nac_vpp_status_show(struct class *cla, struct class_attribute *attr, char *buf)
 {
 	static const char * const sig_names[] = {
-		"none", "sdr", "hdr10", "hdr10plus", "hlg", "lldv"
+		"none", "sdr", "hdr10", "hdr10plus", "hlg", "lldv", "sdr2020"
 	};
 	static const char * const gamut_names[] = {
 		"bt2020", "bt709", "p3_d65"
 	};
 	int active = READ_ONCE(nac_rt.active);
-	int sm = clamp_t(int, READ_ONCE(nac_rt.signal_mode), 0, 5);
+	int lut_hw = READ_ONCE(nac_rt.lut3d_hw_active);
+	int sm = clamp_t(int, READ_ONCE(nac_rt.signal_mode), 0, 6);
 	int gm = clamp_t(int, READ_ONCE(nac_cfg.gamut_mode), 0, 2);
 	int out_r = READ_ONCE(nac_cfg.output_range);
 
@@ -890,6 +1480,8 @@ ssize_t nac_vpp_status_show(struct class *cla, struct class_attribute *attr, cha
 	(void)attr;
 	if (active && time_after(jiffies, nac_rt.last_vsync_jiffies + HZ / 2))
 		active = 0;
+	if (lut_hw && time_after(jiffies, READ_ONCE(nac_rt.last_lut3d_jiffies) + HZ / 2))
+		lut_hw = 0;
 	if (out_r == 1)
 		gm = 0;
 
@@ -900,6 +1492,11 @@ ssize_t nac_vpp_status_show(struct class *cla, struct class_attribute *attr, cha
 		"hdr10p_active=%d\n"
 		"output_range=%s\n"
 		"gamut_mode=%s\n"
+		"lut3d_en=%d\n"
+		"sdr_lut3d_en=%d\n"
+		"lut3d_loaded=%d\n"
+		"lut3d_active=%d\n"
+		"lut3d_active_slot=%d\n"
 		"scene_peak_nits=%u\n"
 		"scene_avg_nits=%u\n"
 		"cut_count=%u\n"
@@ -914,6 +1511,11 @@ ssize_t nac_vpp_status_show(struct class *cla, struct class_attribute *attr, cha
 		READ_ONCE(nac_rt.hdr10p_active),
 		out_r ? "hdr10_peak" : "sdr",
 		gamut_names[gm],
+		READ_ONCE(nac_cfg.lut3d_en),
+		READ_ONCE(nac_cfg.sdr_lut3d_en),
+		READ_ONCE(nac_rt.lut3d_loaded),
+		lut_hw,
+		lut_hw ? READ_ONCE(nac_rt.lut3d_active_slot) : -1,
 		nac_rt.smooth_peak_q8 >> 8,
 		nac_rt.smooth_avg_q8 >> 8,
 		nac_rt.cut_count,

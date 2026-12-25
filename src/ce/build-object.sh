@@ -289,6 +289,12 @@ if [[ ${1:-} == --boot || ${1:-} == --vsync-boot || ${1:-} == --slot-boot || $st
                     if $candidate08; then
                         test -s "$scratch/upper/$media/enhancement/amvecm/nac_vpp_tmo.o"
                         grep -E ' [Tt] nac_vpp_on_vsync_frame(\..*)?$' "$scratch/final-symbols"
+                        grep -E ' [Tt] nac_vpp_sdr_lut3d_enabled(\..*)?$' "$scratch/final-symbols"
+                        grep -E ' [Tt] nac_vpp_post_lut3d_needs_teardown(\..*)?$' "$scratch/final-symbols"
+                        grep -E ' [Tt] nac_vpp_disable_post_lut3d_vsync(\..*)?$' "$scratch/final-symbols"
+                        grep -E ' [Tt] nac_vpp_force_bypass_post_lut3d(\..*)?$' "$scratch/final-symbols"
+                        grep -E ' [Tt] nac_vpp_peek_policy_dirty(\..*)?$' "$scratch/final-symbols"
+                        grep -E ' [Tt] nac_hdmitx21_is_hdr_or_dv(\..*)?$' "$scratch/final-symbols"
                         grep -E ' [Tt] nac_hdmirx_hdcp_active(\..*)?$' "$scratch/final-symbols"
                         target="$here/nac-candidate08-boot.img"
                     fi

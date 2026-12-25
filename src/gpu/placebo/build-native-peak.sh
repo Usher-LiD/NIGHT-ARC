@@ -35,9 +35,11 @@ cc=("$tc/bin/aarch64-libreelec-linux-gnu-gcc")
 if [[ ! -x /home/cube3/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain/bin/ccache && -x "$tc/bin/aarch64-libreelec-linux-gnu-gcc-16.2.0" ]]; then
     cc=("$tc/bin/aarch64-libreelec-linux-gnu-gcc-16.2.0" "--sysroot=$tc/aarch64-libreelec-linux-gnu/sysroot")
 fi
-for entry in mapper native-pass-probe; do
+for entry in mapper native-pass-probe ll422-chain-probe; do
+    out_name="$entry.so"
+    if [[ $entry == ll422-chain-probe ]]; then out_name="chain.so"; fi
     "${cc[@]}" -std=c11 -O2 -Wall -Werror -fPIC -shared "$here/$entry.c" "$here/scene-stats.c" \
         -I"$src/src/include" -I"$out/src/include" -L"$out/src" -lplacebo \
-        -Wl,-rpath,'$ORIGIN' -o "$out/$entry.so"
+        -Wl,-rpath,'$ORIGIN' -o "$out/$out_name"
 done
 echo "$out"

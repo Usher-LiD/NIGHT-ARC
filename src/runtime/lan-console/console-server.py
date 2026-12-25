@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
 
@@ -41,10 +42,17 @@ DEFAULT_MAPPING_OPTIONS = {"passthrough": "原生直通", "mapped": "自动映�
 VPP_OUTPUT_RANGE_OPTIONS = {"sdr": "SDR（投影标准）", "hdr10_peak": "HDR10 限峰（电视高亮）"}
 VPP_HIGHLIGHT_COLOR_OPTIONS = {"vivid": "鲜艳保色", "natural": "电影自然", "film": "胶片通透"}
 VPP_ADAPT_SPEED_OPTIONS = {"normal": "标准", "calm": "沉稳防闪烁", "fast": "敏捷响应"}
+LUT3D_ENABLED_OPTIONS = {"on": "开启", "off": "关闭"}
+LUT3D_TRC_OPTIONS = {"auto": "自动识别", "bt1886": "BT.1886", "gamma22": "Gamma 2.2", "gamma24": "Gamma 2.4"}
 VPP_SCREEN_OPTIONS = {
     "vpp_output_range": VPP_OUTPUT_RANGE_OPTIONS,
     "vpp_highlight_color": VPP_HIGHLIGHT_COLOR_OPTIONS,
     "vpp_adapt_speed": VPP_ADAPT_SPEED_OPTIONS,
+    "lut3d_enabled": LUT3D_ENABLED_OPTIONS,
+    "lut3d_trc": LUT3D_TRC_OPTIONS,
+    "lut3d_bt709_trc": LUT3D_TRC_OPTIONS,
+    "lut3d_dci_p3_trc": LUT3D_TRC_OPTIONS,
+    "lut3d_bt2020_trc": LUT3D_TRC_OPTIONS,
 }
 
 
@@ -306,6 +314,18 @@ def snapshot():
     vpp_adapt_speed=raw_adapt if raw_adapt in VPP_ADAPT_SPEED_OPTIONS else "normal"
     raw_def_map=values.get("default_mapping") if isinstance(values.get("default_mapping"),str) else ""
     values["default_mapping"]=raw_def_map if raw_def_map in DEFAULT_MAPPING_OPTIONS else "passthrough"
+    lut3d_fn=getattr(backend,"lut3d_status",None)
+    if callable(lut3d_fn):
+        try: lut3d=lut3d_fn(screen,route=route)
+        except TypeError: lut3d=lut3d_fn(screen)
+    else:
+        lut3d={"present":False,"enabled":False,"name":"","grid":0,"trc":"auto","effective_trc":"bt1886","detected_trc":"bt1886","detected_auto":False,"active_engine_mode":"off","catalog":[]}
+    values["lut3d_enabled"]="on" if (values.get("lut3d_enabled") or "on")!="off" else "off"
+    values["lut3d_trc"]=values.get("lut3d_trc") if values.get("lut3d_trc") in LUT3D_TRC_OPTIONS else "auto"
+    for sk in ("bt709","dci_p3","bt2020"):
+        tk=f"lut3d_{sk}_trc"
+        s_trc=((lut3d.get("slots") or {}).get(sk) or {}).get("trc") or values.get(tk) or "auto"
+        values[tk]=s_trc if s_trc in LUT3D_TRC_OPTIONS else "auto"
     options_payload=dict(OPTIONS)
     options_payload.setdefault("default_mapping",DEFAULT_MAPPING_OPTIONS)
     options_payload.setdefault("vpp_low_latency_mode",VPP_LOW_LATENCY_OPTIONS)
@@ -326,7 +346,7 @@ def snapshot():
                 vpp_genlock=vpp_genlock, vpp_genlock_status=vpp_genlock_status,
                 sink_hdr10_pq=sink_hdr10_pq, vpp_output_range=vpp_output_range,
                 effective_vpp_output_range=effective_range, vpp_highlight_color=vpp_highlight_color,
-                vpp_adapt_speed=vpp_adapt_speed)
+                vpp_adapt_speed=vpp_adapt_speed, lut3d=lut3d)
 
 
 def system_info():
@@ -470,6 +490,30 @@ def apply(data):
         if name=="vpp_output_range" and value=="hdr10_peak" and not _sink_supports_hdr10_pq():
             raise ValueError("当前显示设备不支持 HDR10 PQ，已锁定 SDR")
         backend.save_calibration(path,name,value)
+    elif name=="lut3d-import-usb":
+        path=backend.calibration_path()
+        if data.get("screen")!=path.name or not isinstance(value,str) or not value:
+            raise ValueError("显示设备或校色文件选项已变化，请刷新")
+        slot=data.get("slot")
+        fn=getattr(backend,"import_screen_lut3d_from_path",None)
+        if not callable(fn):
+            raise ValueError("当前固件不支持 3D-LUT 导入")
+        try:
+            return fn(path,value,slot=slot)
+        except TypeError:
+            return fn(path,value)
+    elif name=="lut3d-clear":
+        path=backend.calibration_path()
+        if data.get("screen")!=path.name:
+            raise ValueError("显示设备已更换，请刷新")
+        slot=data.get("slot")
+        fn=getattr(backend,"clear_screen_lut3d",None)
+        if not callable(fn):
+            raise ValueError("当前固件不支持清除 3D-LUT")
+        try:
+            return fn(path,slot=slot)
+        except TypeError:
+            return fn(path)
     elif name=="mapping":
         if not isinstance(value,bool) or not session() or not backend.set_mapping_requested(value):
             raise ValueError("当前信号或映射服务尚未就绪")
@@ -542,6 +586,41 @@ class Handler(BaseHTTPRequestHandler):
                                       time.strftime("NAC-diagnostics-%Y%m%d-%H%M%SZ.zip",time.gmtime()))
                 finally:
                     DOWNLOAD.release()
+            if method in ("POST","DELETE") and self.path=="/api/lut3d":
+                origin=self.headers.get("Origin")
+                local=self.connection.getsockname()[0]
+                if origin and origin not in (f"http://{local}",f"http://{local}:{PORT}"):
+                    return self.reply(403,{"error":"来源不匹配"})
+                req_screen=self.headers.get("X-NAC-Screen","")
+                req_slot=self.headers.get("X-NAC-Slot","").strip() or None
+                if method=="DELETE":
+                    with STATE_LOCK:
+                        active_release()
+                        path=backend.calibration_path()
+                        if req_screen!=path.name:
+                            raise ValueError("显示设备已更换，请刷新")
+                        try:
+                            result=backend.clear_screen_lut3d(path,slot=req_slot)
+                        except TypeError:
+                            result=backend.clear_screen_lut3d(path)
+                    return self.reply(200,result)
+                size=int(self.headers.get("Content-Length","0"))
+                if not 0<size<=12*1024*1024:
+                    raise ValueError("无效的 .cube 校色文件（大小须在 12 MiB 以内）")
+                raw_filename=urllib.parse.unquote(self.headers.get("X-NAC-Filename","display.cube"))
+                payload=self.rfile.read(size)
+                if len(payload)!=size:
+                    raise ValueError(".cube 文件传输不完整，请重试")
+                with STATE_LOCK:
+                    active_release()
+                    path=backend.calibration_path()
+                    if req_screen!=path.name:
+                        raise ValueError("显示设备已更换，请刷新")
+                    try:
+                        result=backend.save_screen_lut3d(path,raw_filename,payload,slot=req_slot)
+                    except TypeError:
+                        result=backend.save_screen_lut3d(path,raw_filename,payload)
+                return self.reply(200,result)
             if method=="POST":
                 origin=self.headers.get("Origin")
                 local=self.connection.getsockname()[0]
@@ -606,6 +685,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self): self.handle_api("GET")
     def do_POST(self): self.handle_api("POST")
+    def do_DELETE(self): self.handle_api("DELETE")
 
 
 if __name__=="__main__":

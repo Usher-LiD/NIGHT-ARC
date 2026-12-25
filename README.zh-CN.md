@@ -1,14 +1,24 @@
 # NIGHT ARC
 
-[English](README.md) · [Candidate-08.3 更新说明](docs/CANDIDATE-08.3.md) · [Candidate-08.2 更新说明](docs/CANDIDATE-08.2.md) · [Candidate-08 架构说明](docs/CANDIDATE-08.md) · [开发环境与许可证](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/Usher-LiD/NIGHT-ARC/issues)
+[English](README.md) · [9.0-beta 校色公测说明](docs/CANDIDATE-09.0-beta.md) · [Candidate-08.3 更新说明](docs/CANDIDATE-08.3.md) · [Candidate-08.2 更新说明](docs/CANDIDATE-08.2.md) · [Candidate-08 架构说明](docs/CANDIDATE-08.md) · [开发环境与许可证](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/Usher-LiD/NIGHT-ARC/issues)
 
 NIGHT ARC 将第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入改造为独立家庭影院 HDMI 视频处理器，面向“功放负责音频、Cube 负责视频”的投影与电视系统。从 `Candidate-08` 起采用**双引擎半自动混合架构**：将 **Mali-G52 GPU `81³` 逐帧精算引擎** 与 **Amlogic T7 VPP `VD1_HDR2` 12-bit 硬件实时动态映射引擎 + 板载合规 HDCP 1.4 / 2.2 Repeater 中继** 深度融合，全链路色调映射与色域转换严格基于原生 `libplacebo v7.387.0`。
 
 ![推荐接线：播放器到功放，功放到 Cube HDMI IN，Cube HDMI OUT 到显示设备。图中附英文。](docs/wiring.png)
 
-**完整刷机镜像下载（Candidate-08.3）**　经 CoreELEC 团队同意，现已在 [Candidate-08.3 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.3) 直接提供完整刷机包 **`NIGHT-ARC-Candidate-08.3-full.zip`**。解压得到 `NAC-20261225-Candidate-08.3.img`（[SHA-256 校验值](checksums/NAC-20261225-Candidate-08.3.img.sha256)），使用 [Rufus](https://rufus.ie/zh/) 直接写入备用 U 盘即可启动（启动分区已内置匹配版本的 `/flash/dovi.ko`，无需刷盘后手动拷文件）。
+**完整刷机镜像下载（双通道）**
+- **稳定版推荐（Candidate-08.3 Latest）**：经 CoreELEC 团队同意，在 [Candidate-08.3 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.3) 提供完整稳定版刷机包 **`NIGHT-ARC-Candidate-08.3-full.zip`**，解压得到 `NAC-20261225-Candidate-08.3.img`（[SHA-256 校验值](checksums/NAC-20261225-Candidate-08.3.img.sha256)）。
+- **3D-LUT 校色公测版（Candidate-09.0-beta Pre-release）**：在 [Candidate-09.0-beta 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-09.0-beta) 提供新增**三色域双引擎 `.cube` 3D-LUT 校色系统**的公测刷机包 **`NIGHT-ARC-Candidate-09.0-beta-full.zip`**（`NAC-20261225-Candidate-09.0-beta.img`，[SHA-256 校验值](checksums/NAC-20261225-Candidate-09.0-beta.img.sha256)）及可选测试表包 `NAC-LUT-Test-Cubes.zip`。所有镜像启动分区均已内置匹配版本的 `/flash/dovi.ko`，使用 [Rufus](https://rufus.ie/zh/) 直接写入备用 U 盘即可启动。
 
 > **合规 HDCP 1.4 / 2.2 Repeater 中继支持（Candidate-08 重大新增）**：NIGHT ARC 现已启用 Amlogic T7 硬件 HDCP 1.4 / 2.2 Repeater 拓扑。开机时自动通过板载原厂 `/vendor/bin/tee_hdcp`（OP-TEE）从 Cube Gen 3 出厂 eMMC RPMB 安全区注入本机四把硬件密钥（**镜像与代码仓库零密钥文件捆绑**）。接入 Apple TV、正版 4K UHD 蓝光碟机、原生 Android TV 流媒体盒子等 HDCP 加密片源时，系统自动切入 VPU 安全域下的 **VPP `VD1_HDR2` 12-bit 硬件实时动态映射引擎** 并经下游 `hdmitx21` 合规重加密输出；未加密上游严禁下游误开 HDCP 加密。
+
+## Candidate-09.0-beta 公测版新增要点（三色域自动匹配 · 双引擎 `.cube` 3D-LUT 校色系统）
+
+- **按末端显示设备 EDID 独立记忆三色域校色槽位（`BT.709` / `DCI-P3` / `BT.2020`）+ 实时 A/B 总开关**：
+  - **SDR 原生直通自动生效（0 帧延迟，含 HDCP 加密流媒体）**：普通 SDR 菜单与 SDR 电影（`BT.709` / `BT.601`）自动调用 **`BT.709` 校色表**（经内核 VPP 硬件 `17³` 直通引擎）；`SDR BT.2020` 原生直通自动调用 **`BT.2020` 校色表**。
+  - **GPU `81³` 与 VPP `SDR` 动态映射自动接力「映射输出色域」**：先由 `libplacebo` 完成动态色调映射与感知色域缩限，再自动跟随当前「映射输出色域」调用对应的 **`BT.709`**、**`DCI-P3`** 或 **`BT.2020`** 槽位（GPU `81³` 单遍 `FP32` 四面体融合烘焙零二次量化；VPP 映射走 `149 点 1D OETF + 17³ 色彩残差` 双级硬件引擎）；切换映射输出色域时同帧无感换表。
+  - **空槽位自动安全旁路 + HDR/DV 直通 `0 ms` VSYNC 硬门控**：未导入表的槽位自动无损旁路，绝不错套其他色域表；所有 HDR / 杜比视界原生直通与 VPP `HDR10（限峰）` 在内核第 0 帧 100% 硬件旁路，配合异步工作队列 SRAM 装表，切台零错色闪帧。
+- **U 盘 `NAC-LUT/` 目录与网页浏览器直传**：支持从外接 U 盘根目录 `NAC-LUT` 文件夹、本机 `/storage/NAC-LUT` 或局域网网页控制台分槽位导入标准 `17³ ~ 65³` `.cube` 文件并独立设定 Gamma 基准（`自动识别 / BT.1886 / Gamma 2.2 / Gamma 2.4`）。详情见 [docs/CANDIDATE-09.0-beta.md](docs/CANDIDATE-09.0-beta.md)。
 
 ## Candidate-08.3 修复与优化要点（VPP 限峰菜单色彩修复 & 81³ 档位自适应回升）
 

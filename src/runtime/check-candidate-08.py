@@ -345,11 +345,31 @@ struct vframe_master_display_colour_s {
     struct vframe_content_light_level_s content_light_level;
 };
 struct vframe_prop_s { struct vframe_master_display_colour_s master_display_colour; };
+struct vframe_vsif_s { void *addr; u32 size; };
 struct vframe_s {
+    u32 type;
     u32 duration;
     u32 signal_type;
+    bool dv_input;
+    struct vframe_vsif_s vsif;
     struct vframe_prop_s prop;
 };
+
+#define VIDTYPE_RGB_444 0x20000000U
+
+struct work_struct {
+    void (*fn)(struct work_struct *);
+    int pending;
+};
+#define INIT_WORK(w, f) do { (w)->fn = (f); (w)->pending = 0; } while (0)
+static struct work_struct *sim_last_scheduled_work = NULL;
+static int sim_schedule_work_cnt = 0;
+static inline bool schedule_work(struct work_struct *w) {
+    sim_last_scheduled_work = w;
+    w->pending = 1;
+    sim_schedule_work_cnt++;
+    return true;
+}
 
 enum hdr_module_sel { VD1_HDR = 1, OSD1_HDR = 4 };
 enum vpp_index_e { VPP_TOP0 = 0 };
@@ -364,6 +384,7 @@ enum hdr_type_e {
     HDRTYPE_MVC = 7,
     HDRTYPE_CUVA_HDR = 8,
     HDRTYPE_CUVA_HLG = 9,
+    HDRTYPE_SDR2020 = 10,
 };
 
 struct hdr_proc_lut_param_s {
@@ -404,12 +425,43 @@ static u32 sim_tvin_delay = 11;
 static int sim_dither_calls = 0;
 static int sim_dither_last = -1;
 static int sim_tx_rgb = 0;
+static int sim_tx_hdr_or_dv = 0;
 static int sim_ootf_calls = 0;
 static int sim_oetf_calls = 0;
 static int sim_cgain_calls = 0;
 static struct hdr_proc_lut_param_s sim_last_lut;
+static u16 sim_lut3d_sram[4913][3];
+static int sim_lut3d_ram_ptr = 0;
+static int sim_lut3d_word_phase = 0;
+static u32 sim_lut3d_pending_gb = 0;
+static int sim_cbus_ram_enable_cnt = 0;
 
+static inline void usleep_range(unsigned long min_us, unsigned long max_us) {
+    (void)min_us; (void)max_us;
+}
 static inline u32 READ_VPP_REG(u32 r) { return r < 0x4000 ? sim_vpp_regs[r] : 0; }
+static inline void WRITE_VPP_REG(u32 r, u32 v) {
+    if (r < 0x4000) sim_vpp_regs[r] = v;
+    if (r == 0x39d1 && (v & 1u)) {
+        sim_cbus_ram_enable_cnt++;
+    } else if (r == 0x39d2) {
+        sim_lut3d_ram_ptr = (int)(v & 0x1fffu);
+        sim_lut3d_word_phase = 0;
+    } else if (r == 0x39d3 && (sim_vpp_regs[0x39d1] & 1u)) {
+        if (sim_lut3d_word_phase == 0) {
+            sim_lut3d_pending_gb = v;
+            sim_lut3d_word_phase = 1;
+        } else {
+            if (sim_lut3d_ram_ptr >= 0 && sim_lut3d_ram_ptr < 4913) {
+                sim_lut3d_sram[sim_lut3d_ram_ptr][0] = (u16)(v & 0xfffu);
+                sim_lut3d_sram[sim_lut3d_ram_ptr][1] = (u16)((sim_lut3d_pending_gb >> 16) & 0xfffu);
+                sim_lut3d_sram[sim_lut3d_ram_ptr][2] = (u16)(sim_lut3d_pending_gb & 0xfffu);
+            }
+            sim_lut3d_ram_ptr++;
+            sim_lut3d_word_phase = 0;
+        }
+    }
+}
 static inline void VSYNC_WRITE_VPP_REG_VPP_SEL(u32 r, u32 v, int sel) {
     (void)sel;
     if (r < 0x4000) sim_vpp_regs[r] = v;
@@ -434,6 +486,7 @@ void hd21_write_reg(u32 addr, u32 val) {
 u32 get_tvin_delay(void) { return sim_tvin_delay; }
 void vpp_dither_bits_comp_mode(bool mode) { sim_dither_calls++; sim_dither_last = mode ? 1 : 0; }
 bool nac_hdmitx21_is_rgb(void) { return sim_tx_rgb != 0; }
+bool nac_hdmitx21_is_hdr_or_dv(void) { return sim_tx_hdr_or_dv != 0; }
 void set_ootf_lut(enum hdr_module_sel m, struct hdr_proc_lut_param_s *p, enum vpp_index_e idx) {
     (void)m; (void)idx; sim_ootf_calls++; memcpy(sim_last_lut.ogain_lut, p->ogain_lut, sizeof(p->ogain_lut));
 }
@@ -447,6 +500,9 @@ void set_c_gain(enum hdr_module_sel m, struct hdr_proc_lut_param_s *p, enum vpp_
     helpers = r'''
 void sim_init_env(void) {
     sim_tx_rgb = 0;
+    sim_tx_hdr_or_dv = 0;
+    sim_schedule_work_cnt = 0;
+    sim_last_scheduled_work = NULL;
     for (int i = 0; i < 128; i++) {
         double t = (double)i / 127.0;
         hist_maxrgb_luminance[i] = (u32)(t * t * t * 10000.0);
@@ -469,6 +525,14 @@ void sim_step_frame(int source_fmt, u32 duration, u32 max_cll) {
     jiffies += 4;
     nac_vpp_on_vsync_frame(&vf, source_fmt, 0, 0, 0);
 }
+int sim_get_cbus_ram_enable_cnt(void) { return sim_cbus_ram_enable_cnt; }
+void sim_get_lut3d_node(int addr, u16 out_rgb[3]) {
+    if (addr >= 0 && addr < 4913) {
+        out_rgb[0] = sim_lut3d_sram[addr][0];
+        out_rgb[1] = sim_lut3d_sram[addr][1];
+        out_rgb[2] = sim_lut3d_sram[addr][2];
+    }
+}
 void sim_set_encp_line(u32 vtotal, u32 line) {
     sim_vpp_regs[0x1bae] = (vtotal - 1u) & 0x1fffu;
     sim_vpp_regs[0x271d] = (line & 0x1fffu) << 16;
@@ -480,6 +544,24 @@ int sim_get_ootf_calls(void) { return sim_ootf_calls; }
 int sim_get_oetf_calls(void) { return sim_oetf_calls; }
 int sim_get_dither_last(void) { return sim_dither_last; }
 void sim_set_tx_rgb(int v) { sim_tx_rgb = v ? 1 : 0; }
+void sim_set_tx_hdr_or_dv(int v) { sim_tx_hdr_or_dv = v ? 1 : 0; }
+void sim_flush_work(void) {
+    if (sim_last_scheduled_work && sim_last_scheduled_work->pending && sim_last_scheduled_work->fn) {
+        sim_last_scheduled_work->pending = 0;
+        sim_last_scheduled_work->fn(sim_last_scheduled_work);
+    }
+}
+void sim_step_sdr_frame(int source_fmt, u32 sig_type, u32 vf_type, int dv_in, u32 vsif_sz) {
+    struct vframe_s vf;
+    memset(&vf, 0, sizeof(vf));
+    vf.duration = 1600;
+    vf.signal_type = sig_type;
+    vf.type = vf_type;
+    vf.dv_input = dv_in != 0;
+    vf.vsif.size = vsif_sz;
+    jiffies += 4;
+    nac_vpp_on_vsync_frame(&vf, source_fmt, 0, 0, 0);
+}
 int sim_get_last_oetf(int idx) { return sim_last_lut.oetf_lut[idx]; }
 int sim_get_last_ogain(int idx) { return sim_last_lut.ogain_lut[idx]; }
 int sim_get_last_cgain(int idx) { return sim_last_lut.cgain_lut[idx]; }
@@ -660,8 +742,7 @@ class Candidate08VerificationSuite(unittest.TestCase):
         self.assertEqual(st_ll["signal_mode"], "lldv")
         self.assertEqual(st_ll["output_range"], "hdr10_peak")
         self.assertEqual(st_ll["gamut_mode"], "bt2020")
-        # OSD1_HDR2_CTRL (0x38a0) bit 13 must stay 0 (HDR_BYPASS as configured by amcsc_pip.c);
-        # setting bit 13 = 1 enables HDR2 core with MATRIXO off and turns OSD bright green!
+        # OSD1_HDR2_CTRL (0x38a0) bit 13 MUST remain 0 (HDR_BYPASS; bit 13=1 turns HDR core ON without MATRIXO UV bias -> green OSD!)
         self.assertEqual((k.sim_get_vpp_reg(0x38a0) >> 13) & 1, 0)
 
         # 5. Closed-loop T7 HPLL_CTRL1 PI Genlock Servo test
@@ -942,14 +1023,14 @@ class Candidate08VerificationSuite(unittest.TestCase):
                         self.assertEqual((ui.w, ui.h), (3264, 1056))
                         ui.key(106)  # Switch to "画面处理" tab
                         self.assertEqual(settings.TABS[ui.tab], "画面处理")
-                        self.assertEqual(len(ui.rows), 17)
+                        self.assertEqual(len(ui.rows), 19)
                         ui.key(108)  # Enter list at index 0
                         self.assertTrue(ui.in_list and ui.index == 0)
-                        for expected_idx in range(1, 17):
+                        for expected_idx in range(1, 19):
                             ui.key(108)
                             self.assertEqual(ui.index, expected_idx)
                             ui.draw()
-                        self.assertEqual(ui.video_scroll, 0)  # All 17 rows shown simultaneously with zero scrolling!
+                        self.assertEqual(ui.video_scroll, 0)  # All 19 rows shown simultaneously with zero scrolling!
                         from PIL import Image
                         z = ui.scale
                         for lang in ("zh-CN", "en"):
@@ -958,13 +1039,13 @@ class Candidate08VerificationSuite(unittest.TestCase):
                             if hasattr(Image, "frombytes"):
                                 pixels = Image.frombytes("RGBA", (3840, 2160), ui.fb[:], "raw", "BGRA")
                                 left = ui.x + (720 + 22) * z
-                                for j in range(17):
-                                    y = ui.y + (44 + j * 25) * z
-                                    cell = pixels.crop((left - 3 * z, y, left + 90 * z, y + 24 * z))
+                                for j in range(19):
+                                    y = ui.y + (43 + j * 23) * z
+                                    cell = pixels.crop((left - 3 * z, y, left + 90 * z, y + 22 * z))
                                     box = cell.getchannel("A").point(lambda a: 255 if a > 205 else 0).getbbox()
                                     self.assertIsNotNone(box, f"Row {j} missing in {lang}")
                                     self.assertLessEqual(abs(box[0] - 3 * z), 1, (lang, j, box))
-                        for expected_idx in reversed(range(16)):
+                        for expected_idx in reversed(range(18)):
                             ui.key(103)
                             self.assertEqual(ui.index, expected_idx)
                         ui.draw()

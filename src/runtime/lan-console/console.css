@@ -37,3 +37,15 @@ dialog{width:min(420px,92vw);background:var(--panel);color:var(--ink);border:1px
 #vppGenlock[aria-checked=true]{background:var(--lime);border-color:var(--lime);color:#16231b}
 .vpp-panel:not([hidden]){animation:vppFade .18s ease-out}
 @keyframes vppFade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+.lut-group{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
+.lut-group .line{margin-bottom:4px}.lut-group h2{margin:0}
+.lut-badge{font-size:12px;padding:3px 9px;border-radius:999px;border:1px solid var(--line);color:var(--muted);background:#202e35;white-space:nowrap}
+.lut-badge[data-state="gpu"]{color:#16231b;background:var(--lime);border-color:var(--lime);font-weight:600}
+.lut-badge[data-state="vpp"]{color:#101c22;background:var(--blue);border-color:var(--blue);font-weight:600}
+.lut-badge[data-state="ready"]{color:var(--blue);border-color:var(--blue);font-weight:500}
+.lut-slots{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin:10px 0 4px}
+.lut-slots button{min-height:38px;padding:7px 8px;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lut-slots button[aria-selected="true"]{background:var(--lime);border-color:var(--lime);color:#16231b;font-weight:600}
+.lut-slots button[data-live="1"]:not([aria-selected="true"]){border-color:var(--blue);color:var(--blue)}
+@media(max-width:560px){.lut-slots{grid-template-columns:1fr}}
+#lut3dCatalog{max-width:230px}

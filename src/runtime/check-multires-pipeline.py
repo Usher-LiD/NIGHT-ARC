@@ -716,13 +716,17 @@ void pl_gpu_set_cache(pl_gpu, pl_cache);
 """)
             (t / "include/libplacebo/cache.h").write_text("#pragma once\n")
             (t / "include/libplacebo/tone_mapping.h").write_text("#pragma once\n")
+            (t / "include/libplacebo/shaders/lut.h").write_text(
+                "#pragma once\n#include <stdint.h>\n"
+                "struct pl_custom_lut { uint64_t signature; int size[3]; const float *data; };\n"
+            )
             (t / "include/libplacebo/shaders/colorspace.h").write_text(r"""
 #pragma once
 #include <stdbool.h>
 enum pl_color_system { PL_COLOR_SYSTEM_BT_601, PL_COLOR_SYSTEM_BT_709, PL_COLOR_SYSTEM_BT_2020_NC };
 enum pl_color_levels { PL_COLOR_LEVELS_LIMITED = 1 };
 enum pl_color_primaries { PL_COLOR_PRIM_BT_709 = 1, PL_COLOR_PRIM_BT_2020 = 9, PL_COLOR_PRIM_DISPLAY_P3 = 12 };
-enum pl_color_transfer { PL_COLOR_TRC_BT_1886 = 1, PL_COLOR_TRC_LINEAR = 8 };
+enum pl_color_transfer { PL_COLOR_TRC_BT_1886 = 1, PL_COLOR_TRC_GAMMA22 = 4, PL_COLOR_TRC_GAMMA24 = 5, PL_COLOR_TRC_LINEAR = 8 };
 enum pl_hdr_scaling { PL_HDR_NITS, PL_HDR_PQ };
 struct pl_bit_encoding { int sample_depth, color_depth; };
 struct pl_color_repr { enum pl_color_system sys; enum pl_color_levels levels; struct pl_bit_encoding bits; };
@@ -776,8 +780,10 @@ void pl_shader_color_map_ex(pl_shader, const struct pl_color_map_params *, const
 #pragma once
 #include <libplacebo/opengl.h>
 #include <libplacebo/shaders/colorspace.h>
+struct pl_custom_lut;
+enum pl_lut_type { PL_LUT_UNKNOWN = 0, PL_LUT_NATIVE = 1 };
 struct pl_plane { pl_tex texture; int components; int component_mapping[4]; };
-struct pl_frame { int num_planes; struct pl_plane planes[4]; struct pl_color_space color; struct pl_color_repr repr; };
+struct pl_frame { int num_planes; struct pl_plane planes[4]; struct pl_color_space color; struct pl_color_repr repr; const struct pl_custom_lut *lut; enum pl_lut_type lut_type; };
 struct pl_hook_params { pl_shader sh; struct pl_color_repr repr; struct pl_color_space color; int components; int rect; };
 struct pl_hook_res { bool failed; int output; pl_shader sh; struct pl_color_repr repr; struct pl_color_space color; int components; int rect; };
 #define PL_HOOK_OUTPUT 1

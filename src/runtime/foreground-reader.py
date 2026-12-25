@@ -766,12 +766,35 @@ void main(){
                 effective=(C.c_float*2)()
                 set_style=fun(self.api,'night_arc_set_style',i,[p,C.c_char_p,C.c_float])
                 set_gamut=fun(self.api,'nac_set_sdr_gamut',i,[p,C.c_char_p,C.c_char_p])
+                set_lut=fun(self.api,'nac_set_display_lut',i,[p,C.c_char_p,C.c_size_t,i]) if hasattr(self.api,'nac_set_display_lut') else None
                 set_uniform1i=fun(lib,'glUniform1i',None,[i,i])
                 self.display_range=self.display_request=self.style=None
                 self.gamut_request=(self.frame_policy.gamut_mode,self.frame_policy.wire_primaries)
+                self.lut3d_applied=("",0,0,0)
+                self._cached_cube_blob=(None,b"")
                 def policy_stats():
                     policy=self.frame_policy
                     policy.refresh()
+                    if set_lut is not None and policy.lut3d_spec != self.lut3d_applied:
+                        cpath,cmtime,csize,trc_code=policy.lut3d_spec
+                        raw_cube=b""
+                        if cpath:
+                            ckey=(cpath,cmtime,csize)
+                            if self._cached_cube_blob[0]==ckey:
+                                raw_cube=self._cached_cube_blob[1]
+                            else:
+                                try:
+                                    raw_cube=open(cpath,"rb").read()
+                                    self._cached_cube_blob=(ckey,raw_cube)
+                                except OSError:
+                                    raw_cube=b""
+                        if raw_cube:
+                            if not set_lut(self.ctx,raw_cube,len(raw_cube),trc_code):
+                                set_lut(self.ctx,None,0,0)
+                        else:
+                            set_lut(self.ctx,None,0,0)
+                        self.lut3d_applied=policy.lut3d_spec
+                        self.scene_key=None
                     if self.source_record is not None and self.authored_enabled != policy.prefer_authored:
                         self.set_hdmi_source(self.source_record)
                     style=policy.source_style(self.source_fields,self.source_is_hdr10plus)

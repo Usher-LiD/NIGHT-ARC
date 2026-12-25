@@ -47,6 +47,16 @@ DEFAULT_MAPPING_SWITCH="默认处理模式"
 DEFAULT_MAPPING_OPTIONS=getattr(backend,"DEFAULT_MAPPING_OPTIONS",{"passthrough":"原生直通","mapped":"自动映射"})
 DEPTH_SWITCH="LLDV 映射输出位深"
 GAMUT_SWITCH="映射输出色域"
+LUT3D_SWITCH="3D-LUT 校色"
+LUT3D_FILE_SWITCH="3D-LUT 校色表"
+LUT3D_SLOTS=getattr(backend,"LUT3D_SLOTS",("bt709","dci_p3","bt2020"))
+LUT3D_SLOT_LABELS=getattr(backend,"LUT3D_SLOT_LABELS",{"bt709":"BT.709","dci_p3":"DCI-P3","bt2020":"BT.2020"})
+LUT3D_SLOT_ROW_NAMES={"bt709":"BT.709 校色表","dci_p3":"DCI-P3 校色表","bt2020":"BT.2020 校色表"}
+LUT3D_SLOT_GAMMA_NAMES={"bt709":"BT.709 Gamma 基准","dci_p3":"DCI-P3 Gamma 基准","bt2020":"BT.2020 Gamma 基准"}
+LUT3D_TRC_KEYS=frozenset({"lut3d_trc","lut3d_bt709_trc","lut3d_dci_p3_trc","lut3d_bt2020_trc"})
+LUT3D_ENABLED_OPTIONS=getattr(backend,"LUT3D_ENABLED_OPTIONS",{"on":"开启","off":"关闭"})
+LUT3D_TRC_OPTIONS=getattr(backend,"LUT3D_TRC_OPTIONS",{"auto":"自动识别","bt1886":"BT.1886","gamma22":"Gamma 2.2","gamma24":"Gamma 2.4"})
+LUT3D_TRC_LABELS=getattr(backend,"LUT3D_TRC_LABELS",{"bt1886":"BT.1886","gamma22":"Gamma 2.2","gamma24":"Gamma 2.4"})
 BD_COMPAT_SWITCH="碟机 1080p HDR 兼容"
 SYNC_SWITCH="音画同步（CEC+EDID）"
 VPP_LOW_LATENCY_SWITCH="VPP 低延迟模式"
@@ -70,6 +80,7 @@ VIDEO_SWITCHES={"映射开关":("逐帧映射","原生直通"),
                 BD_COMPAT_SWITCH:("开启","关闭"),
                 SYNC_SWITCH:("开启","关闭"),
                 VPP_GENLOCK_SWITCH:("开启","关闭"),
+                LUT3D_SWITCH:("开启","关闭"),
                 **{name:("开启","关闭") for name in HDR_SWITCHES},
                 DEPTH_SWITCH:tuple(LLDV_DEPTH_OPTIONS.values())}
 VIDEO_OPTIONS=(("curve_choice","映射曲线"),("gamma","Gamma 修正"),("peak","幕面亮度峰值"),("black","幕面黑位亮度"))
@@ -166,7 +177,148 @@ def hdcp_status_value():
 def vpp_genlock_status_value():
     return _backend_str("vpp_genlock_status_text","") or "—"
 
-def option_text(key,value):
+def lut3d_status_value(screen=None):
+    fn=getattr(backend,"lut3d_status",None)
+    if callable(fn):
+        try:
+            val=fn(screen)
+            if isinstance(val,dict): return val
+        except (OSError,ValueError):
+            pass
+    empty_slots={s:{"slot":s,"label":LUT3D_SLOT_LABELS[s],"present":False,"name":"","grid":0,"trc":"auto",
+                    "effective_trc":"bt1886","detected_trc":"bt1886","detected_auto":False,"detected_gamut":""}
+                 for s in LUT3D_SLOTS}
+    return {"present":False,"any_present":False,"bound_count":0,"bound_slots":[],"enabled":False,
+            "master_enabled":True,"target_slot":"bt709","focus_slot":"bt709","route_stage":"waiting_signal",
+            "slots":empty_slots,"name":"","grid":0,"trc":"auto","effective_trc":"bt1886",
+            "detected_trc":"bt1886","detected_auto":False,"active_engine_mode":"off","catalog":[]}
+
+def lut3d_route_banner(info):
+    tslot=info.get("target_slot")
+    tlabel=LUT3D_SLOT_LABELS.get(tslot,"")
+    stage=info.get("route_stage") or ""
+    if stage=="bypassed_hdr10_peak":
+        return "当前信号：HDR10 限峰（自动旁路）"
+    if stage=="bypassed_hdr_passthrough":
+        return "当前信号：HDR 原生直通（自动旁路）"
+    if stage=="vpp_direct_17" and tlabel:
+        return f"当前调用：{tlabel}（SDR 直通）"
+    if stage in ("gpu_65","vpp_hybrid_17") and tlabel:
+        return f"当前调用：{tlabel}（动态映射）"
+    return "等待信号锁定 · 按色域自动匹配"
+
+def lut3d_file_summary(info):
+    bound=int(info.get("bound_count") or 0)
+    if bound<=0:
+        cat=info.get("catalog") or []
+        return f"未导入（发现 {len(cat)} 份）" if cat else "未导入"
+    if not info.get("master_enabled",True):
+        return f"已关闭 · 已绑 {bound} 槽"
+    mode=info.get("active_engine_mode") or "off"
+    tslot=info.get("target_slot")
+    tlabel=LUT3D_SLOT_LABELS.get(tslot,"")
+    if mode=="vpp_direct_17" and tlabel:
+        return f"{tlabel} 直通生效 · {bound} 槽"
+    if mode in ("gpu_65","vpp_hybrid_17") and tlabel:
+        return f"{tlabel} 映射生效 · {bound} 槽"
+    if mode=="slot_empty" and tlabel:
+        return f"{tlabel} 未导入 · 已绑 {bound} 槽"
+    if mode=="bypassed_hdr_passthrough":
+        return f"HDR 直通旁路 · {bound} 槽"
+    if mode=="bypassed_hdr10_peak":
+        return f"HDR10 限峰旁路 · {bound} 槽"
+    return f"已就绪 · 已绑 {bound} 槽"
+
+def lut3d_slot_picker_options(screen,slot):
+    if slot not in LUT3D_SLOTS:
+        raise ValueError("无效的 3D-LUT 色域槽位")
+    info=lut3d_status_value(screen)
+    sinfo=(info.get("slots") or {}).get(slot) or {}
+    opts=[f"import:{slot}:{item['path']}" for item in (info.get("catalog") or []) if item.get("path")]
+    if sinfo.get("present"):
+        opts.append(f"clear:{slot}")
+    return opts,info
+
+def lut3d_picker_options(screen,slot=None):
+    info=lut3d_status_value(screen)
+    eff_slot=slot if slot in LUT3D_SLOTS else (info.get("focus_slot") or info.get("target_slot") or "bt2020")
+    if eff_slot not in LUT3D_SLOTS:
+        eff_slot="bt2020"
+    sinfo=(info.get("slots") or {}).get(eff_slot) or {}
+    opts=[f"import:{eff_slot}:{item['path']}" for item in (info.get("catalog") or []) if item.get("path")]
+    if sinfo.get("present"):
+        opts.extend([f"trc:{eff_slot}:auto",f"trc:{eff_slot}:bt1886",f"trc:{eff_slot}:gamma22",f"trc:{eff_slot}:gamma24",f"clear:{eff_slot}"])
+    return opts,info
+
+def apply_lut3d_picker_choice(screen,choice_val):
+    if choice_val.startswith("import:"):
+        rest=choice_val[7:]
+        slot=None
+        for cand in LUT3D_SLOTS:
+            if rest.startswith(cand+":"):
+                slot=cand
+                rest=rest[len(cand)+1:]
+                break
+        fn=getattr(backend,"import_screen_lut3d_from_path",None)
+        if not callable(fn): raise ValueError("当前固件不支持 3D-LUT 导入")
+        try:
+            return fn(screen,rest,slot=slot)
+        except TypeError:
+            return fn(screen,rest)
+    if choice_val.startswith("trc:"):
+        rest=choice_val[4:]
+        slot=None
+        for cand in LUT3D_SLOTS:
+            if rest.startswith(cand+":"):
+                slot=cand
+                rest=rest[len(cand)+1:]
+                break
+        key=f"lut3d_{slot}_trc" if slot in LUT3D_SLOTS else "lut3d_trc"
+        return save_calibration(screen,key,rest)
+    if choice_val=="clear" or choice_val.startswith("clear:"):
+        slot=choice_val[6:] if choice_val.startswith("clear:") else None
+        fn=getattr(backend,"clear_screen_lut3d",None)
+        if not callable(fn): raise ValueError("当前固件不支持清除 3D-LUT")
+        try:
+            return fn(screen,slot=slot)
+        except TypeError:
+            return fn(screen)
+    raise ValueError("未知 3D-LUT 操作")
+
+def lut3d_detail_rows():
+    try:
+        screen=calibration_path()
+    except (OSError,ValueError):
+        return [(LUT3D_SWITCH,"等待EDID",None)]+[(LUT3D_SLOT_ROW_NAMES[s],"等待EDID",None) for s in LUT3D_SLOTS]
+    info=lut3d_status_value(screen)
+    any_p=bool(info.get("any_present"))
+    master_on=bool(info.get("master_enabled",True))
+    tslot=info.get("target_slot")
+    mode=info.get("active_engine_mode") or "off"
+    rows=[
+        (LUT3D_SWITCH,("开启" if master_on else "关闭") if any_p else "未导入",("lut3d_enabled",screen) if any_p else None),
+    ]
+    slots=info.get("slots") or {}
+    for s in LUT3D_SLOTS:
+        sinfo=slots.get(s) or {}
+        row_title=LUT3D_SLOT_ROW_NAMES[s]
+        if sinfo.get("present"):
+            name=str(sinfo.get("name") or f"lut3d_{s}.cube")
+            stem=name[:-5] if name.lower().endswith(".cube") else name
+            grid=sinfo.get("grid") or 0
+            summary=f"{stem} · {grid}³" if grid else stem
+            if tslot==s and mode in ("vpp_direct_17","gpu_65","vpp_hybrid_17"):
+                summary="● "+summary
+            rows.append((row_title,summary,f"lut3d_slot:{s}"))
+            trc_key=f"lut3d_{s}_trc"
+            trc_val=sinfo.get("trc") or "auto"
+            rows.append((LUT3D_SLOT_GAMMA_NAMES[s],option_text(trc_key,trc_val,slot_info=sinfo),trc_key))
+        else:
+            empty_label="未导入（当前调用）" if tslot==s else "未导入"
+            rows.append((row_title,empty_label,f"lut3d_slot:{s}"))
+    return rows
+
+def option_text(key,value,slot_info=None):
     if key=="hdr10plus_choice" and value=="source": return CURVE_CHOICES[value]
     if key in ("ordinary_curve","hdr10plus_choice") and value in CURVE_HINTS:
         return f"{TONE_CURVES[value]} · {CURVE_HINTS[value]}"
@@ -175,6 +327,37 @@ def option_text(key,value):
     if key=="vpp_output_range": return VPP_OUTPUT_RANGE_OPTIONS.get(value,value)
     if key=="vpp_highlight_color": return VPP_HIGHLIGHT_COLOR_OPTIONS.get(value,value)
     if key=="vpp_adapt_speed": return VPP_ADAPT_SPEED_OPTIONS.get(value,value)
+    if key in LUT3D_TRC_KEYS:
+        if value=="auto":
+            if slot_info is None:
+                info=lut3d_status_value()
+                slot=key[6:-4] if key.startswith("lut3d_") and key.endswith("_trc") and key!="lut3d_trc" else info.get("focus_slot")
+                slot_info=(info.get("slots") or {}).get(slot) or info
+            det=LUT3D_TRC_LABELS.get((slot_info or {}).get("detected_trc","bt1886"),"BT.1886")
+            return f"自动识别（{det}）"
+        return LUT3D_TRC_LABELS.get(value,value)
+    if key=="lut3d_select" or (isinstance(key,str) and key.startswith("lut3d_slot:")):
+        if isinstance(value,str) and value.startswith("import:"):
+            rest=value[7:]
+            for cand in LUT3D_SLOTS:
+                if rest.startswith(cand+":"):
+                    rest=rest[len(cand)+1:]
+                    break
+            p_name=Path(rest).name
+            stem=p_name[:-5] if p_name.lower().endswith(".cube") else p_name
+            return f"导入：{stem}"
+        if isinstance(value,str) and value.startswith("trc:"):
+            parts=value.split(":")
+            t_val=parts[-1]
+            t_slot=parts[1] if len(parts)==3 else None
+            if t_val=="auto":
+                info=lut3d_status_value()
+                sinfo=((info.get("slots") or {}).get(t_slot) if t_slot else None) or info
+                det=LUT3D_TRC_LABELS.get(sinfo.get("detected_trc","bt1886"),"BT.1886")
+                return f"基准：自动（{det}）"
+            return f"基准：{LUT3D_TRC_LABELS.get(t_val,t_val)}"
+        if value=="clear" or (isinstance(value,str) and value.startswith("clear:")):
+            return "清除此槽位校色表"
     if key in CALIBRATION_STEPS: return value+" cd/m²" if value else "未标定"
     return value
 EDIT_LABELS={"password":"Wi-Fi 密码","dns":"DNS 服务器","ipv4":"IPv4 地址、子网掩码、网关"}
@@ -215,6 +398,14 @@ def video_rows():
         else:
             gamut=calibration_value(screen,"sdr_gamut") or "auto"
             rows.append((GAMUT_SWITCH,SDR_GAMUT_OPTIONS.get(gamut,SDR_GAMUT_OPTIONS["auto"]),"sdr_gamut"))
+        lut_info=lut3d_status_value(screen)
+        if not lut_info.get("any_present"):
+            rows.append((LUT3D_SWITCH,"未导入",None))
+        elif gamut_locked:
+            rows.append((LUT3D_SWITCH,"自动旁路（HDR10 限峰）",None))
+        else:
+            rows.append((LUT3D_SWITCH,"开启" if lut_info.get("master_enabled",True) else "关闭",("lut3d_enabled",screen)))
+        rows.append((LUT3D_FILE_SWITCH,lut3d_file_summary(lut_info),("lut3d_menu",LUT3D_FILE_SWITCH)))
     except (OSError,ValueError):
         rows.insert(1,(DEFAULT_MAPPING_SWITCH,"等待EDID",None))
         labels=[label for _,label in VIDEO_OPTIONS]
@@ -229,6 +420,8 @@ def video_rows():
         else:
             fallback.append((DEPTH_SWITCH,"等待EDID",None))
         fallback.append((GAMUT_SWITCH,"等待EDID",None))
+        fallback.append((LUT3D_SWITCH,"等待EDID",None))
+        fallback.append((LUT3D_FILE_SWITCH,"等待EDID",None))
         return rows+fallback
     return rows
 
@@ -404,7 +597,14 @@ class Settings:
             if self.detail and self.detail[0]=="video":
                 self.detail=None
                 self.index=0
-            if self.detail and self.detail[0] in ("wifi","bt"):
+            if self.detail and self.detail[0]=="lut3d":
+                if TABS[self.tab]!="画面处理":
+                    self.detail=None
+                else:
+                    rows=lut3d_detail_rows()
+            if self.detail and self.detail[0]=="lut3d":
+                pass
+            elif self.detail and self.detail[0] in ("wifi","bt"):
                 kind,name,ident,active,known=self.detail
                 if kind=="wifi":
                     if active: rows.append(("断开连接","",command("connmanctl","disconnect",ident)))
@@ -454,9 +654,11 @@ class Settings:
         except Exception as exc: self.message=str(exc)
         self.rows=rows
         if not categories: self.index=max(0,min(self.index,max(len(rows)-1,0)))
-        if self.picker and self.picker[1] in ("ordinary_curve","hdr10plus_choice","sdr_gamut",
-                                              "vpp_low_latency_mode","vpp_output_range",
-                                              "vpp_highlight_color","vpp_adapt_speed"):
+        if self.picker and (self.picker[1] in ("ordinary_curve","hdr10plus_choice","sdr_gamut",
+                                               "vpp_low_latency_mode","vpp_output_range",
+                                               "vpp_highlight_color","vpp_adapt_speed","lut3d_select")
+                            or self.picker[1] in LUT3D_TRC_KEYS
+                            or (isinstance(self.picker[1],str) and self.picker[1].startswith("lut3d_slot:"))):
             if not rows or rows[self.index][2]!=self.picker[1]:
                 self.picker=None
         if categories or not rows or not rows[self.index][2] or rows[self.index][2]=="bypass_only":
@@ -538,6 +740,8 @@ class Settings:
                     self.start(functools.partial(set_vpp_low_latency_request,options[self.choice]))
                 elif key=="vpp_output_range":
                     self.start(functools.partial(save_vpp_output_range,screen,options[self.choice]))
+                elif key=="lut3d_select" or (isinstance(key,str) and key.startswith("lut3d_slot:")):
+                    self.start(functools.partial(apply_lut3d_picker_choice,screen,options[self.choice]))
                 else:
                     self.start(functools.partial(save_calibration,screen,key,options[self.choice]))
                 self.picker=None
@@ -602,6 +806,31 @@ class Settings:
             if k in (103,108):
                 self.index=max(0,min(len(self.rows)-1,self.index+(1 if k==108 else -1)))
                 return True
+        if TABS[self.tab]=="画面处理" and self.detail and self.detail[0]=="lut3d":
+            if k in BACK:
+                self.switch_choice=None
+                self.detail=None
+                self.message=""
+                self.reload()
+                self.index=next((i for i,(rname,_,_) in enumerate(self.rows) if rname==LUT3D_FILE_SWITCH),0)
+                return True
+            if k in (103,108):
+                self.switch_choice=None
+                self.index=max(0,min(len(self.rows)-1,self.index+(1 if k==108 else -1)))
+                return True
+            if k in (105,106):
+                if self.rows:
+                    name,_,action=self.rows[self.index]
+                    if name in VIDEO_SWITCHES and action:
+                        self.switch_choice=VIDEO_SWITCHES[name][int(k==106)]
+                        return True
+                if k==105:
+                    self.switch_choice=None
+                    self.detail=None
+                    self.message=""
+                    self.reload()
+                    self.index=next((i for i,(rname,_,_) in enumerate(self.rows) if rname==LUT3D_FILE_SWITCH),0)
+                return True
         if self.tab and not self.detail:
             if k in BACK or k in (103,108):
                 self.switch_choice=None
@@ -648,12 +877,21 @@ class Settings:
                         self.locale=act[1]
                         self.message=""
                     except OSError as exc: self.message=str(exc)
-                elif isinstance(act,tuple) and act[0] in ("lldv_depth","default_mapping"):
+                elif isinstance(act,tuple) and act[0] in ("lldv_depth","default_mapping","lut3d_enabled"):
                     if self.switch_choice and self.switch_choice!=val:
-                        opt_map=LLDV_DEPTH_OPTIONS if act[0]=="lldv_depth" else DEFAULT_MAPPING_OPTIONS
+                        opt_map=(LLDV_DEPTH_OPTIONS if act[0]=="lldv_depth"
+                                 else DEFAULT_MAPPING_OPTIONS if act[0]=="default_mapping"
+                                 else LUT3D_ENABLED_OPTIONS)
                         choice=next(k for k,v in opt_map.items() if v==self.switch_choice)
                         self.start(functools.partial(save_calibration,act[1],act[0],choice))
                     self.switch_choice=None
+                elif isinstance(act,tuple) and act[0]=="lut3d_menu":
+                    self.switch_choice=None
+                    self.detail=("lut3d",LUT3D_FILE_SWITCH)
+                    self.in_list=True
+                    self.index=0
+                    self.message=""
+                    self.reload()
                 elif isinstance(act,tuple): self.detail=act; self.index=0
                 elif name in HDR_SWITCHES:
                     choice=self.switch_choice
@@ -694,6 +932,29 @@ class Settings:
                     current=vpp_low_latency_mode_value()
                     self.choice=options.index(current)
                     self.picker=None,act,options
+                elif act=="lut3d_select" or (isinstance(act,str) and act.startswith("lut3d_slot:")):
+                    try:
+                        screen=calibration_path()
+                        if isinstance(act,str) and act.startswith("lut3d_slot:"):
+                            slot=act.split(":",1)[1]
+                            options,info=lut3d_slot_picker_options(screen,slot)
+                        else:
+                            options,info=lut3d_picker_options(screen)
+                        if not options:
+                            self.message="未在 U 盘或本机 NAC-LUT 目录检测到 .cube 校色文件"
+                            return True
+                        self.choice=0
+                        self.picker=screen,act,options
+                    except (ValueError,OSError) as exc: self.message=str(exc)
+                elif act in LUT3D_TRC_KEYS:
+                    try:
+                        screen=calibration_path()
+                        options=list(LUT3D_TRC_OPTIONS)
+                        current=calibration_value(screen,act) or "auto"
+                        if current not in options: current="auto"
+                        self.choice=options.index(current)
+                        self.picker=screen,act,options
+                    except (ValueError,OSError) as exc: self.message=str(exc)
                 elif act in ("peak","black","ordinary_curve","hdr10plus_choice","gamma","sdr_gamut",
                              "vpp_output_range","vpp_highlight_color","vpp_adapt_speed"):
                     try:

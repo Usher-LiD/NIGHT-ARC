@@ -93,11 +93,49 @@ def main() -> None:
         amvecm / "amcsc.c",
         "\t\t\thdr10_tm_sbtm_process_update(vinfo, vd_path, vpp_index);\n\t}\n",
         "\t\t\thdr10_tm_sbtm_process_update(vinfo, vd_path, vpp_index);\n"
-        "\t\tif (vd_path == VD1_PATH && nac_vpp_dtm_enabled())\n"
+        "\t\tif (vd_path == VD1_PATH && (nac_vpp_dtm_enabled() || nac_vpp_sdr_lut3d_enabled() || nac_vpp_post_lut3d_needs_service()))\n"
         "\t\t\tnac_vpp_on_vsync_frame(vf, source_format[vd_path],\n"
         "\t\t\t\t\t       hdr_process_mode[vd_path],\n"
         "\t\t\t\t\t       hdr10_plus_process_mode[vd_path],\n"
         "\t\t\t\t\t       vpp_index);\n\t}\n",
+    )
+    replace_once(
+        amvecm / "amcsc.c",
+        "\tif (vd_path == VD1_PATH) {\n\t\tif (is_amdv_on()) {\n",
+        "\tif (vd_path == VD1_PATH && nac_vpp_post_lut3d_needs_teardown())\n"
+        "\t\tnac_vpp_disable_post_lut3d_vsync(vpp_index);\n"
+        "\tif (vd_path == VD1_PATH) {\n\t\tif (is_amdv_on()) {\n",
+    )
+    replace_once(
+        amvecm / "amcsc.c",
+        "\t} else if (vf_rpt &&\n"
+        "\t\t(is_video_layer_on(vd_path) ||\n"
+        "\t\tvideo_layer_wait_on(vd_path) ? 1 : video_layer_wait_on[vd_path])) {" if False else
+        "\t} else if (vf_rpt &&\n"
+        "\t\t(is_video_layer_on(vd_path) ||\n"
+        "\t\tvideo_layer_wait_on[vd_path])) {\n"
+        "\t\tif ((video_process_flags[vd_path] & PROC_FLAG_FORCE_PROCESS) ||\n"
+        "\t\t    cap_changed) {\n",
+        "\t} else if (vf_rpt &&\n"
+        "\t\t(is_video_layer_on(vd_path) ||\n"
+        "\t\tvideo_layer_wait_on[vd_path])) {\n"
+        "\t\tif ((video_process_flags[vd_path] & PROC_FLAG_FORCE_PROCESS) ||\n"
+        "\t\t    cap_changed ||\n"
+        "\t\t    (vd_path == VD1_PATH && nac_vpp_peek_policy_dirty())) {\n",
+    )
+    replace_once(
+        amvecm / "amcsc.c",
+        "\t} else if (last_vf[vd_path] &&\n"
+        "\t\t(is_video_layer_on(vd_path) ||\n"
+        "\t\tvideo_layer_wait_on[vd_path])) {\n"
+        "\t\tif (video_process_flags[vd_path] & PROC_FLAG_FORCE_PROCESS ||\n"
+        "\t\t    cap_changed) {\n",
+        "\t} else if (last_vf[vd_path] &&\n"
+        "\t\t(is_video_layer_on(vd_path) ||\n"
+        "\t\tvideo_layer_wait_on[vd_path])) {\n"
+        "\t\tif (video_process_flags[vd_path] & PROC_FLAG_FORCE_PROCESS ||\n"
+        "\t\t    cap_changed ||\n"
+        "\t\t    (vd_path == VD1_PATH && nac_vpp_peek_policy_dirty())) {\n",
     )
 
     replace_once(
@@ -341,7 +379,20 @@ def main() -> None:
         "\t       hdev->tx_comm.fmt_para.cs == HDMI_COLORSPACE_RGB &&\n"
         "\t       hdev->tx_comm.hdmi_current_eotf_type != EOTF_T_DOLBYVISION;\n"
         "}\n"
-        "EXPORT_SYMBOL(nac_hdmitx21_is_rgb);\n",
+        "EXPORT_SYMBOL(nac_hdmitx21_is_rgb);\n\n"
+        "bool nac_hdmitx21_is_hdr_or_dv(void)\n"
+        "{\n"
+        "\tstruct hdmitx_dev *hdev = get_hdmitx21_device();\n"
+        "\tenum eotf_type et;\n\n"
+        "\tif (!hdev)\n"
+        "\t\treturn false;\n"
+        "\tet = hdev->tx_comm.hdmi_current_eotf_type;\n"
+        "\treturn et == EOTF_T_DOLBYVISION ||\n"
+        "\t       et == EOTF_T_LL_MODE ||\n"
+        "\t       et == EOTF_T_DV_AHEAD ||\n"
+        "\t       et == EOTF_T_HDR10;\n"
+        "}\n"
+        "EXPORT_SYMBOL(nac_hdmitx21_is_hdr_or_dv);\n",
     )
     replace_once(
         hdmitx21 / "hdmi_tx_main.c",

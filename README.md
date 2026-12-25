@@ -1,14 +1,24 @@
 # NIGHT ARC
 
-[简体中文](README.zh-CN.md) · [Candidate-08.3 Release Notes](docs/CANDIDATE-08.3.md) · [Candidate-08.2 Release Notes](docs/CANDIDATE-08.2.md) · [Candidate-08 Architecture](docs/CANDIDATE-08.md) · [Development and licenses](docs/DEVELOPMENT.md) · [Report a problem](https://github.com/Usher-LiD/NIGHT-ARC/issues)
+[简体中文](README.zh-CN.md) · [9.0-beta 3D-LUT Notes](docs/CANDIDATE-09.0-beta.md) · [Candidate-08.3 Release Notes](docs/CANDIDATE-08.3.md) · [Candidate-08.2 Release Notes](docs/CANDIDATE-08.2.md) · [Candidate-08 Architecture](docs/CANDIDATE-08.md) · [Development and licenses](docs/DEVELOPMENT.md) · [Report a problem](https://github.com/Usher-LiD/NIGHT-ARC/issues)
 
 NIGHT ARC turns the HDMI input of a third-generation Amazon Fire TV Cube (gazelle) into a standalone home-theater HDMI video processor. Built for projector and home-cinema setups where the AVR already handles audio, it combines a precision **Mali-G52 GPU `81³` 3D LUT** dynamic tone-mapping engine with an **Amlogic T7 VPP `VD1_HDR2` 12-bit real-time hardware DTM engine + legitimate onboard HDCP 1.4 / 2.2 Repeater**, all driven by native `libplacebo v7.387.0` color science.
 
 ![A player feeds the AVR; video passes through the Cube to the display while the AVR handles audio. English and Chinese wiring diagram.](docs/wiring.png)
 
-**Full USB Image Download (Candidate-08.3).** With permission from the CoreELEC team, download **`NIGHT-ARC-Candidate-08.3-full.zip`** directly from the [Candidate-08.3 release page](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.3), extract `NAC-20261225-Candidate-08.3.img` ([SHA-256](checksums/NAC-20261225-Candidate-08.3.img.sha256)), and flash it to a spare USB drive with [Rufus](https://rufus.ie/). The verified `/flash/dovi.ko` module is pre-installed in this full image.
+**Full USB Image Downloads (Stable & Public Beta):**
+- **Latest Stable (`Candidate-08.3`):** With permission from the CoreELEC team, download **`NIGHT-ARC-Candidate-08.3-full.zip`** from the [Candidate-08.3 release page](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.3) (`NAC-20261225-Candidate-08.3.img`, [SHA-256](checksums/NAC-20261225-Candidate-08.3.img.sha256)).
+- **3D-LUT Calibration Beta (`Candidate-09.0-beta` Pre-release):** Download **`NIGHT-ARC-Candidate-09.0-beta-full.zip`** (`NAC-20261225-Candidate-09.0-beta.img`, [SHA-256](checksums/NAC-20261225-Candidate-09.0-beta.img.sha256)) and optional `NAC-LUT-Test-Cubes.zip` from the [Candidate-09.0-beta pre-release page](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-09.0-beta). All full images include the matching `/flash/dovi.ko` module pre-installed—flash directly to a spare USB drive with [Rufus](https://rufus.ie/).
 
 > **HDCP 1.4 / 2.2 Repeater Support (Candidate-08):** NIGHT ARC now enables the Amlogic T7's hardware HDCP 1.4 / 2.2 Repeater topology. On boot, the onboard `/vendor/bin/tee_hdcp` OP-TEE client provisions the Cube Gen 3's own factory-burned eMMC RPMB keys (**zero keys are bundled in the firmware image or repository**). HDCP-encrypted upstream sources (Apple TV, commercial UHD Blu-ray players, Android TV streaming boxes) automatically route through the VPU secure domain via the **VPP `VD1_HDR2` 12-bit hardware DTM engine** and re-encrypt downstream via `hdmitx21`. Unencrypted upstream sources never enable downstream HDCP encryption.
+
+## What's New in Candidate-09.0-beta (3-Slot Gamut-Matched Dual-Engine `.cube` 3D-LUT Calibration Beta)
+
+- **Per-Display 3-Slot Gamut-Matched 3D-LUT Memory (`BT.709` / `DCI-P3` / `BT.2020`) + Live A/B Master Toggle:**
+  - **SDR Native Passthrough (`0`-Frame Latency, HDCP-Compatible):** Automatically routes `BT.709` / `BT.601` SDR menus and films through the **`BT.709` `.cube`** via Kernel VPP `Direct 17³` hardware LUT (`0x39d0`), and `SDR2020` passthrough through **`BT.2020`**.
+  - **GPU `81³` & VPP `SDR` Tone-Mapped Output:** Cascades `libplacebo` dynamic tone/gamut mapping with the active target gamut's `.cube` slot (**`BT.709`**, **`DCI-P3`**, or **`BT.2020`**)—single-pass `FP32` tetrahedral volume fusion on GPU `81³`, and `149-pt 1D OETF + 17³ color-residual` decoupled hardware LUT on VPP—hot-swapping `.cube` profiles on the exact frame `Mapped Output Gamut` changes.
+  - **Safe Empty-Slot Auto-Bypass & `0 ms` VSYNC HDR/DV Passthrough Gate:** Empty slots bypass cleanly without cross-gamut misapplication; all HDR / Dolby Vision native passthrough and VPP `HDR10 Peak` are 100% hardware-bypassed on frame 0 with async workqueue SRAM loading.
+- **TV OSD 2nd-Level Submenu & Bilingual Web Console:** Import standard `17³–65³` 3D `.cube` files per slot from any USB drive's root `NAC-LUT/` folder, `/storage/NAC-LUT/`, or direct browser upload, with per-slot Gamma target (`Auto / BT.1886 / Gamma 2.2 / Gamma 2.4`). Full details in [docs/CANDIDATE-09.0-beta.md](docs/CANDIDATE-09.0-beta.md).
 
 ## What's New in Candidate-08.3 (VPP HDR10-Peak OSD Fix & GPU `81³` Hysteresis Recovery)
 
