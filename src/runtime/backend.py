@@ -19,13 +19,35 @@ VPP_OUTPUT_RANGES = {"sdr": "SDR（投影标准）", "hdr10_peak": "HDR10 限峰
 VPP_HIGHLIGHT_COLORS = {"vivid": "鲜艳保色", "natural": "电影自然", "film": "胶片通透"}
 VPP_ADAPT_SPEEDS = {"normal": "标准", "calm": "沉稳防闪烁", "fast": "敏捷响应"}
 DEFAULT_MAPPING_OPTIONS = {"passthrough": "原生直通", "mapped": "自动映射"}
+DV_RPU_MODES = {"dv_ref": "杜比基准", "custom": "自选曲线", "hybrid": "混合旗舰"}
+DV_TRIMS_OPTIONS = {"on": "开启", "off": "关闭"}
+DV_EDID_OPTIONS = {"tvled": "TV-LED", "ll422": "LLDV", "off": "关闭"}
+GPU_MAPPED_ROUTES = ("81³ 映射", "97³ RPU 映射", "81³ RPU 映射")
+VPP_MAPPED_ROUTES = ("VPP 映射", "VPP RPU 映射")
+ALL_MAPPED_ROUTES = GPU_MAPPED_ROUTES + VPP_MAPPED_ROUTES
 VPP_POLICY_ENV = Path("/run/night-arc/vpp-policy.env")
 VPP_SYSFS_CFG = Path("/sys/class/amvecm/nac_vpp_cfg")
 VPP_SYSFS_STATUS = Path("/sys/class/amvecm/nac_vpp_status")
+RPU_SYSFS_STATUS = Path("/sys/class/amvecm/nac_rpu_status")
+RPU_SYSFS_RAW = Path("/sys/class/amvecm/nac_rpu_raw")
+LIVE_RPU_JSON = Path("/run/night-arc/rpu-live.json")
+DVFIX_OVERRIDE_PATH = Path("/run/night-arc/dvfix-override")
 HDCP_DIAG_SYSFS = Path("/sys/class/hdmirx/hdmirx0/nac_hdcp_diag")
 HDCP_SESSION_LATCH = Path("/run/night-arc/hdcp-session-latched")
 GPU_FALLBACK_VPP_LATCH = Path("/run/night-arc/gpu-fallback-vpp")
 MANUAL_PASSTHROUGH_OVERRIDE = Path("/run/night-arc/manual-passthrough-override")
+
+
+def is_gpu_mapped_route(route):
+    return route in GPU_MAPPED_ROUTES
+
+
+def is_vpp_mapped_route(route):
+    return route in VPP_MAPPED_ROUTES
+
+
+def is_mapped_route(route):
+    return route in ALL_MAPPED_ROUTES
 
 
 def _safe_unlink(path):
@@ -309,8 +331,12 @@ def set_mapping_requested(enabled):
         return False
     else:
         clear_preserved_mapping()
-        if default_mapping_mode() == "mapped" and active_mapping_engine() in ("gpu", "vpp"):
-            latch_manual_passthrough_override()
+        if default_mapping_mode() == "mapped":
+            if _in_gpu_film_session():
+                if MAPPING_REQUEST.is_file():
+                    latch_manual_passthrough_override()
+            elif not _in_unhosted_select_film() and active_mapping_engine() in ("gpu", "vpp"):
+                latch_manual_passthrough_override()
         _safe_unlink(MAPPING_REQUEST)
         if not _in_gpu_film_session() and not _in_unhosted_select_film():
             sync_vpp_hardware()
@@ -556,7 +582,7 @@ def _edid_override_active():
 def lipsync_delay_summary():
     """Return Cube, sink, and recommended player audio delay (ms) for no-AVR setups."""
     route = display_route()
-    mapped_active = route in ("81³ 映射", "VPP 映射")
+    mapped_active = is_mapped_route(route)
     live = False
     cube_ms = None
     sink_ms = None
@@ -571,10 +597,10 @@ def lipsync_delay_summary():
         live_route = raw.get("route") or ""
         route_consistent = (
             not raw.get("live")
-            or (route == "81³ 映射" and live_route.startswith("mapped-") and live_route != "mapped-vpp")
-            or (route == "VPP 映射" and live_route == "mapped-vpp")
+            or (is_gpu_mapped_route(route) and live_route.startswith("mapped-") and live_route != "mapped-vpp")
+            or (is_vpp_mapped_route(route) and live_route == "mapped-vpp")
             or (route == "原生直通" and (live_route.startswith("native-") or live_route == "passthrough"))
-            or route not in ("81³ 映射", "VPP 映射", "原生直通")
+            or (not is_mapped_route(route) and route != "原生直通")
         )
         if raw.get("live") and route_consistent:
             live = True
@@ -586,7 +612,7 @@ def lipsync_delay_summary():
             sink_ms = round(raw["sink_latency_ms"])
 
     if cube_ms is None:
-        if route == "VPP 映射" or (
+        if is_vpp_mapped_route(route) or (
             not _in_gpu_film_session()
             and not _in_unhosted_select_film()
             and (mapped_active or mapping_requested() or _edid_override_active())
@@ -690,6 +716,12 @@ def calibration_value(screen,key):
     if key=="lut3d_trc":
         val=_read_setting(screen,key)
         return val if val in LUT3D_TRC_OPTIONS else "auto"
+    if key=="dv_rpu_mode":
+        val=_read_setting(screen,key)
+        return val if val in DV_RPU_MODES else "dv_ref"
+    if key=="dv_trims":
+        val=_read_setting(screen,key)
+        return val if val in DV_TRIMS_OPTIONS else "on"
     return _read_setting(screen,key)
 
 
@@ -796,6 +828,10 @@ def save_calibration(screen,key,value):
         if value not in VPP_ADAPT_SPEEDS: raise ValueError("无效的动态适应速度")
     elif key=="lut3d_enabled":
         if value not in LUT3D_ENABLED_OPTIONS: raise ValueError("无效的 3D-LUT 开关")
+    elif key=="dv_rpu_mode":
+        if value not in DV_RPU_MODES: raise ValueError("无效的杜比 RPU 模式")
+    elif key=="dv_trims":
+        if value not in DV_TRIMS_OPTIONS: raise ValueError("无效的调色师微调开关")
     elif key in ("lut3d_trc","lut3d_bt709_trc","lut3d_dci_p3_trc","lut3d_bt2020_trc"):
         if value not in LUT3D_TRC_OPTIONS: raise ValueError("无效的 3D-LUT Gamma 基准")
         migrate_legacy_lut3d(screen)
@@ -900,9 +936,16 @@ def edid_status():
     state=dv_edid.read_state() or {}
     overrides=[]
     if state.get("phase")=="on":
-        if state.get("profile","422")!="off": overrides.append("LLDV" if state.get("profile")=="ll422" else "DV")
+        prof=state.get("profile","422")
+        if prof!="off":
+            if prof=="tvled":
+                overrides.append("DV（TV-LED · 已自愈降级 LLDV）" if DVFIX_OVERRIDE_PATH.is_file() else "DV（TV-LED）")
+            elif prof in ("ll422","422"):
+                overrides.append("DV（LLDV）")
+            else:
+                overrides.append("DV")
         if state.get("hdr10plus"): overrides.append("HDR10+（含 HDR10）")
-        elif state.get("hdr10"): overrides.append("HDR10")
+        if state.get("hdr10") and not state.get("hdr10plus"): overrides.append("HDR10")
     manual="等待恢复" if state.get("phase")=="recover" else "、".join(overrides) or "关闭"
     return [("末端设备",model,None),("EDID",f"已校验 · {len(edid)} 字节",None),
             ("显示设备声明",listed(caps),None),("输入口声明",listed(upstream) if upstream is not None else "未核实",None),
@@ -1074,6 +1117,8 @@ def hdcp_encrypted_now(rx=None, diag=None):
 
 
 def hdcp_status_text():
+    if _in_gpu_film_session():
+        return "未加密"
     rx = locked_input()
     rate = rx.get("Frame Rate", "")
     if not rx or not rate.isdecimal() or not int(rate):
@@ -1103,6 +1148,10 @@ def vpp_status():
     data = {
         "active": 0,
         "lldv_dtm": 0,
+        "tvled_dtm": 0,
+        "rpu_active": 0,
+        "rpu_cm40": 0,
+        "rpu_l5_en": 0,
         "signal_mode": 0,
         "hdr10p_active": 0,
         "output_range": 0,
@@ -1177,7 +1226,7 @@ def active_mapping_engine(rx=None):
     dv = str(rx.get("Dolby Vision", "0")).strip()
     eotf = rx.get("HDR EOTF", "")
     if dv not in ("0", "") or hdr.startswith("Dolby Vision"):
-        if hdr != "Dolby Vision（LLDV）":
+        if hdr not in ("Dolby Vision（LLDV）", "Dolby Vision（TV-LED）"):
             return "none"
     else:
         if hdr not in ("HDR10（PQ）", "HDR10+（PQ）", "HLG", "HDR Vivid（CUVA）", "HDR Vivid（HLG）"):
@@ -1200,7 +1249,12 @@ def active_mapping_engine(rx=None):
         return "vpp"
     if hdr in ("HLG", "HDR Vivid（CUVA）", "HDR Vivid（HLG）") or eotf in ("HLG", "CUVA", "CUVA_HDR", "CUVA_HLG"):
         return "vpp"
-    if rx.get("Color Space") != "1-YUV422":
+    if hdr == "HDR10+（PQ）" and os.environ.get("NAC_HDR10PLUS_QUEUE", "1") == "0":
+        return "vpp"
+    if hdr == "Dolby Vision（TV-LED）":
+        if rx.get("Color Space") not in ("0-RGB", "2-YUV444", "RGB", "YUV444"):
+            return "vpp"
+    elif rx.get("Color Space") != "1-YUV422":
         return "vpp"
     if (w, h) not in MAPPING_DIMENSIONS:
         return "vpp"
@@ -1332,6 +1386,59 @@ def _load_vpp_direct_lut3d_builder():
                     ctypes.c_int,
                     ctypes.c_void_p,
                     ctypes.c_size_t,
+                ]
+                fn.restype = ctypes.c_int
+                return fn
+    return None
+
+
+def _load_vpp_rpu_live_builder():
+    for candidate in (Path(__file__).with_name("night-arc-map.so"), Path.cwd() / "night-arc-map.so"):
+        if candidate.is_file():
+            try:
+                lib = ctypes.CDLL(str(candidate))
+            except OSError:
+                continue
+            if hasattr(lib, "nac_vpp_build_rpu_live_blob"):
+                fn = lib.nac_vpp_build_rpu_live_blob
+                fn.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_double,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                ]
+                fn.restype = ctypes.c_int
+                return fn
+    return None
+
+
+def _load_rpu_summary_parser():
+    for candidate in (Path(__file__).with_name("night-arc-map.so"), Path.cwd() / "night-arc-map.so"):
+        if candidate.is_file():
+            try:
+                lib = ctypes.CDLL(str(candidate))
+            except OSError:
+                continue
+            if hasattr(lib, "nac_parse_rpu_summary"):
+                fn = lib.nac_parse_rpu_summary
+                fn.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_uint64),
+                    ctypes.POINTER(ctypes.c_uint16),
+                    ctypes.POINTER(ctypes.c_int16),
                 ]
                 fn.restype = ctypes.c_int
                 return fn
@@ -1634,13 +1741,11 @@ def resolve_active_lut3d_slot(screen=None, *, edid=None, rx=None, route=None):
         screen = CONFIG_DIR / "screens" / hashlib.sha256(edid).hexdigest()
 
     route_now = route if isinstance(route, str) else display_route()
-    rx_now = locked_input() if rx is None else rx
-    vpp_mapped = route_now == "VPP 映射"
-    gpu_mapped = (route_now in ("81³ 映射", "逐帧映射")) or (mapping_requested() and _in_gpu_film_session())
-    vpp_now = vpp_mapped or vpp_engine_active(rx_now)
+    vpp_mapped = is_vpp_mapped_route(route_now)
+    gpu_mapped = is_gpu_mapped_route(route_now) or (route_now == "逐帧映射") or (mapping_requested() and _in_gpu_film_session())
     eff_range = effective_vpp_output_range(screen, edid)
 
-    if (vpp_mapped or (vpp_now and mapping_requested())) and eff_range == "hdr10_peak":
+    if vpp_mapped and eff_range == "hdr10_peak":
         return None, "bypassed_hdr10_peak"
 
     if vpp_mapped or gpu_mapped:
@@ -1649,6 +1754,16 @@ def resolve_active_lut3d_slot(screen=None, *, edid=None, rx=None, route=None):
         if gm not in LUT3D_SLOTS:
             gm = _resolve_mapped_gamut_slot(screen, edid)
         return gm, ("vpp_hybrid_17" if vpp_mapped else "gpu_65")
+
+    if rx is None and (_in_gpu_film_session() or _in_unhosted_select_film()):
+        if _in_gpu_film_session():
+            return None, "bypassed_hdr_passthrough"
+        return "bt709", "waiting_signal"
+
+    rx_now = locked_input() if rx is None else rx
+    vpp_now = vpp_engine_active(rx_now)
+    if vpp_now and mapping_requested() and eff_range == "hdr10_peak":
+        return None, "bypassed_hdr10_peak"
 
     # Native passthrough / waiting state
     rate_s = str((rx_now or {}).get("Frame Rate", "")).strip()
@@ -2006,6 +2121,7 @@ def sync_vpp_hardware(screen=None, *, rx=None):
     engine_now = active_mapping_engine(rx_now)
     vpp_dtm_en = 1 if (mapping_en and engine_now == "vpp") else 0
     lldv_dtm_en = 1 if (vpp_dtm_en and hdr_now == "Dolby Vision（LLDV）") else 0
+    tvled_dtm_en = 1 if (vpp_dtm_en and hdr_now == "Dolby Vision（TV-LED）") else 0
 
     if screen is not None:
         plus, ordinary = curve_settings(screen)
@@ -2023,6 +2139,8 @@ def sync_vpp_hardware(screen=None, *, rx=None):
         adapt_speed = calibration_value(screen, "vpp_adapt_speed")
         gamut_pref = calibration_value(screen, "sdr_gamut") or "auto"
         lldv_depth_pref = calibration_value(screen, "lldv_depth") or "auto"
+        rpu_mode_pref = calibration_value(screen, "dv_rpu_mode") or "dv_ref"
+        dv_trims_pref = calibration_value(screen, "dv_trims") or "on"
     else:
         active_curve = "spline"
         gamma = 1.0
@@ -2034,8 +2152,11 @@ def sync_vpp_hardware(screen=None, *, rx=None):
         adapt_speed = "normal"
         gamut_pref = "auto"
         lldv_depth_pref = "auto"
+        rpu_mode_pref = "dv_ref"
+        dv_trims_pref = "on"
 
     is_lldv_now = hdr_now == "Dolby Vision（LLDV）"
+    is_dv_mapped_now = hdr_now in ("Dolby Vision（LLDV）", "Dolby Vision（TV-LED）")
     dither_8bit = 0
     gamut_str = "bt2020"
     tx_policy_lines = ""
@@ -2067,14 +2188,14 @@ def sync_vpp_hardware(screen=None, *, rx=None):
                 out_w,
                 out_h,
                 out_hz,
-                is_lldv=is_lldv_now,
+                is_lldv=is_dv_mapped_now,
                 lldv_depth_pref=eff_depth_pref,
                 sdr_gamut_pref=eff_pref,
             )
             mapped_depth = mapped.bit_depth
             if (
                 mapped.color_space == "y422"
-                and not (is_lldv_now and eff_depth_pref == "10")
+                and not (is_dv_mapped_now and eff_depth_pref == "10")
                 and 12 in _supported_depths(
                     parsed,
                     parse_dc_cap(dc_cap_now),
@@ -2090,6 +2211,8 @@ def sync_vpp_hardware(screen=None, *, rx=None):
             rx_for_pass = dict(rx_now) if rx_now else {}
             if is_lldv_now and "hdmi_hdr_status" not in rx_for_pass:
                 rx_for_pass["hdmi_hdr_status"] = "DolbyVision-Lowlatency"
+            elif hdr_now == "Dolby Vision（TV-LED）" and "hdmi_hdr_status" not in rx_for_pass:
+                rx_for_pass["hdmi_hdr_status"] = "DolbyVision-Std"
             pass_fmt = negotiate_passthrough_format(rx_for_pass, parsed, dc_cap_now, out_w, out_h, out_hz)
             gamut_str = "bt2020" if out_range == "hdr10_peak" else (mapped.gamut_mode or "bt2020")
             dither_8bit = 1 if mapped.dither_8bit else 0
@@ -2099,12 +2222,12 @@ def sync_vpp_hardware(screen=None, *, rx=None):
                 t_pref = "10" if ((tw, th) != (in_w, in_h) or abs(thz - ref_hz) > 1.2) else lldv_depth_pref
                 tm = negotiate_mapped_format(
                     parsed, dc_cap_now, tw, th, thz,
-                    is_lldv=is_lldv_now, lldv_depth_pref=t_pref, sdr_gamut_pref=eff_pref,
+                    is_lldv=is_dv_mapped_now, lldv_depth_pref=t_pref, sdr_gamut_pref=eff_pref,
                 )
                 td = tm.bit_depth
                 if (
                     tm.color_space == "y422"
-                    and not (is_lldv_now and t_pref == "10")
+                    and not (is_dv_mapped_now and t_pref == "10")
                     and 12 in _supported_depths(
                         parsed, dc_parsed_now, "y422", tw, th, thz,
                         tm.pixel_clock_mhz, tm.max_tmds_clock_mhz,
@@ -2144,6 +2267,9 @@ def sync_vpp_hardware(screen=None, *, rx=None):
         f"MAPPING_ENABLED={mapping_en}\n"
         f"VPP_DTM_ACTIVE={vpp_dtm_en}\n"
         f"LLDV_DTM={lldv_dtm_en}\n"
+        f"TVLED_DTM={tvled_dtm_en}\n"
+        f"DV_RPU_MODE={rpu_mode_pref}\n"
+        f"DV_TRIMS={dv_trims_pref}\n"
         f"VPP_OUTPUT_RANGE={out_range}\n"
         f"VPP_HIGHLIGHT_COLOR={hl_color}\n"
         f"VPP_ADAPT_SPEED={adapt_speed}\n"
@@ -2345,6 +2471,7 @@ def sync_vpp_hardware(screen=None, *, rx=None):
     ctrl_text = (
         f"enable={vpp_dtm_en} "
         f"lldv_dtm={lldv_dtm_en} "
+        f"tvled_dtm={tvled_dtm_en} "
         f"hdr10p_mode={hdr10p_mode_int} "
         f"output_range={out_range_int} "
         f"adapt_speed={adapt_int} "
@@ -2371,6 +2498,7 @@ def sync_vpp_hardware(screen=None, *, rx=None):
                 ("blob_ready=1" in cur_cfg or raw_blob is None)
                 and (f"enable={vpp_dtm_en}\n" in cur_cfg or f"enable={vpp_dtm_en} " in cur_cfg)
                 and (f"lldv_dtm={lldv_dtm_en}\n" in cur_cfg or f"lldv_dtm={lldv_dtm_en} " in cur_cfg)
+                and (f"tvled_dtm={tvled_dtm_en}\n" in cur_cfg or f"tvled_dtm={tvled_dtm_en} " in cur_cfg or (tvled_dtm_en == 0 and "tvled_dtm=" not in cur_cfg))
                 and (f"sdr_lut3d_en={sdr_lut3d_en_int}\n" in cur_cfg or f"sdr_lut3d_en={sdr_lut3d_en_int} " in cur_cfg or "sdr_lut3d_en=" not in cur_cfg)
             ):
                 already_synced = True
@@ -2405,11 +2533,490 @@ def sync_vpp_hardware(screen=None, *, rx=None):
         except OSError:
             pass
 
+    global _LAST_VPP_RPU_LIVE_KEY
+    if tvled_dtm_en == 1:
+        sync_vpp_rpu_live(
+            screen=screen,
+            rx=rx_now,
+            active_curve=active_curve,
+            peak_nits=peak_nits,
+            black_nits=black_nits,
+            gamma=gamma,
+            out_range_int=out_range_int,
+            hl_int=hl_int,
+            gamut_mode_int=gamut_mode_int,
+            cube_bytes=cube_bytes,
+            cube_key=cube_key,
+            trc_code=trc_code,
+            rpu_mode_pref=rpu_mode_pref,
+            dv_trims_pref=dv_trims_pref,
+        )
+    else:
+        _LAST_VPP_RPU_LIVE_KEY = None
+        if not in_gpu_session:
+            _safe_unlink(LIVE_RPU_JSON)
+
+
+_LAST_VPP_RPU_LIVE_KEY = None
+_DVFIX_STATE = {"fp": "", "bad_since": 0.0, "retried": False, "retry_at": 0.0}
+
+
+def _pq12_to_nits_int(code12):
+    try:
+        c = int(code12 or 0)
+    except (TypeError, ValueError):
+        return 0
+    if c <= 0:
+        return 0
+    e = min(max(c / 4096.0, 0.0), 1.0)
+    if e >= 1.0:
+        return 10000
+    m1 = 2610.0 / 16384.0
+    m2 = 2523.0 / 4096.0 * 128.0
+    c1 = 3424.0 / 4096.0
+    c2 = 2413.0 / 4096.0 * 32.0
+    c3 = 2392.0 / 4096.0 * 32.0
+    p = e ** (1.0 / m2)
+    num = max(p - c1, 0.0)
+    den = max(c2 - c3 * p, 1e-12)
+    return int(round(min(10000.0, 10000.0 * ((num / den) ** (1.0 / m1)))))
+
+
+_RPU_SYSFS_KEY_ALIASES = {
+    "have_valid": "valid",
+    "size": "len",
+    "cm_version": "cm",
+    "signal_cs": "cs",
+    "trims": "l2_cnt",
+    "l8_trims": "l8_cnt",
+    "l5_bars": "l5",
+    "width": "w",
+    "height": "h",
+}
+
+
+def rpu_sysfs_status():
+    data = {
+        "valid": 0,
+        "have_valid": 0,
+        "len": 0,
+        "size": 0,
+        "seq": 0,
+        "crc_ok": 0,
+        "crc_bad": 0,
+        "crc_bad_streak": 0,
+        "shot_hash": "0x0",
+        "cm": 0,
+        "cm_version": 0,
+        "cs": 0,
+        "signal_cs": 0,
+        "src_min_pq": 0,
+        "src_max_pq": 0,
+        "l1_min": 0,
+        "l1_max": 0,
+        "l1_avg": 0,
+        "l2_cnt": 0,
+        "trims": 0,
+        "l8_cnt": 0,
+        "l8_trims": 0,
+        "has_l5": 0,
+        "l5": "0,0,0,0",
+        "l5_bars": "0,0,0,0",
+        "w": 0,
+        "width": 0,
+        "h": 0,
+        "height": 0,
+        "live_active": 0,
+        "live_shot_hash": "0x0",
+    }
+    try:
+        text = RPU_SYSFS_STATUS.read_text()
+    except OSError:
+        return data
+    str_keys = {"shot_hash", "live_shot_hash", "l5", "l5_bars"}
+    for token in text.replace("\n", " ").split():
+        if "=" in token:
+            k, v = token.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k in data:
+                if k in str_keys:
+                    parsed = v
+                else:
+                    try:
+                        parsed = int(v, 0)
+                    except ValueError:
+                        parsed = v
+                data[k] = parsed
+                alias = _RPU_SYSFS_KEY_ALIASES.get(k)
+                if alias:
+                    data[alias] = parsed
+    return data
+
+
+def sync_vpp_rpu_live(
+    screen=None,
+    *,
+    rx=None,
+    active_curve=None,
+    peak_nits=None,
+    black_nits=None,
+    gamma=None,
+    out_range_int=None,
+    hl_int=None,
+    gamut_mode_int=None,
+    cube_bytes=None,
+    cube_key=None,
+    trc_code=None,
+    rpu_mode_pref=None,
+    dv_trims_pref=None,
+):
+    global _LAST_VPP_RPU_LIVE_KEY
+    st = rpu_sysfs_status()
+    if st.get("valid") != 1 or int(st.get("len") or 0) <= 0 or not RPU_SYSFS_RAW.exists():
+        return False
+    edid = None
+    if screen is None or out_range_int is None or gamut_mode_int is None:
+        try:
+            edid = downstream_edid()
+        except (OSError, ValueError):
+            edid = None
+        if screen is None and edid is not None:
+            screen = CONFIG_DIR / "screens" / hashlib.sha256(edid).hexdigest()
+    if active_curve is None:
+        if screen is not None:
+            plus, ordinary = curve_settings(screen)
+            _, gamma_s = mapping_style(screen, (plus, ordinary))
+            active_curve = ordinary
+            gamma = float(gamma_s) if gamma is None else gamma
+            peak_s = calibration_value(screen, "peak")
+            black_s = calibration_value(screen, "black")
+            peak_nits = float(peak_s) if peak_s else 100.0
+            black_nits = float(black_s) if black_s else 0.0
+            out_range = effective_vpp_output_range(screen, edid)
+            out_range_int = 1 if out_range == "hdr10_peak" else 0
+            hl_int = {"vivid": 0, "natural": 1, "film": 2}.get(calibration_value(screen, "vpp_highlight_color"), 1)
+            gamut_str = "bt2020" if out_range_int == 1 else _resolve_mapped_gamut_slot(screen, edid)
+            gamut_mode_int = 0 if out_range_int == 1 else {"bt2020": 0, "bt709": 1, "dci_p3": 2}.get(gamut_str, 0)
+            rpu_mode_pref = calibration_value(screen, "dv_rpu_mode") or "dv_ref"
+            dv_trims_pref = calibration_value(screen, "dv_trims") or "on"
+            lut_on = (calibration_value(screen, "lut3d_enabled") or "on") != "off"
+            if cube_bytes is None:
+                cube_bytes = b""
+                trc_code = 0
+                if lut_on and out_range_int == 0 and gamut_str in LUT3D_SLOTS:
+                    cfile = lut3d_slot_cube_path(screen, gamut_str)
+                    if cfile.is_file():
+                        try:
+                            cst = cfile.stat()
+                            if 0 < cst.st_size <= LUT3D_MAX_BYTES:
+                                cube_key = (str(cfile), cst.st_mtime_ns, cst.st_size)
+                                cube_bytes = cfile.read_bytes()
+                                eff_trc = effective_lut3d_trc(screen, slot=gamut_str)
+                                trc_code = {"bt1886": 0, "gamma22": 1, "gamma24": 2}.get(eff_trc, 0)
+                        except OSError:
+                            cube_bytes = b""
+        else:
+            active_curve = "spline"
+            peak_nits = 100.0
+            black_nits = 0.0
+            gamma = 1.0
+            out_range_int = 0
+            hl_int = 1
+            gamut_mode_int = 0
+            cube_bytes = b""
+            trc_code = 0
+            rpu_mode_pref = "dv_ref"
+            dv_trims_pref = "on"
+
+    rpu_mode_int = {"dv_ref": 1, "custom": 2, "hybrid": 3}.get(rpu_mode_pref or "dv_ref", 1)
+    trims_int = 0 if (dv_trims_pref == "off") else 1
+    shot_hash_str = str(st.get("shot_hash") or "0x0")
+    cache_key = (
+        str(VPP_SYSFS_CFG),
+        shot_hash_str,
+        int(st.get("len") or 0),
+        rpu_mode_int,
+        trims_int,
+        active_curve,
+        round(float(peak_nits), 4),
+        round(float(black_nits), 7),
+        round(float(gamma), 4),
+        int(out_range_int),
+        int(hl_int),
+        int(gamut_mode_int),
+        cube_key,
+        int(trc_code or 0),
+    )
+    try:
+        want_shot_int = int(shot_hash_str, 0)
+        got_live_shot_int = int(str(st.get("live_shot_hash") or "0"), 0)
+    except ValueError:
+        want_shot_int, got_live_shot_int = -1, -2
+    kernel_live_synced = (
+        int(st.get("live_active") or 0) == 1
+        and want_shot_int >= 0
+        and got_live_shot_int == want_shot_int
+    )
+    if _LAST_VPP_RPU_LIVE_KEY == cache_key and kernel_live_synced and LIVE_RPU_JSON.is_file():
+        return True
+    builder = _load_vpp_rpu_live_builder()
+    if builder is None:
+        return False
+    try:
+        raw_rpu = RPU_SYSFS_RAW.read_bytes()[: int(st["len"])]
+    except OSError:
+        return False
+    if not raw_rpu:
+        return False
+    out_buf = ctypes.create_string_buffer(1024)
+    c_bytes = cube_bytes or b""
+    try:
+        n = builder(
+            raw_rpu,
+            len(raw_rpu),
+            rpu_mode_int,
+            trims_int,
+            active_curve.encode("ascii"),
+            float(peak_nits),
+            float(black_nits),
+            float(gamma),
+            int(out_range_int),
+            int(hl_int),
+            int(gamut_mode_int),
+            c_bytes if c_bytes else None,
+            len(c_bytes),
+            int(trc_code or 0),
+            out_buf,
+            1024,
+        )
+    except Exception:
+        n = 0
+    if n <= 0:
+        return False
+    blob = out_buf.raw[:n]
+    try:
+        if VPP_SYSFS_CFG.exists():
+            with VPP_SYSFS_CFG.open("wb", buffering=0) as f:
+                f.write(blob)
+            _LAST_VPP_RPU_LIVE_KEY = cache_key
+    except OSError:
+        return False
+
+    # Publish unified live RPU telemetry JSON for OSD & Web Console
+    parser = _load_rpu_summary_parser()
+    if parser is not None:
+        sh = ctypes.c_uint64(0)
+        info_arr = (ctypes.c_uint16 * 8)()
+        trim_arr = (ctypes.c_int16 * 6)()
+        if parser(raw_rpu, len(raw_rpu), ctypes.byref(sh), info_arr, trim_arr) == 1:
+            publish_live_rpu_telemetry(
+                engine="vpp",
+                grid=0,
+                shot_hash=f"0x{sh.value:016x}",
+                cm_version=int(info_arr[0]),
+                color_space=int(info_arr[1]),
+                l1_peak_nits=int(info_arr[2]),
+                l1_avg_nits=int(info_arr[3]),
+                l5_bars=[int(info_arr[4]), int(info_arr[5]), int(info_arr[6]), int(info_arr[7])],
+                has_trims=bool(trim_arr[5]),
+                trims_enabled=bool(trims_int),
+                rpu_mode=rpu_mode_pref or "dv_ref",
+            )
+    return True
+
+
+def publish_live_rpu_telemetry(
+    *,
+    engine,
+    grid,
+    shot_hash,
+    cm_version,
+    color_space,
+    l1_peak_nits,
+    l1_avg_nits,
+    l5_bars,
+    has_trims,
+    trims_enabled,
+    rpu_mode,
+):
+    payload = {
+        "active": True,
+        "engine": engine,
+        "grid": int(grid),
+        "shot_hash": str(shot_hash),
+        "cm_version": "CMv4.0" if int(cm_version) >= 40 else "CMv2.9",
+        "tunnel_space": "YCbCr" if int(color_space) == 0 else "IPT",
+        "l1_peak_nits": int(l1_peak_nits),
+        "l1_avg_nits": int(l1_avg_nits),
+        "l5_bars": list(l5_bars),
+        "has_trims": bool(has_trims),
+        "trims_enabled": bool(trims_enabled),
+        "rpu_mode": str(rpu_mode),
+        "updated_at": round(time.monotonic(), 3),
+    }
+    try:
+        _atomic_write_text(LIVE_RPU_JSON, json.dumps(payload, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def live_rpu_telemetry(rx=None, route=None):
+    route_now = route if isinstance(route, str) else display_route()
+    in_gpu = _in_gpu_film_session() or _in_unhosted_select_film()
+    dvfix_on = DVFIX_OVERRIDE_PATH.is_file()
+    rx_now = None
+    hdr_now = ""
+    if rx is not None:
+        rx_now = rx
+        hdr_now = input_hdr_text(rx_now) if rx_now else ""
+    elif route_now in ("97³ RPU 映射", "81³ RPU 映射") or os.environ.get("NAC_TVLED_RPU") == "1":
+        hdr_now = "Dolby Vision（TV-LED）"
+    if not hdr_now and not in_gpu:
+        rx_now = locked_input()
+        hdr_now = input_hdr_text(rx_now) if rx_now else ""
+    try:
+        if LIVE_RPU_JSON.is_file():
+            raw = json.loads(LIVE_RPU_JSON.read_text())
+            if isinstance(raw, dict) and raw.get("active"):
+                eng = raw.get("engine")
+                if (
+                    (hdr_now == "Dolby Vision（TV-LED）" and (not in_gpu or eng == "gpu"))
+                    or (route_now in ("97³ RPU 映射", "81³ RPU 映射") and eng == "gpu")
+                    or (route_now == "VPP RPU 映射" and not in_gpu)
+                ):
+                    raw["dvfix_active"] = dvfix_on
+                    return raw
+    except (OSError, ValueError):
+        pass
+    if not in_gpu and hdr_now == "Dolby Vision（TV-LED）" and RPU_SYSFS_STATUS.exists():
+        st = rpu_sysfs_status()
+        if st.get("valid") == 1:
+            l5_parts = [int(x) if x.isdecimal() else 0 for x in str(st.get("l5") or "0,0,0,0").split(",")[:4]]
+            while len(l5_parts) < 4:
+                l5_parts.append(0)
+            return {
+                "active": True,
+                "engine": "vpp" if is_vpp_mapped_route(route_now) else "passthrough",
+                "grid": 97 if route_now == "97³ RPU 映射" else (81 if route_now == "81³ RPU 映射" else 0),
+                "shot_hash": str(st.get("shot_hash") or "0x0"),
+                "cm_version": "CMv4.0" if int(st.get("cm") or 0) >= 40 else "CMv2.9",
+                "tunnel_space": "YCbCr" if int(st.get("cs") or 2) == 0 else "IPT",
+                "l1_peak_nits": _pq12_to_nits_int(st.get("l1_max")),
+                "l1_avg_nits": _pq12_to_nits_int(st.get("l1_avg")),
+                "l5_bars": l5_parts,
+                "has_trims": bool((st.get("l2_cnt") or 0) > 0 or (st.get("l8_cnt") or 0) > 0),
+                "trims_enabled": True,
+                "rpu_mode": "dv_ref",
+                "dvfix_active": dvfix_on,
+            }
+    return {"active": False, "dvfix_active": dvfix_on}
+
+
+def check_dvfix_watchdog(rx=None, *, bad_streak_override=None, ok_cnt_override=None):
+    """Non-destructive session watchdog for 4:2:2-damaged upstream TV-Led tunnels."""
+    global _upstream_cache
+    if DVFIX_OVERRIDE_PATH.is_file():
+        return False
+    try:
+        import dv_edid
+        st_edid = dv_edid.read_state() or {}
+    except (OSError, ValueError, ImportError):
+        return False
+    if st_edid.get("phase") != "on" or st_edid.get("profile") != "tvled":
+        _DVFIX_STATE.update(fp="", bad_since=0.0, retried=False, retry_at=0.0)
+        return False
+    rx_now = locked_input() if rx is None else rx
+    if not rx_now or input_hdr_text(rx_now) != "Dolby Vision（TV-LED）":
+        _DVFIX_STATE.update(fp="", bad_since=0.0, retried=False, retry_at=0.0)
+        return False
+    fp = input_timing_fingerprint(rx_now)
+    if not fp:
+        return False
+    now = time.monotonic()
+    if _DVFIX_STATE["fp"] != fp:
+        _DVFIX_STATE.update(fp=fp, bad_since=0.0, retried=False, retry_at=0.0)
+    if ok_cnt_override is not None and bad_streak_override is not None:
+        crc_ok = int(ok_cnt_override)
+        bad_streak = int(bad_streak_override)
+    else:
+        rst = rpu_sysfs_status()
+        crc_ok = int(rst.get("crc_ok") or 0)
+        bad_streak = int(rst.get("crc_bad_streak") or 0)
+    if crc_ok > 0 or bad_streak < 24:
+        _DVFIX_STATE["bad_since"] = 0.0
+        return False
+    if _DVFIX_STATE["bad_since"] <= 0.0:
+        _DVFIX_STATE["bad_since"] = now
+        return False
+    elapsed = now - _DVFIX_STATE["bad_since"]
+    if not _DVFIX_STATE["retried"]:
+        if elapsed >= 2.0:
+            _DVFIX_STATE["retried"] = True
+            _DVFIX_STATE["bad_since"] = now
+            _DVFIX_STATE["retry_at"] = now
+            try:
+                import dv_edid
+                dv_edid.select(dv_edid.selector())
+            except Exception:
+                pass
+        return False
+    if bad_streak >= 48 and elapsed >= 3.0:
+        try:
+            _atomic_write_text(DVFIX_OVERRIDE_PATH, f"{fp}\n")
+            preserve_mapping_across_rehandshake(force=mapping_requested())
+            import dv_edid
+            dv_edid.update_override("follow", None, downstream_edid)
+            _upstream_cache = (None, 0, None)
+            return True
+        except Exception:
+            _safe_unlink(DVFIX_OVERRIDE_PATH)
+    return False
+
+
+def clear_dvfix_override_if_idle():
+    global _upstream_cache
+    if not DVFIX_OVERRIDE_PATH.is_file():
+        return False
+    _safe_unlink(DVFIX_OVERRIDE_PATH)
+    _DVFIX_STATE.update(fp="", bad_since=0.0, retried=False, retry_at=0.0)
+    try:
+        import dv_edid
+        dv_edid.update_override("follow", None, downstream_edid)
+        _upstream_cache = (None, 0, None)
+    except Exception:
+        pass
+    return True
+
+
+_GPU_ROUTE_CODE_MAP = {0: "81³ 映射", 1: "97³ RPU 映射", 2: "81³ RPU 映射"}
+
+
+def _read_gpu_route_label(endpoint):
+    try:
+        data = Path(endpoint).with_suffix(".route").read_bytes()
+        if len(data) == 21:
+            _, _, _, r_code = struct.unpack_from("=4B", data, 17)
+            return _GPU_ROUTE_CODE_MAP.get(r_code, "81³ 映射")
+    except (OSError, struct.error):
+        pass
+    return "81³ 映射"
+
+
+def _vpp_route_label(vpp=None):
+    v = vpp if isinstance(vpp, dict) else vpp_status()
+    if v.get("tvled_dtm") == 1 or v.get("rpu_active") == 1 or v.get("signal_mode") == "tvled_dv":
+        return "VPP RPU 映射"
+    if input_hdr_text(locked_input()) == "Dolby Vision（TV-LED）":
+        return "VPP RPU 映射"
+    return "VPP 映射"
+
 
 def display_route():
     endpoint=os.environ.get("NIGHT_ARC_PRESENT_SOCKET")
     if endpoint and Path(endpoint).with_suffix(".route").is_file():
-        if Path(endpoint).is_socket(): return "81³ 映射"
+        gpu_label=_read_gpu_route_label(endpoint)
+        if Path(endpoint).is_socket(): return gpu_label
         # A single-process presenter owns the film plane itself. The panel
         # inherits its DRM file and verifies that one of its FBs is active.
         attached=os.environ.get("NIGHT_ARC_ATTACHED_PLANE")
@@ -2422,19 +3029,20 @@ def display_route():
                         _,actual,fb,*_=query(drm.fileno(),0xb6,"=6IQ",plane,0,0,0,0,0,0)
                 else:
                     _,actual,fb,*_=query(fd,0xb6,"=6IQ",plane,0,0,0,0,0,0)
-                if actual==crtc and fb in buffers: return "81³ 映射"
+                if actual==crtc and fb in buffers: return gpu_label
             except (OSError,ValueError):
                 pass
         return "送显状态待确认"
     vpp = vpp_status()
     if vpp.get("active") == 1:
-        return "VPP 映射"
+        return _vpp_route_label(vpp)
     if (mapping_requested() and not _in_gpu_film_session()
             and not _in_unhosted_select_film() and active_mapping_engine() == "vpp"
             and VPP_SYSFS_CFG.exists()):
         sync_vpp_hardware()
-        if vpp_status().get("active") == 1:
-            return "VPP 映射"
+        v2 = vpp_status()
+        if v2.get("active") == 1:
+            return _vpp_route_label(v2)
     try:
         routes=Path("/sys/class/vfm/map").read_text()
     except OSError:
@@ -2448,16 +3056,19 @@ def display_route():
             except OSError:
                 policy = ""
             if policy == "2" or effective_vpp_output_range() == "hdr10_peak":
-                return "VPP 映射"
+                return _vpp_route_label(vpp)
         return "原生直通"
     return "尚未确认"
 
 def input_policy(rx,hdr):
     rate=rx.get("Frame Rate","")
     if not rate.isdecimal() or not int(rate): return "等待输入锁定"
-    if int(rate)>3005: return "直通 · HDMI 超过 30 Hz"
+    if int(rate)>3005:
+        if hdr=="Dolby Vision（TV-LED）": return "TV-LED RPU · VPP 硬件评估"
+        return "直通 · HDMI 超过 30 Hz"
     if rx.get("Dolby Vision","0") not in ("0","") or hdr.startswith("Dolby Vision"):
-        if hdr=="Dolby Vision（TV-LED）": return "TV-LED · 原生直通"
+        if hdr=="Dolby Vision（TV-LED）":
+            return "TV-LED RPU · 可进入映射评估" if mapping_timing_tvled(rx) else "TV-LED · 原生直通"
         if hdr=="Dolby Vision（LLDV）":
             return "LLDV 4:2:2 · 可进入映射评估" if mapping_timing_422(rx) else "LLDV · 原生直通"
         return "DV 输入 · 待确认模式"
@@ -2606,6 +3217,15 @@ def mapping_timing_422(rx):
             rx.get("Interlace")=="0" and 2390<=int(rate)<=3005 and
             rx.get("Color Space")=="1-YUV422")
 
+def mapping_timing_tvled(rx):
+    rate=rx.get("Frame Rate","")
+    h,v=rx.get("Hactive",""),rx.get("Vactive","")
+    if not (h.isdecimal() and v.isdecimal() and rate.isdecimal()):
+        return False
+    return ((int(h),int(v)) in MAPPING_DIMENSIONS and
+            rx.get("Interlace")=="0" and 2390<=int(rate)<=3005 and
+            rx.get("Color Space") in ("0-RGB","2-YUV444","RGB","YUV444"))
+
 def supported_mapping_input(rx):
     if not mapping_timing_422(rx) or rx.get("Dolby Vision")!="0":
         return False
@@ -2630,15 +3250,19 @@ def mapped_route_details():
         peak,black,flags=struct.unpack_from("=ddB",data)
         gamut_mode=wire_primaries=None
         dither_8bit=False
+        route_code=0
         if len(data)==21:
-            g_code,w_code,dither,_=struct.unpack_from("=4B",data,17)
+            g_code,w_code,dither,route_code=struct.unpack_from("=4B",data,17)
             gamut_mode=_GAMUT_CODE_MAP.get(g_code)
             wire_primaries=_WIRE_CODE_MAP.get(w_code)
             dither_8bit=bool(dither)
         return dict(peak=peak,black=black,flags=flags,gamut_mode=gamut_mode,
-                    wire_primaries=wire_primaries,dither_8bit=dither_8bit)
+                    wire_primaries=wire_primaries,dither_8bit=dither_8bit,
+                    route_code=route_code,grid=97 if route_code==1 else 81)
     except (OSError,ValueError,struct.error):
         pass
+    if _in_gpu_film_session() or _in_unhosted_select_film():
+        return None
     if vpp_status().get("active") == 1 or (mapping_requested() and active_mapping_engine() == "vpp"):
         try:
             edid = downstream_edid()
@@ -2666,7 +3290,7 @@ def mapped_route_details():
                 cs = RX_COLORSPACE_MAP.get(tx_space, "y444")
                 if edid is not None:
                     rx = locked_input()
-                    is_lldv_now = input_hdr_text(rx) == "Dolby Vision（LLDV）"
+                    is_dv_now = input_hdr_text(rx) in ("Dolby Vision（LLDV）", "Dolby Vision（TV-LED）")
                     h_s, v_s, r_s = rx.get("Hactive", ""), rx.get("Vactive", ""), rx.get("Frame Rate", "")
                     in_w = int(h_s) if h_s.isdecimal() else 3840
                     in_h = int(v_s) if v_s.isdecimal() else 2160
@@ -2682,7 +3306,7 @@ def mapped_route_details():
                         out_w,
                         out_h,
                         out_hz,
-                        is_lldv=is_lldv_now,
+                        is_lldv=is_dv_now,
                         lldv_depth_pref=eff_depth_pref,
                         sdr_gamut_pref=gamut_pref,
                     )
@@ -2730,7 +3354,7 @@ def mapping_available():
         ready=Path(endpoint).with_suffix(".switchable")
         if not ready.is_file():
             return False
-        if mapping_requested() and display_route()=="81³ 映射":
+        if mapping_requested() and is_gpu_mapped_route(display_route()):
             return True
         for delay in (0,.012,.024,.031):
             if delay:
@@ -2738,18 +3362,18 @@ def mapping_available():
                 if not ready.is_file(): return False
             rx=locked_input()
             if rx:
-                if not mapping_timing_422(rx): return False
                 if rx.get("Dolby Vision") in ("1","2"):
                     hdr=input_hdr_text(rx)
-                    if hdr=="Dolby Vision（LLDV）": return ready.is_file()
-                    if hdr=="Dolby Vision（TV-LED）": return False
+                    if hdr=="Dolby Vision（LLDV）" and mapping_timing_422(rx): return ready.is_file()
+                    if hdr=="Dolby Vision（TV-LED）" and mapping_timing_tvled(rx): return ready.is_file()
+                return False
         return False
     if os.environ.get("NIGHT_ARC_MANUAL_TRIAL")=="1":
         if not endpoint or not Path(endpoint).is_socket() or not Path(endpoint).with_suffix(".switchable").is_file():
             return False
         if os.environ.get("NIGHT_ARC_FILM_ENTRY")=="1":
             return True
-        return display_route()=="81³ 映射" or supported_mapping_input(locked_input())
+        return is_gpu_mapped_route(display_route()) or supported_mapping_input(locked_input())
     if _in_unhosted_select_film():
         return False
     rx=locked_input()
@@ -2760,8 +3384,11 @@ def mapping_available():
         if os.environ.get("NIGHT_ARC_SELECT_FILM")=="1" and os.environ.get("NAC_NATIVE_SESSION")=="1":
             if supported_mapping_input(rx):
                 return True
-            if (os.environ.get("NIGHT_ARC_LL422_PLAYER") and mapping_timing_422(rx)
-                    and input_hdr_text(rx)=="Dolby Vision（LLDV）"):
+            hdr=input_hdr_text(rx)
+            if os.environ.get("NIGHT_ARC_LL422_PLAYER") and (
+                (mapping_timing_422(rx) and hdr=="Dolby Vision（LLDV）")
+                or (mapping_timing_tvled(rx) and hdr=="Dolby Vision（TV-LED）")
+            ):
                 return True
         return native_mapping_start() and supported_mapping_input(rx)
     return False
@@ -2778,6 +3405,26 @@ def timing_text(width,height,scan,hz):
 def colour_text(space,eotf,depth=""):
     colour={f"YUV{n}":f"YUV {n[0]}:{n[1]}:{n[2]}" for n in ("420","422","444")}
     return "   ·   ".join(v for v in (colour.get(space,space),eotf,depth) if v)
+
+def resolve_input_gamut(in_fmt="", vdin_gamut="--"):
+    if isinstance(vdin_gamut, bytes):
+        vdin_gamut = vdin_gamut.decode("ascii", "ignore")
+    if vdin_gamut and vdin_gamut not in ("--", "未声明或未锁定"):
+        return vdin_gamut
+    try:
+        from hdmi_source import live_avi_gamut
+        gamut = live_avi_gamut()
+    except Exception:
+        gamut = "--"
+    if gamut and gamut != "--":
+        return gamut
+    fmt_text = str(in_fmt or "")
+    if (
+        "Dolby Vision（TV-LED）" in fmt_text
+        or "Dolby Vision（LLDV）" in fmt_text
+    ):
+        return "BT.2020"
+    return "--"
 
 _LAST_LIVE_LLDV = (None, 0.0)
 _LAST_LIVE_HDR = (None, None, 0.0)
@@ -2887,7 +3534,7 @@ def status():
     tx_depth=tx.get("Colour depth","")
     tx_gamut=tx.get("Colourimetry","未声明")
     route=display_route()
-    if route in ("81³ 映射","VPP 映射"):
+    if is_mapped_route(route):
         details=mapped_route_details()
         if details and details.get("output_range")=="hdr10_peak":
             tx_gamut="HDR10 限峰 BT.2020"
@@ -2902,7 +3549,7 @@ def status():
                     gamut_mode=None
             if gamut_mode in _GAMUT_LABELS:
                 tx_gamut=_GAMUT_LABELS[gamut_mode]
-        if tx_depth=="8-bit" and ((details and details.get("dither_8bit")) or (route=="81³ 映射" and os.environ.get("NAC_OUTPUT_DEPTH")=="8")):
+        if tx_depth=="8-bit" and ((details and details.get("dither_8bit")) or (is_gpu_mapped_route(route) and os.environ.get("NAC_OUTPUT_DEPTH")=="8")):
             tx_depth="8-bit（抖动）"
     diag=hdcp_diag()
     return [("HDMI 输入",input_mode),

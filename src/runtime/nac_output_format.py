@@ -443,6 +443,7 @@ def negotiate_mapped_format(
     hz: float,
     *,
     is_lldv: bool = False,
+    is_dv_mapped: bool = False,
     lldv_depth_pref: str = "auto",
     sdr_gamut_pref: str = "auto",
 ) -> OutputFormat:
@@ -455,8 +456,9 @@ def negotiate_mapped_format(
     caps = sink_info.get("capabilities") or set()
     sink_depths = {int(d) for d in (sink_info.get("bit_depths") or (8,))}
     color_spaces = sink_info.get("color_spaces") or {}
+    dv_mapped = bool(is_lldv or is_dv_mapped)
 
-    if is_lldv and lldv_depth_pref in ("auto", "12"):
+    if dv_mapped and lldv_depth_pref in ("auto", "12"):
         dv_12_capable = bool(hdr.get("dv_422_12bit"))
         edid_12_capable = bool(color_spaces.get("y422") and (12 in sink_depths or "Deep Color 36" in caps))
         dc_cap_422_12 = (not dc_caps) or (12 in dc_caps.get("y422", set()))

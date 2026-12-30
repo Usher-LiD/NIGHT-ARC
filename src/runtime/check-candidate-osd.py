@@ -50,6 +50,7 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX,socke
         def check(available):
             assert backend.mapping_available()==available
             assert settings.video_rows()[0][2]==("mapping_request" if available else "bypass_only")
+            assert isinstance(backend.live_rpu_telemetry(), dict)
             backend.set_mapping_requested(True)
             assert request.exists()==available
             backend.set_mapping_requested(False)
@@ -223,7 +224,7 @@ for width,height in ((1920,1080),(3840,2160)):
                 screen=Path(scratch)/'screen'
                 with patch.object(settings,'mapping_available',return_value=True), patch.object(backend,'mapping_available',return_value=True), patch.object(settings,'calibration_path',return_value=screen), patch.object(backend,'calibration_path',return_value=screen), patch.object(backend,'MAPPING_REQUEST',Path(scratch)/'map'), patch.object(settings,'display_route',return_value='原生直通'), patch.object(settings,'vpp_engine_active_value',return_value=False), patch.object(backend,'vpp_engine_active',return_value=False), patch.object(backend,'input_hdr_text',return_value='HDR10+（PQ）') as hdr:
                     ui.reload()
-                    assert [row[0] for row in ui.rows]==['映射开关',settings.DEFAULT_MAPPING_SWITCH,settings.VPP_LOW_LATENCY_SWITCH,'映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.BD_COMPAT_SWITCH,settings.SYNC_SWITCH]
+                    assert [row[0] for row in ui.rows]==['映射开关',settings.DEFAULT_MAPPING_SWITCH,settings.VPP_LOW_LATENCY_SWITCH,'映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.LUT3D_SWITCH,settings.LUT3D_FILE_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.BD_COMPAT_SWITCH,settings.SYNC_SWITCH]
                     with patch.object(backend,"CONFIG_DIR",Path(scratch)/"cec-settings"):
                         ui.key(108)
                         while ui.rows[ui.index][0]!=settings.BD_COMPAT_SWITCH: ui.key(108)
@@ -258,10 +259,10 @@ for width,height in ((1920,1080),(3840,2160)):
                         ui.draw()
                         pixels=Image.frombytes("RGBA",(width,height),ui.fb[:],"raw","BGRA")
                         left=ui.x+(720+22)*z
-                        height_per_row=27
+                        row_top,height_per_row=(45,25) if len(ui.rows)==17 else (47,27)
                         shown=len(ui.rows)
                         for j in range(shown):
-                            y=ui.y+(46+j*height_per_row)*z
+                            y=ui.y+(row_top+j*height_per_row)*z
                             cell=pixels.crop((left-3*z,y,left+75*z,y+(height_per_row-1)*z))
                             box=cell.getchannel("A").point(lambda a:255 if a>205 else 0).getbbox()
                             assert box and abs(box[0]-3*z)<=1,(language,j,box)
@@ -299,31 +300,44 @@ for width,height in ((1920,1080),(3840,2160)):
                         ui.key(108)
                         while ui.rows[ui.index][0]!=settings.EDID_SWITCH: ui.key(108)
                         assert ui.rows[ui.index]==(settings.EDID_SWITCH,"关闭","edid_switch")
-                        ui.key(105)
+                        ui.key(352)
+                        assert ui.picker==(None,"edid_switch",["tvled","ll422","off"]) and ui.choice==2
+                        ui.key(103)
+                        ui.key(103)
+                        assert ui.choice==0
                         submit.assert_not_called()
                         ui.key(352)
                         ui.work.result()
-                        submit.assert_called_once_with("ll422")
+                        submit.assert_called_once_with("tvled")
+                        ui.work=None
+                        state.update(phase="on",profile="tvled")
+                        ui.reload()
+                        assert ui.rows[ui.index]==(settings.EDID_SWITCH,"TV-LED","edid_switch")
+                        ui.key(352)
+                        assert ui.choice==0
+                        ui.key(108)
+                        ui.key(352)
+                        ui.work.result()
+                        assert submit.call_args.args==("ll422",)
                         ui.work=None
                         state.update(phase="on",profile="ll422")
                         ui.reload()
-                        ui.key(106)
+                        ui.key(352)
+                        ui.key(108)
                         ui.key(352)
                         ui.work.result()
                         assert submit.call_args.args==("off",)
                         ui.work=None
-                        for cap in ("native","unknown"):
-                            state.update(phase="off",manual422=cap)
-                            ui.reload()
-                            ui.key(105)
-                            ui.key(352)
-                            assert ui.rows[ui.index][2] is None and not ui.work
+                        state.update(phase="off",manual422="unknown")
+                        ui.reload()
+                        ui.key(352)
+                        assert ui.rows[ui.index][2] is None and not ui.work and ui.picker is None
                         state.update(phase="on",profile="444")
                         ui.reload()
                         assert ui.rows[ui.index][1]=="恢复原 EDID"
                         ui.key(352)
                         ui.work.result()
-                        assert submit.call_args.args==("off",) and submit.call_count==3
+                        assert submit.call_args.args==("off",) and submit.call_count==4
                         ui.work=None
                         ui.edid_state={"hdr10":{"capability":"native","enabled":False},
                                        "hdr10plus":{"capability":"available","enabled":False}}
@@ -333,7 +347,7 @@ for width,height in ((1920,1080),(3840,2160)):
                         assert ui.rows[ui.index][1]=="显示设备已支持" and not ui.work
                         ui.key(108)
                         ui.key(105)
-                        assert submit.call_count==3
+                        assert submit.call_count==4
                         ui.key(352)
                         ui.work.result()
                         assert submit.call_args.args==(("hdr10plus",True),)
@@ -454,6 +468,36 @@ for width,height in ((1920,1080),(3840,2160)):
                             ui.reload()
                             assert ui.rows[ui.index][1]=="HDR10+ 自带曲线"
                     assert ui.detail is None
+                    def _verify_tvled_osd_rows():
+                        for tv_vpp, tv_route, exp_len in ((False, "97³ RPU 映射", 18), (True, "VPP RPU 映射", 21)):
+                            with patch.object(settings, "display_route", return_value=tv_route), \
+                                 patch.object(backend, "display_route", return_value=tv_route), \
+                                 patch.object(settings, "vpp_engine_active_value", return_value=tv_vpp), \
+                                 patch.object(backend, "vpp_engine_active", return_value=tv_vpp):
+                                ui.reload()
+                                assert len(ui.rows)==exp_len, (tv_route, len(ui.rows), [r[0] for r in ui.rows])
+                                assert settings.DV_RPU_MODE_SWITCH in [r[0] for r in ui.rows]
+                                assert settings.DV_TRIMS_SWITCH in [r[0] for r in ui.rows]
+                                for loc in ("zh-CN", "en"):
+                                    ui.locale = loc
+                                    ui.index = 0
+                                    ui.draw()
+                                    if exp_len == 21:
+                                        ui.index = 20
+                                        ui.draw()
+                                        assert ui.video_scroll == 0
+                                if not tv_vpp:
+                                    with patch.dict(os.environ, {
+                                        "NIGHT_ARC_LL422_PLAYBACK": "1",
+                                        "NIGHT_ARC_PRESENT_SOCKET": "/run/night-arc-present/present.sock",
+                                    }), patch.object(backend, "locked_input", side_effect=AssertionError("locked_input called in GPU session")):
+                                        saved_tab = ui.tab
+                                        for t_idx in (0, 1):
+                                            ui.tab = t_idx
+                                            ui.draw()
+                                        ui.tab = saved_tab
+                                ui.locale = "zh-CN"
+                    _verify_tvled_osd_rows()
                 print(width,height,values['EDID'],values['输入口声明'],values['DV 配置'],'OSD checks passed')
         finally:
             ui.pool.shutdown()

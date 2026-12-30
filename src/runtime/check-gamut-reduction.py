@@ -298,6 +298,10 @@ bool pl_render_image(pl_renderer rr, const struct pl_frame *src, const struct pl
 }
 
 bool pl_shader_custom(pl_shader sh, const struct pl_custom_shader *params) { (void)sh; (void)params; return true; }
+struct pl_var pl_var_float(const char *name) { return (struct pl_var){ .name = name, .type = PL_VAR_FLOAT, .dim_v = 1, .dim_m = 1, .dim_a = 1 }; }
+struct pl_var pl_var_int(const char *name) { return (struct pl_var){ .name = name, .type = PL_VAR_SINT, .dim_v = 1, .dim_m = 1, .dim_a = 1 }; }
+struct pl_var pl_var_vec3(const char *name) { return (struct pl_var){ .name = name, .type = PL_VAR_FLOAT, .dim_v = 3, .dim_m = 1, .dim_a = 1 }; }
+struct pl_var pl_var_mat3(const char *name) { return (struct pl_var){ .name = name, .type = PL_VAR_FLOAT, .dim_v = 3, .dim_m = 3, .dim_a = 1 }; }
 pl_dispatch pl_dispatch_create(pl_log log, pl_gpu gpu) { (void)log; (void)gpu; return NULL; }
 void pl_dispatch_destroy(pl_dispatch *dp) { (void)dp; }
 pl_shader pl_dispatch_begin_ex(pl_dispatch dp, bool unique) { (void)dp; (void)unique; return NULL; }
@@ -374,6 +378,7 @@ void check_p3_colorspace_math(double out[12]) {
                     str(pl_work / "source/src/colorspace.c"),
                     str(pl_work / "source/src/common.c"),
                     str(REPO / "src/gpu/placebo/scene-stats.c"),
+                    str(REPO / "src/gpu/placebo/nac_dvcurve.c"),
                     "-I", str(REPO / "src/gpu/placebo"),
                     "-I", str(pl_work / "build/src"),
                     "-I", str(pl_work / "source/src"),

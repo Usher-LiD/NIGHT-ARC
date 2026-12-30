@@ -1,26 +1,38 @@
 #!/usr/bin/env python3
-"""Apply NIGHT ARC Candidate-08 VPP hardware DTM, Genlock, LLDV gate, and T7 HDCP Repeater hooks."""
+"""Apply NIGHT ARC Candidate-08/09 VPP hardware DTM, TV-Led RPU, Genlock, LLDV gate, and T7 HDCP Repeater hooks."""
 from pathlib import Path
 import shutil
 
 
-def replace_once(path: Path, old: str, new: str) -> None:
+def replace_once(path: Path, old: str, new: str, expected: int = 1) -> None:
     text = path.read_text(encoding="utf-8")
     cnt = text.count(old)
-    if cnt != 1:
-        raise ValueError(f"{path}: expected 1 occurrence of {old[:80]!r}, got {cnt}")
-    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+    if cnt != expected:
+        raise ValueError(f"{path}: expected {expected} occurrence(s) of {old[:80]!r}, got {cnt}")
+    path.write_text(text.replace(old, new, expected), encoding="utf-8")
 
 
 def main() -> None:
     here = Path(__file__).resolve().parent
     media = Path("common_drivers/drivers/media")
     amvecm = media / "enhancement/amvecm"
+    amdv = media / "enhancement/amdolby_vision"
+    videosink = media / "video_sink"
     vdin = media / "vin/tvin/vdin"
     hdmirx = media / "vin/tvin/hdmirx"
     hdmitx21 = media / "vout/hdmitx21"
+    vframe_h = Path("common_drivers/include/linux/amlogic/media/vfm/vframe.h")
 
-    # 1. Copy nac_vpp_tmo.h and nac_vpp_tmo.c into amvecm
+    # 0. vframe.h: VIDTYPE_EXT_VP_TUNNEL (0x8000) for 12-bit 4:2:2 packed in 8-bit 4:4:4 tunnel
+    replace_once(
+        vframe_h,
+        "#define VIDTYPE_EXT_LCEVC\t\t0x10\n",
+        "#define VIDTYPE_EXT_LCEVC\t\t0x10\n"
+        "#define VIDTYPE_EXT_VP_TUNNEL\t\t0x8000\n",
+    )
+
+    # 1. Copy nac_dvmeta.h, nac_vpp_tmo.h, and nac_vpp_tmo.c into amvecm
+    shutil.copyfile(here / "nac_dvmeta.h", amvecm / "nac_dvmeta.h")
     shutil.copyfile(here / "nac_vpp_tmo.h", amvecm / "nac_vpp_tmo.h")
     shutil.copyfile(here / "nac_vpp_tmo.c", amvecm / "nac_vpp_tmo.c")
 
@@ -32,7 +44,7 @@ def main() -> None:
         "$(MEDIA_MODULE_NAME)-$(CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_VECM) += enhancement/amvecm/nac_vpp_tmo.o\n",
     )
 
-    # 3. amvecm/amvecm.c: expose /sys/class/amvecm/nac_vpp_cfg & nac_vpp_status and init
+    # 3. amvecm/amvecm.c: expose /sys/class/amvecm/nac_vpp_cfg, nac_vpp_status, nac_rpu_status & nac_rpu_raw
     replace_once(
         amvecm / "amvecm.c",
         '#include "set_hdr2_v0.h"\n',
@@ -43,7 +55,9 @@ def main() -> None:
         "static struct class_attribute amvecm_class_attrs[] = {\n",
         "static struct class_attribute amvecm_class_attrs[] = {\n"
         "\t__ATTR(nac_vpp_cfg, 0644, nac_vpp_cfg_show, nac_vpp_cfg_store),\n"
-        "\t__ATTR(nac_vpp_status, 0444, nac_vpp_status_show, NULL),\n",
+        "\t__ATTR(nac_vpp_status, 0444, nac_vpp_status_show, NULL),\n"
+        "\t__ATTR(nac_rpu_status, 0444, nac_rpu_status_show, NULL),\n"
+        "\t__ATTR(nac_rpu_raw, 0444, nac_rpu_raw_show, NULL),\n",
     )
     replace_once(
         amvecm / "amvecm.c",
@@ -91,13 +105,36 @@ def main() -> None:
     )
     replace_once(
         amvecm / "amcsc.c",
-        "\t\t\thdr10_tm_sbtm_process_update(vinfo, vd_path, vpp_index);\n\t}\n",
-        "\t\t\thdr10_tm_sbtm_process_update(vinfo, vd_path, vpp_index);\n"
-        "\t\tif (vd_path == VD1_PATH && (nac_vpp_dtm_enabled() || nac_vpp_sdr_lut3d_enabled() || nac_vpp_post_lut3d_needs_service()))\n"
-        "\t\t\tnac_vpp_on_vsync_frame(vf, source_format[vd_path],\n"
-        "\t\t\t\t\t       hdr_process_mode[vd_path],\n"
-        "\t\t\t\t\t       hdr10_plus_process_mode[vd_path],\n"
-        "\t\t\t\t\t       vpp_index);\n\t}\n",
+        "\tif (cpu_after_eq(MESON_CPU_MAJOR_ID_G12A) &&\n"
+        "\t    csc_type == VPP_MATRIX_BT2020YUV_BT2020RGB_CUVA) {\n"
+        "\t\tif (get_hdr_type() & HLG_FLAG)\n"
+        "\t\t\tcuva_hdr_process_update(source_format[vd_path],\n"
+        "\t\t\t\tcuva_hlg_process_mode[vd_path],\n"
+        "\t\t\t\tvd_path, p, vpp_index);\n"
+        "\t\telse\n"
+        "\t\t\tcuva_hdr_process_update(source_format[vd_path],\n"
+        "\t\t\t\tcuva_hdr_process_mode[vd_path],\n"
+        "\t\t\t\tvd_path, p, vpp_index);\n"
+        "\t}\n",
+        "\tif (cpu_after_eq(MESON_CPU_MAJOR_ID_G12A) &&\n"
+        "\t    csc_type == VPP_MATRIX_BT2020YUV_BT2020RGB_CUVA) {\n"
+        "\t\tif (get_hdr_type() & HLG_FLAG)\n"
+        "\t\t\tcuva_hdr_process_update(source_format[vd_path],\n"
+        "\t\t\t\tcuva_hlg_process_mode[vd_path],\n"
+        "\t\t\t\tvd_path, p, vpp_index);\n"
+        "\t\telse\n"
+        "\t\t\tcuva_hdr_process_update(source_format[vd_path],\n"
+        "\t\t\t\tcuva_hdr_process_mode[vd_path],\n"
+        "\t\t\t\tvd_path, p, vpp_index);\n"
+        "\t}\n"
+        "\tif (cpu_after_eq(MESON_CPU_MAJOR_ID_G12A) &&\n"
+        "\t    get_cpu_type() != MESON_CPU_MAJOR_ID_TL1 &&\n"
+        "\t    vd_path == VD1_PATH &&\n"
+        "\t    (nac_vpp_dtm_enabled() || nac_vpp_sdr_lut3d_enabled() || nac_vpp_post_lut3d_needs_service()))\n"
+        "\t\tnac_vpp_on_vsync_frame(vf, source_format[vd_path],\n"
+        "\t\t\t\t       hdr_process_mode[vd_path],\n"
+        "\t\t\t\t       hdr10_plus_process_mode[vd_path],\n"
+        "\t\t\t\t       vpp_index);\n",
     )
     replace_once(
         amvecm / "amcsc.c",
@@ -108,9 +145,6 @@ def main() -> None:
     )
     replace_once(
         amvecm / "amcsc.c",
-        "\t} else if (vf_rpt &&\n"
-        "\t\t(is_video_layer_on(vd_path) ||\n"
-        "\t\tvideo_layer_wait_on(vd_path) ? 1 : video_layer_wait_on[vd_path])) {" if False else
         "\t} else if (vf_rpt &&\n"
         "\t\t(is_video_layer_on(vd_path) ||\n"
         "\t\tvideo_layer_wait_on[vd_path])) {\n"
@@ -213,16 +247,303 @@ def main() -> None:
         "\t\t}\n",
     )
 
-    # 5. vdin: LLDV VPP 10-bit YUV422 gate (leaving TV-LED, GPU 81³, and unmapped LLDV untouched)
+    # 4b. amdolby_vision/amdv_hw.c, video_sink/video_func.c, video_sink/vpp.c:
+    #     T7 "TV core" (VPU_DOLBY0, 0x3043) 12-bit tunnel unpacker for VPP TV-Led mapping
+    replace_once(
+        amdv / "amdv_hw.c",
+        "module_param(bypass_core1b_composer, uint, 0664);\n"
+        "MODULE_PARM_DESC(bypass_core1b_composer, \"\\n bypass_core1b_composer\\n\");\n",
+        "module_param(bypass_core1b_composer, uint, 0664);\n"
+        "MODULE_PARM_DESC(bypass_core1b_composer, \"\\n bypass_core1b_composer\\n\");\n\n"
+        "#define NAC_TUN_PROGRAM_VSYNCS 4\n"
+        "static u32 nac_tvcore_tun_state;\n"
+        "static u32 nac_tvcore_tun_size;\n\n"
+        "static void nac_tvcore_tunnel_off(void)\n"
+        "{\n"
+        "\tVSYNC_WR_DV_REG_BITS(VPP_VD1_DSC_CTRL, 1, 4, 1);\n"
+        "\tif (nac_tvcore_tun_state) {\n"
+        "\t\tVSYNC_WR_DV_REG(AMDV_TV_SWAP_CTRL0, 0);\n"
+        "\t\tVSYNC_WR_DV_REG_BITS(AMDV_TV_SWAP_CTRL7, 0xf, 4, 4);\n"
+        "\t\tVSYNC_WR_DV_REG(AMDV_TV_CLKGATE_CTRL, 0x55555455);\n"
+        "\t\tdv_mem_power_off(VPU_DOLBY0);\n"
+        "\t\tVSYNC_WR_DV_REG_BITS(AMDV_PATH_SWAP_CTRL1, 0, 0, 3);\n"
+        "\t\tVSYNC_WR_DV_REG_BITS(AMDV_PATH_SWAP_CTRL1, 0, 12, 3);\n"
+        "\t}\n"
+        "\tnac_tvcore_tun_state = 0;\n"
+        "\tnac_tvcore_tun_size = 0;\n"
+        "}\n\n"
+        "void nac_tvcore_tunnel_proc(struct vframe_s *vf, u32 hsize, u32 vsize)\n"
+        "{\n"
+        "\tstatic u32 left;\n"
+        "\tu32 size = (hsize << 16) | vsize;\n"
+        "\tbool want, first = false;\n\n"
+        "\tif (!is_aml_t7())\n"
+        "\t\treturn;\n"
+        "\twant = vf && (vf->type_ext & VIDTYPE_EXT_VP_TUNNEL) &&\n"
+        "\t       hsize && vsize && !dolby_vision_on;\n"
+        "\tif (nac_tvcore_tun_state && !want)\n"
+        "\t\tnac_tvcore_tunnel_off();\n"
+        "\tif (!want)\n"
+        "\t\treturn;\n"
+        "\tif (!nac_tvcore_tun_state || size != nac_tvcore_tun_size) {\n"
+        "\t\tleft = NAC_TUN_PROGRAM_VSYNCS;\n"
+        "\t\tif (!nac_tvcore_tun_state) {\n"
+        "\t\t\tfirst = true;\n"
+        "\t\t\tdv_mem_power_on(VPU_DOLBY0);\n"
+        "\t\t}\n"
+        "\t\tnac_tvcore_tun_state = 2;\n"
+        "\t\tnac_tvcore_tun_size = size;\n"
+        "\t}\n"
+        "\tif (!left)\n"
+        "\t\treturn;\n"
+        "\tleft--;\n"
+        "\tVSYNC_WR_DV_REG_BITS(AMDV_TV_SWAP_CTRL7, 0, 4, 9);\n"
+        "\tVSYNC_WR_DV_REG_BITS(AMDV_TV_SWAP_CTRL7, 0, 14, 4);\n"
+        "\tVSYNC_WR_DV_REG(AMDV_TV_CLKGATE_CTRL, 0x2800);\n"
+        "\tif (first) {\n"
+        "\t\tamdv_core_reset(AMDV_TVCORE);\n"
+        "\t\tVSYNC_WR_DV_REG(AMDV_TV_CLKGATE_CTRL, 0x2800);\n"
+        "\t}\n"
+        "\tVSYNC_WR_DV_REG(AMDV_TV_SWAP_CTRL0, 0x101);\n"
+        "\tVSYNC_WR_DV_REG(AMDV_TV_SWAP_CTRL1, ((hsize + 0x80) << 16) | (vsize + 0x40));\n"
+        "\tVSYNC_WR_DV_REG(AMDV_TV_SWAP_CTRL3, (hwidth << 16) | vwidth);\n"
+        "\tVSYNC_WR_DV_REG(AMDV_TV_SWAP_CTRL4, (hpotch << 16) | vpotch);\n"
+        "\tVSYNC_WR_DV_REG(AMDV_TV_SWAP_CTRL2, (hsize << 16) | vsize);\n"
+        "\tVSYNC_WR_DV_REG(AMDV_TV_SWAP_CTRL5, 0xb0b4001a);\n"
+        "\tVSYNC_WR_DV_REG(AMDV_TV_SWAP_CTRL6, 0x2 | (1u << 29));\n"
+        "\tVSYNC_WR_DV_REG_BITS(AMDV_TV_SWAP_CTRL7, 12, 0, 4);\n"
+        "\tVSYNC_WR_DV_REG(AMDV_TV_REG_START + 1, 0x3043);\n"
+        "\tVSYNC_WR_DV_REG_BITS(VPP_VD1_DSC_CTRL, 0, 4, 1);\n"
+        "\tVSYNC_WR_DV_REG_BITS(AMDV_PATH_SWAP_CTRL1, 1, 0, 3);\n"
+        "\tVSYNC_WR_DV_REG_BITS(AMDV_PATH_SWAP_CTRL2, 0, 6, 2);\n"
+        "\tVSYNC_WR_DV_REG_BITS(AMDV_PATH_SWAP_CTRL2, 3, 8, 2);\n"
+        "\tVSYNC_WR_DV_REG_BITS(AMDV_PATH_SWAP_CTRL2, 0, 20, 2);\n"
+        "\tVSYNC_WR_DV_REG_BITS(AMDV_PATH_SWAP_CTRL1, 1, 12, 3);\n"
+        "}\n"
+        "EXPORT_SYMBOL(nac_tvcore_tunnel_proc);\n",
+    )
+    replace_once(
+        videosink / "video_func.c",
+        "static void amdolby_vision_proc\n"
+        "\t(struct video_layer_s *layer_1,\n"
+        "\t struct vpp_frame_par_s *cur_frame_par_1,\n"
+        "\t struct video_layer_s *layer_2,\n"
+        "\t struct vpp_frame_par_s *cur_frame_par_2)\n"
+        "{\n",
+        "extern void nac_tvcore_tunnel_proc(struct vframe_s *vf, u32 hsize, u32 vsize);\n"
+        "static void amdolby_vision_proc\n"
+        "\t(struct video_layer_s *layer_1,\n"
+        "\t struct vpp_frame_par_s *cur_frame_par_1,\n"
+        "\t struct video_layer_s *layer_2,\n"
+        "\t struct vpp_frame_par_s *cur_frame_par_2)\n"
+        "{\n",
+    )
+    replace_once(
+        videosink / "video_func.c",
+        "\tu8 toggle_mode_2 = 0;\n"
+        "\tu8 toggle_mode = 0;\n\n"
+        "\tif (is_amdv_enable()) {\n",
+        "\tu8 toggle_mode_2 = 0;\n"
+        "\tu8 toggle_mode = 0;\n\n"
+        "\tif (layer_1 == &vd_layer[0]) {\n"
+        "\t\tstruct vframe_s *vp_vf = (layer_1->switch_vf && layer_1->vf_ext) ?\n"
+        "\t\t\tlayer_1->vf_ext : layer_1->dispbuf;\n"
+        "\t\tu32 vp_h = 0, vp_v = 0;\n\n"
+        "\t\tif (cur_frame_par_1) {\n"
+        "\t\t\tif (cur_frame_par_1->VPP_hd_start_lines_ < cur_frame_par_1->VPP_hd_end_lines_)\n"
+        "\t\t\t\tvp_h = (cur_frame_par_1->VPP_hd_end_lines_ -\n"
+        "\t\t\t\t\tcur_frame_par_1->VPP_hd_start_lines_ + 1) /\n"
+        "\t\t\t\t       (cur_frame_par_1->hscale_skip_count + 1);\n"
+        "\t\t\tif (cur_frame_par_1->VPP_vd_start_lines_ < cur_frame_par_1->VPP_vd_end_lines_)\n"
+        "\t\t\t\tvp_v = (cur_frame_par_1->VPP_vd_end_lines_ -\n"
+        "\t\t\t\t\tcur_frame_par_1->VPP_vd_start_lines_ + 1) /\n"
+        "\t\t\t\t       (cur_frame_par_1->vscale_skip_count + 1);\n"
+        "\t\t} else if (vp_vf) {\n"
+        "\t\t\tvp_h = (vp_vf->type & VIDTYPE_COMPRESS) ? vp_vf->compWidth : vp_vf->width;\n"
+        "\t\t\tvp_v = (vp_vf->type & VIDTYPE_COMPRESS) ? vp_vf->compHeight : vp_vf->height;\n"
+        "\t\t}\n"
+        "\t\tnac_tvcore_tunnel_proc(vp_vf, vp_h, vp_v);\n"
+        "\t}\n\n"
+        "\tif (is_amdv_enable()) {\n",
+    )
+    replace_once(
+        videosink / "vpp.c",
+        "\tif ((is_amdv_on() || force_check) &&\n"
+        "\t    par->VPP_line_in_length_ > 0) {\n",
+        "\tif ((is_amdv_on() || force_check ||\n"
+        "\t     (vf && (vf->type_ext & VIDTYPE_EXT_VP_TUNNEL))) &&\n"
+        "\t    par->VPP_line_in_length_ > 0) {\n",
+    )
+    replace_once(
+        videosink / "vpp.c",
+        "\t/* for 8k 4slice case, if scaler down too much, eg. 720x576*/\n",
+        "\tif ((vf->type_ext & VIDTYPE_EXT_VP_TUNNEL) &&\n"
+        "\t    next_frame_par->hscale_skip_count) {\n"
+        "\t\tnext_frame_par->hscale_skip_count = 0;\n"
+        "\t\tforce_dw = 1;\n"
+        "\t}\n\n"
+        "\t/* for 8k 4slice case, if scaler down too much, eg. 720x576*/\n",
+    )
+
+    # 5. vdin: LLDV VPP 10-bit YUV422 gate (untouched!) + TV-Led capture admission,
+    #    YUV444 RGB-order bus mapping, pre-TVP VDIN2 RPU capture, and VPP TV-Led VFM routing
+    replace_once(
+        vdin / "vdin_drv.h",
+        "static inline bool nac_ll422_signal(const struct vdin_dev_s *d)\n"
+        "{\n"
+        "    return d->dv.dv_flag && d->dv.low_latency && d->prop.dolby_vision &&\n"
+        "           d->prop.low_latency && d->prop.color_format == TVIN_YUV422 &&\n"
+        "           d->prop.fps >= 23 && d->prop.fps <= 30 && d->fmt_info_p &&\n"
+        "           d->fmt_info_p->scan_mode == TVIN_SCAN_MODE_PROGRESSIVE &&\n"
+        "           !READ_ONCE(d->secure_en) && !READ_ONCE(d->mem_protected) &&\n"
+        "           !READ_ONCE(d->prop.hdcp_sts);\n"
+        "}\n\n"
+        "static inline bool nac_ll422_carrier(const struct vdin_dev_s *d)\n"
+        "{\n"
+        "    return nac_ll422_signal(d) &&\n"
+        "           d->format_convert == VDIN_FORMAT_CONVERT_YUV_YUV444 &&\n"
+        "           d->source_bitdepth == VDIN_COLOR_DEEPS_8BIT;\n"
+        "}\n\n"
+        "static inline bool nac_ll422_frame(const struct vdin_dev_s *d, const struct vframe_s *vf)\n"
+        "{\n"
+        "    const struct vdin_nac_ext_pool *pool = READ_ONCE(d->nac_ext_pool);\n"
+        "    u32 expected_w = 0;\n"
+        "    bool ll422 = false;\n\n"
+        "    if (!pool || !nac_pool_geometry_info(pool->stride_bytes, pool->height,\n"
+        "                                         &expected_w, &ll422) || !ll422)\n"
+        "        return false;\n"
+        "    return nac_ll422_carrier(d) && d->canvas_w == pool->stride_bytes &&\n"
+        "           d->canvas_active_w == pool->stride_bytes && d->canvas_h == pool->height &&\n"
+        "           !d->double_wr && !d->afbce_mode && !vf->mem_sec &&\n"
+        "           !(vf->flag & VFRAME_FLAG_VIDEO_SECURE) && !(vf->type_ext & VIDTYPE_EXT_VDIN_HDCP) &&\n"
+        "           vf->source_type == VFRAME_SOURCE_TYPE_HDMI &&\n"
+        "           vf->type == (VIDTYPE_VIU_444 | VIDTYPE_VIU_FIELD | VIDTYPE_VIU_SINGLE_PLANE) &&\n"
+        "           vf->bitdepth == (BITDEPTH_Y8 | BITDEPTH_U8 | BITDEPTH_V8) &&\n"
+        "           vf->width == expected_w && vf->height == pool->height && vf->plane_num == 1 &&\n"
+        "           !vf->canvas0_config[0].block_mode &&\n"
+        "           vf->canvas0_config[0].width == pool->stride_bytes &&\n"
+        "           vf->canvas0_config[0].height == pool->height;\n"
+        "}\n",
+        "static inline bool nac_ll422_signal(const struct vdin_dev_s *d)\n"
+        "{\n"
+        "    bool is_ll422 = d->dv.low_latency && d->prop.low_latency &&\n"
+        "                    d->prop.color_format == TVIN_YUV422;\n"
+        "    bool is_tvled = !d->dv.low_latency && !d->prop.low_latency &&\n"
+        "                    (d->prop.color_format == TVIN_RGB444 ||\n"
+        "                     d->prop.color_format == TVIN_YUV444);\n"
+        "    return d->dv.dv_flag && d->prop.dolby_vision && (is_ll422 || is_tvled) &&\n"
+        "           d->prop.fps >= 23 && d->prop.fps <= 30 && d->fmt_info_p &&\n"
+        "           d->fmt_info_p->scan_mode == TVIN_SCAN_MODE_PROGRESSIVE &&\n"
+        "           !READ_ONCE(d->secure_en) && !READ_ONCE(d->mem_protected) &&\n"
+        "           !READ_ONCE(d->prop.hdcp_sts);\n"
+        "}\n\n"
+        "static inline bool nac_ll422_carrier(const struct vdin_dev_s *d)\n"
+        "{\n"
+        "    bool fmt_ok = (d->format_convert == VDIN_FORMAT_CONVERT_YUV_YUV444);\n"
+        "    if (!d->dv.low_latency && d->prop.color_format == TVIN_RGB444)\n"
+        "        fmt_ok = (d->format_convert == VDIN_FORMAT_CONVERT_RGB_RGB);\n"
+        "    return nac_ll422_signal(d) && fmt_ok &&\n"
+        "           d->source_bitdepth == VDIN_COLOR_DEEPS_8BIT;\n"
+        "}\n\n"
+        "static inline bool nac_ll422_frame(const struct vdin_dev_s *d, const struct vframe_s *vf)\n"
+        "{\n"
+        "    const struct vdin_nac_ext_pool *pool = READ_ONCE(d->nac_ext_pool);\n"
+        "    u32 expected_w = 0;\n"
+        "    u32 want_type = (VIDTYPE_VIU_444 | VIDTYPE_VIU_FIELD | VIDTYPE_VIU_SINGLE_PLANE);\n"
+        "    bool ll422 = false;\n\n"
+        "    if (!d->dv.low_latency && d->prop.color_format == TVIN_RGB444)\n"
+        "        want_type = (VIDTYPE_RGB_444 | VIDTYPE_VIU_FIELD | VIDTYPE_VIU_SINGLE_PLANE);\n"
+        "    if (!pool || !nac_pool_geometry_info(pool->stride_bytes, pool->height,\n"
+        "                                         &expected_w, &ll422) || !ll422)\n"
+        "        return false;\n"
+        "    return nac_ll422_carrier(d) && d->canvas_w == pool->stride_bytes &&\n"
+        "           d->canvas_active_w == pool->stride_bytes && d->canvas_h == pool->height &&\n"
+        "           !d->double_wr && !d->afbce_mode && !vf->mem_sec &&\n"
+        "           !(vf->flag & VFRAME_FLAG_VIDEO_SECURE) && !(vf->type_ext & VIDTYPE_EXT_VDIN_HDCP) &&\n"
+        "           vf->source_type == VFRAME_SOURCE_TYPE_HDMI &&\n"
+        "           vf->type == want_type &&\n"
+        "           vf->bitdepth == (BITDEPTH_Y8 | BITDEPTH_U8 | BITDEPTH_V8) &&\n"
+        "           vf->width == expected_w && vf->height == pool->height && vf->plane_num == 1 &&\n"
+        "           !vf->canvas0_config[0].block_mode &&\n"
+        "           vf->canvas0_config[0].width == pool->stride_bytes &&\n"
+        "           vf->canvas0_config[0].height == pool->height;\n"
+        "}\n",
+    )
     replace_once(
         vdin / "vdin_ctl.c",
         "bool vdin_is_dolby_signal_in(struct vdin_dev_s *devp)\n{\n",
         "extern bool nac_vpp_lldv_dtm_enabled(void);\n"
+        "extern bool nac_vpp_tvled_dtm_enabled(void);\n"
+        "extern void nac_vpp_record_hw_rpu(const u8 *data, u32 size, bool crc_ok, u32 width, u32 height);\n"
         "bool vdin_is_dolby_signal_in(struct vdin_dev_s *devp)\n{\n"
         "\tif (devp && devp->index == 0 && !devp->nac_ext_pool &&\n"
         "\t    devp->dv.dv_flag && devp->dv.low_latency &&\n"
         "\t    nac_vpp_lldv_dtm_enabled())\n"
         "\t\treturn false;\n",
+    )
+    replace_once(
+        vdin / "vdin_ctl.c",
+        "\tif (vdin_dv_is_need_tunnel(devp)) {\n"
+        "\t\tvdin_data_bus_0 = VDIN_MAP_BPB;\n"
+        "\t\tvdin_data_bus_1 = VDIN_MAP_Y_G;\n"
+        "\t\tvdin_data_bus_2 = VDIN_MAP_RCR;\n"
+        "\t}\n",
+        "\tif (vdin_dv_is_need_tunnel(devp)) {\n"
+        "\t\tvdin_data_bus_0 = VDIN_MAP_BPB;\n"
+        "\t\tvdin_data_bus_1 = VDIN_MAP_Y_G;\n"
+        "\t\tvdin_data_bus_2 = VDIN_MAP_RCR;\n"
+        "\t}\n"
+        "\t{\n"
+        "\t\textern bool nac_vdin0_tvled_vpp_active(void);\n"
+        "\t\tif (devp->dtdata && devp->dtdata->hw_ver == VDIN_HW_T7 &&\n"
+        "\t\t    devp->index == 0 && IS_HDMI_SRC(devp->parm.port) &&\n"
+        "\t\t    devp->dv.dv_flag && !devp->dv.low_latency &&\n"
+        "\t\t    devp->prop.color_format == TVIN_YUV444 &&\n"
+        "\t\t    (devp->nac_ext_pool || nac_vdin0_tvled_vpp_active())) {\n"
+        "\t\t\tvdin_data_bus_0 = VDIN_MAP_RCR;\n"
+        "\t\t\tvdin_data_bus_1 = VDIN_MAP_Y_G;\n"
+        "\t\t\tvdin_data_bus_2 = VDIN_MAP_BPB;\n"
+        "\t\t}\n"
+        "\t}\n",
+    )
+    replace_once(
+        vdin / "vdin_ctl.c",
+        "\t\t\tdevp->dv.dv_crc_check = false;\n"
+        "\t\t\treturn;\n"
+        "\t\t}\n"
+        "\t\tcrc = p[31];/*first pkt chk sum*/\n",
+        "\t\t\tdevp->dv.dv_crc_check = false;\n"
+        "\t\t\tif (devp->index == 0)\n"
+        "\t\t\t\tnac_vpp_record_hw_rpu(NULL, 0, false, devp->h_active, devp->v_active);\n"
+        "\t\t\treturn;\n"
+        "\t\t}\n"
+        "\t\tcrc = p[31];/*first pkt chk sum*/\n",
+    )
+    replace_once(
+        vdin / "vdin_ctl.c",
+        "\t\t/* print meta data packet body */\n"
+        "\t\tif (((cnt % dv_dbg_log_du) == 0) && (dv_dbg_log & DV_DEBUG_OK_META_DATA))\n"
+        "\t\t\tvdin_dv_pr_meta_data(c, meta_size, index);\n"
+        "\t}\n",
+        "\t\t/* print meta data packet body */\n"
+        "\t\tif (((cnt % dv_dbg_log_du) == 0) && (dv_dbg_log & DV_DEBUG_OK_META_DATA))\n"
+        "\t\t\tvdin_dv_pr_meta_data(c, meta_size, index);\n"
+        "\t}\n"
+        "\tif (devp->index == 0) {\n"
+        "\t\tnac_vpp_record_hw_rpu((const u8 *)devp->vfp->dv_buf[index],\n"
+        "\t\t\t\t      devp->dv.dv_crc_check ? devp->vfp->dv_buf_size[index] : 0,\n"
+        "\t\t\t\t      devp->dv.dv_crc_check, devp->h_active, devp->v_active);\n"
+        "\t}\n",
+    )
+    replace_once(
+        vdin / "vdin_ctl.c",
+        "\t\tif (vdin_is_convert_to_444(devp->format_convert) &&\n"
+        "\t\t    vdin_is_4k(devp)) {\n",
+        "\t\tif (vdin_is_dolby_signal_in(devp) &&\n"
+        "\t\t    vdin_is_convert_to_444(devp->format_convert)) {\n"
+        "\t\t\tbit_dep = VDIN_COLOR_DEEPS_8BIT;\n"
+        "\t\t} else if (vdin_is_convert_to_444(devp->format_convert) &&\n"
+        "\t\t    vdin_is_4k(devp)) {\n",
     )
     replace_once(
         vdin / "vdin_hdr.c",
@@ -241,6 +562,7 @@ def main() -> None:
         "\tstruct vframe_master_display_colour_s *vf_dp =\n"
         "\t\t&vf->prop.master_display_colour;\n"
         "\tu32 val = 0;\n",
+        "extern bool nac_vdin0_tvled_vpp_active(void);\n"
         "void vdin_set_drm_data(struct vdin_dev_s *devp,\n"
         "\t\t       struct vframe_s *vf)\n{\n"
         "\tstruct vframe_master_display_colour_s *vf_dp =\n"
@@ -253,10 +575,22 @@ def main() -> None:
         "\t\tvf_dp->present_flag = false;\n"
         "\t\tvf->signal_type = (1U << 29) | (9U << 16) | (16U << 8) | 9U;\n"
         "\t\treturn;\n"
-        "\t}\n",
+        "\t}\n"
+        "\tif (devp && devp->index == 0 && !devp->nac_ext_pool &&\n"
+        "\t    devp->dv.dv_flag && !devp->dv.low_latency &&\n"
+        "\t    nac_vdin0_tvled_vpp_active()) {\n"
+        "\t\tvf->type_ext |= VIDTYPE_EXT_VP_TUNNEL;\n"
+        "\t\tvf->dv_input = 0;\n"
+        "\t\tvf->vsif.size = 0;\n"
+        "\t\tvf_dp->present_flag = false;\n"
+        "\t\tvf->signal_type = (1U << 29) | (9U << 16) | (16U << 8) | 9U;\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tvf->signal_type &= ~(1U << 31);\n",
     )
 
-    # 6. vdin_canvas.c & vdin_drv.c: OP-TEE buffer protection for hardware VFM vdin0 sessions + Genlock VSYNC hook
+    # 6. vdin_canvas.c & vdin_drv.c: OP-TEE buffer protection for hardware VFM vdin0 sessions,
+    #    Genlock VSYNC hook, Patch 0024 stale dv_buf clear, and symmetric VPP TV-Led VFM routing
     replace_once(
         vdin / "vdin_canvas.c",
         "#if IS_ENABLED(CONFIG_AMLOGIC_TEE)\n"
@@ -281,6 +615,180 @@ def main() -> None:
     )
     replace_once(
         vdin / "vdin_drv.c",
+        "#define VDIN_DV_NAME\t\t\"dv_vdin\"\n",
+        "#define VDIN_DV_NAME\t\t\"dv_vdin\"\n"
+        "extern bool nac_vpp_tvled_dtm_enabled(void);\n"
+        "extern void nac_vpp_reset_hw_rpu(void);\n"
+        "static bool nac_vdin0_tvled_normal_prov;\n"
+        "bool nac_vdin0_tvled_vpp_active(void)\n"
+        "{\n"
+        "\treturn nac_vdin0_tvled_normal_prov;\n"
+        "}\n"
+        "EXPORT_SYMBOL(nac_vdin0_tvled_vpp_active);\n",
+    )
+    replace_once(
+        vdin / "vdin_drv.c",
+        "\t\t/* config dolby vision */\n"
+        "\t\tvdin_dolby_config(devp);\n"
+        "\t\t#ifndef VDIN_BRINGUP_NO_VF\n"
+        "\t\tif (devp->work_mode == VDIN_WORK_MD_NORMAL) {\n"
+        "\t\t\tvf_reg_provider(&devp->dv.dv_vf_provider);\n"
+        "\t\t\tpr_info(\"vdin%d provider: dv reg\\n\", devp->index);\n"
+        "\t\t\t\tvf_notify_receiver(VDIN_DV_NAME,\n"
+        "\t\t\t\tVFRAME_EVENT_PROVIDER_START, NULL);\n"
+        "\t\t}\n"
+        "\t\t#endif\n",
+        "\t\t/* config dolby vision (keeps VDIN2 pre-TVP RPU capture active) */\n"
+        "\t\tvdin_dolby_config(devp);\n"
+        "\t\tif (devp->index == 0)\n"
+        "\t\t\tnac_vdin0_tvled_normal_prov = (!devp->nac_ext_pool &&\n"
+        "\t\t\t\t!devp->dv.low_latency && nac_vpp_tvled_dtm_enabled());\n"
+        "\t\t#ifndef VDIN_BRINGUP_NO_VF\n"
+        "\t\tif (devp->work_mode == VDIN_WORK_MD_NORMAL) {\n"
+        "\t\t\tif (devp->index == 0 && nac_vdin0_tvled_normal_prov) {\n"
+        "\t\t\t\tvf_reg_provider(&devp->vf_provider);\n"
+        "\t\t\t\tpr_info(\"vdin%d provider: tvled-vpp reg\\n\", devp->index);\n"
+        "\t\t\t\tvf_notify_receiver(devp->name,\n"
+        "\t\t\t\t\t\t   VFRAME_EVENT_PROVIDER_START, NULL);\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tvf_reg_provider(&devp->dv.dv_vf_provider);\n"
+        "\t\t\t\tpr_info(\"vdin%d provider: dv reg\\n\", devp->index);\n"
+        "\t\t\t\tvf_notify_receiver(VDIN_DV_NAME,\n"
+        "\t\t\t\t\t\t   VFRAME_EVENT_PROVIDER_START, NULL);\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\t#endif\n",
+    )
+    replace_once(
+        vdin / "vdin_drv.c",
+        "\t} else {\n"
+        "\t\t/*disable dv mdata write*/\n"
+        "\t\tvdin_dolby_mdata_write_en(devp->addr_offset, 0);\n",
+        "\t} else {\n"
+        "\t\tif (devp->index == 0)\n"
+        "\t\t\tnac_vdin0_tvled_normal_prov = false;\n"
+        "\t\t/*disable dv mdata write*/\n"
+        "\t\tvdin_dolby_mdata_write_en(devp->addr_offset, 0);\n",
+    )
+    replace_once(
+        vdin / "vdin_drv.c",
+        "\t\tif (devp->dv.dv_config && devp->index == devp->dv.dv_path_idx &&\n"
+        "\t\t    !devp->dv_is_not_std) {\n"
+        "\t\t\tdevp->dv.dv_config = 0;\n"
+        "\t\t\tif (nac_pool_is_ll422(devp->nac_ext_pool))\n"
+        "\t\t\t\tvdin_arc_stop_provider(devp, &devp->dv.dv_vf_provider);\n"
+        "\t\t\telse\n"
+        "\t\t\t\tvdin_nac_provider_unreg(devp, &devp->dv.dv_vf_provider);\n"
+        "\t\t\tpr_info(\"vdin%d provider: dv unreg\\n\", devp->index);\n",
+        "\t\tif (devp->dv.dv_config && devp->index == devp->dv.dv_path_idx &&\n"
+        "\t\t    !devp->dv_is_not_std) {\n"
+        "\t\t\tdevp->dv.dv_config = 0;\n"
+        "\t\t\tif (devp->index == 0 && nac_vdin0_tvled_normal_prov) {\n"
+        "\t\t\t\tnac_vdin0_tvled_normal_prov = false;\n"
+        "\t\t\t\tvdin_arc_stop_provider(devp, &devp->vf_provider);\n"
+        "\t\t\t\tpr_info(\"vdin%d provider: tvled-vpp unreg\\n\", devp->index);\n"
+        "\t\t\t} else if (nac_pool_is_ll422(devp->nac_ext_pool)) {\n"
+        "\t\t\t\tvdin_arc_stop_provider(devp, &devp->dv.dv_vf_provider);\n"
+        "\t\t\t\tpr_info(\"vdin%d provider: dv unreg\\n\", devp->index);\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tvdin_nac_provider_unreg(devp, &devp->dv.dv_vf_provider);\n"
+        "\t\t\t\tpr_info(\"vdin%d provider: dv unreg\\n\", devp->index);\n"
+        "\t\t\t}\n",
+    )
+    replace_once(
+        vdin / "vdin_drv.c",
+        "\t\t\tif (vdin_is_dolby_signal_in(devp) &&\n"
+        "\t\t\t    devp->dv.dv_config)\n"
+        "\t\t\t\tvf_notify_receiver(VDIN_DV_NAME,\n"
+        "\t\t\t\t\t\t   VFRAME_EVENT_PROVIDER_VFRAME_READY,\n"
+        "\t\t\t\t\t\t   NULL);\n",
+        "\t\t\tif (vdin_is_dolby_signal_in(devp) &&\n"
+        "\t\t\t    devp->dv.dv_config &&\n"
+        "\t\t\t    !(devp->index == 0 && nac_vdin0_tvled_normal_prov))\n"
+        "\t\t\t\tvf_notify_receiver(VDIN_DV_NAME,\n"
+        "\t\t\t\t\t\t   VFRAME_EVENT_PROVIDER_VFRAME_READY,\n"
+        "\t\t\t\t\t\t   NULL);\n",
+        expected=2,
+    )
+    replace_once(
+        vdin / "vdin_drv.c",
+        "\t\tif (vdin_is_dolby_signal_in(devp) && devp->dv.dv_config)\n"
+        "\t\t\tvdin2nr =\n"
+        "\t\t\t\tvf_notify_receiver(VDIN_DV_NAME,\n"
+        "\t\t\t\t\t\t   VFRAME_EVENT_PROVIDER_QUREY_VDIN2NR,\n"
+        "\t\t\t\t\t\t   NULL);\n",
+        "\t\tif (vdin_is_dolby_signal_in(devp) && devp->dv.dv_config &&\n"
+        "\t\t    !(devp->index == 0 && nac_vdin0_tvled_normal_prov))\n"
+        "\t\t\tvdin2nr =\n"
+        "\t\t\t\tvf_notify_receiver(VDIN_DV_NAME,\n"
+        "\t\t\t\t\t\t   VFRAME_EVENT_PROVIDER_QUREY_VDIN2NR,\n"
+        "\t\t\t\t\t\t   NULL);\n",
+    )
+    replace_once(
+        vdin / "vdin_drv.c",
+        "\tif (devp->mem_type == VDIN_MEM_TYPE_SCT)\n"
+        "\t\tvfe->vf.type_ext = VIDTYPE_EXT_VDIN_SCATTER;\n"
+        "\telse\n"
+        "\t\tvfe->vf.type_ext &= ~VIDTYPE_EXT_VDIN_SCATTER;\n",
+        "\tif (devp->mem_type == VDIN_MEM_TYPE_SCT)\n"
+        "\t\tvfe->vf.type_ext = VIDTYPE_EXT_VDIN_SCATTER;\n"
+        "\telse\n"
+        "\t\tvfe->vf.type_ext &= ~(VIDTYPE_EXT_VDIN_SCATTER | VIDTYPE_EXT_VP_TUNNEL);\n",
+    )
+    replace_once(
+        vdin / "vdin_drv.c",
+        "static void vdin_set_vfe_info(struct vdin_dev_s *devp, struct vf_entry *vfe)\n",
+        "static void vp_dv_buf_none(struct vdin_dev_s *devp, unsigned int index)\n"
+        "{\n"
+        "\tunsigned long flags;\n\n"
+        "\tindex &= 0xff;\n"
+        "\tif (index >= VDIN_CANVAS_MAX_CNT)\n"
+        "\t\treturn;\n"
+        "\tspin_lock_irqsave(&devp->vfp->dv_lock, flags);\n"
+        "\tdevp->vfp->dv_buf[index] = NULL;\n"
+        "\tdevp->vfp->dv_buf_size[index] = 0;\n"
+        "\tspin_unlock_irqrestore(&devp->vfp->dv_lock, flags);\n"
+        "}\n\n"
+        "static void vdin_set_vfe_info(struct vdin_dev_s *devp, struct vf_entry *vfe)\n",
+    )
+    replace_once(
+        vdin / "vdin_drv.c",
+        "\t\t} else if (vdin_dv_is_visf_data(devp)) {\n"
+        "\t\t\tvdin_dolby_buffer_update(devp,\n"
+        "\t\t\t\t\t\t devp->last_wr_vfe->vf.index);\n"
+        "\t\t\tvdin_dolby_addr_update(devp,\n"
+        "\t\t\t\t\t       devp->curr_wr_vfe->vf.index);\n"
+        "\t\t} else {\n"
+        "\t\t\tdevp->dv.dv_crc_check = true;\n"
+        "\t\t}\n",
+        "\t\t} else if (vdin_dv_is_visf_data(devp)) {\n"
+        "\t\t\tvdin_dolby_buffer_update(devp,\n"
+        "\t\t\t\t\t\t devp->last_wr_vfe->vf.index);\n"
+        "\t\t\tvdin_dolby_addr_update(devp,\n"
+        "\t\t\t\t\t       devp->curr_wr_vfe->vf.index);\n"
+        "\t\t} else {\n"
+        "\t\t\tdevp->dv.dv_crc_check = true;\n"
+        "\t\t\tvp_dv_buf_none(devp, devp->last_wr_vfe->vf.index);\n"
+        "\t\t}\n",
+    )
+    replace_once(
+        vdin / "vdin_drv.c",
+        "\t\t} else if (vdin_dv_is_visf_data(devp)) {\n"
+        "\t\t\tvdin_dolby_buffer_update(devp, curr_wr_vfe->vf.index);\n"
+        "\t\t\tvdin_dolby_addr_update(devp, next_wr_vfe->vf.index);\n"
+        "\t\t} else {\n"
+        "\t\t\tdevp->dv.dv_crc_check = true;\n"
+        "\t\t}\n",
+        "\t\t} else if (vdin_dv_is_visf_data(devp)) {\n"
+        "\t\t\tvdin_dolby_buffer_update(devp, curr_wr_vfe->vf.index);\n"
+        "\t\t\tvdin_dolby_addr_update(devp, next_wr_vfe->vf.index);\n"
+        "\t\t} else {\n"
+        "\t\t\tdevp->dv.dv_crc_check = true;\n"
+        "\t\t\tvp_dv_buf_none(devp, curr_wr_vfe->vf.index);\n"
+        "\t\t}\n",
+    )
+    replace_once(
+        vdin / "vdin_drv.c",
         "\tisr_log(devp->vfp);\n\tdevp->irq_cnt++;\n",
         "\t{ extern void nac_vpp_on_vdin0_vsync(void); "
         "if (devp->index == 0 && !devp->nac_ext_pool) nac_vpp_on_vdin0_vsync(); }\n"
@@ -290,6 +798,9 @@ def main() -> None:
         vdin / "vdin_drv.c",
         "\tvdin_dolby_addr_release(devp, devp->vfp->size);\n",
         "\tvdin_dolby_addr_release(devp, devp->vfp->size);\n"
+        "\tif (devp->index == 0) {\n"
+        "\t\tnac_vpp_reset_hw_rpu();\n"
+        "\t}\n"
         "\tif (IS_HDMI_SRC(devp->parm.port) && devp->frontend &&\n"
         "\t    devp->frontend->sm_ops && devp->frontend->sm_ops->hdmi_dv_config)\n"
         "\t\tdevp->frontend->sm_ops->hdmi_dv_config(false, devp->frontend,\n"
@@ -622,6 +1133,7 @@ def main() -> None:
         "\tu8 data8;\n\n"
         "\tif (rx_info.chip_id != CHIP_ID_T7)\n"
         "\t\treturn;\n"
+        "\t{ extern void nac_rx_vsi_clear(u8 port); nac_rx_vsi_clear(port); }\n"
         "\tnac_rpt_last_seq_m = -1;\n"
         "\tnac_rpt_pending_ms = 1000;\n"
         "\tnac_prev_hdcp_ver = HDCP_VER_NONE;\n"
@@ -772,6 +1284,200 @@ def main() -> None:
         "\tdevice_remove_file(hdevp->dev, &dev_attr_nac_phy_bw4_eq);\n",
         "\tdevice_remove_file(hdevp->dev, &dev_attr_nac_hdcp_diag);\n"
         "\tdevice_remove_file(hdevp->dev, &dev_attr_nac_phy_bw4_eq);\n",
+    )
+
+    # 9. hdmirx T7 EMP ISR static latch + ARM64 DMA_FROM_DEVICE cache invalidation +
+    #    HDR10+/DV VSIF 6-VSYNC TTL expiry latch
+    replace_once(
+        hdmirx / "hdmi_rx_hw.c",
+        "\t\tdma_sync_single_for_cpu(hdmirx_dev, (p_addr + i * PAGE_SIZE),\n"
+        "\t\t\t\t\tPAGE_SIZE, DMA_TO_DEVICE);\n",
+        "\t\tif (emp_buf_p->p_addr_a)\n"
+        "\t\t\tdma_sync_single_for_cpu(hdmirx_dev, emp_buf_p->p_addr_a,\n"
+        "\t\t\t\t\t\tEMP_BUFFER_SIZE, DMA_FROM_DEVICE);\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_pktinfo.c",
+        "\trx[i].emp_cuva_info.flag = false;\n"
+        "\trx_pkt_clr_attach_drm(port);\n",
+        "\trx[i].emp_cuva_info.flag = false;\n"
+        "\t{ extern void nac_rx_vsi_clear(u8 p); nac_rx_vsi_clear(i); }\n"
+        "\trx_pkt_clr_attach_drm(port);\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_pktinfo.c",
+        "\t\t\t\t//dv vsif\n"
+        "\t\t\t\trx[port].vs_info_details.dolby_vision_flag = DV_VSIF;\n"
+        "\t\t\t\ti++;\n",
+        "\t\t\t\t//dv vsif\n"
+        "\t\t\t\trx[port].vs_info_details.dolby_vision_flag = DV_VSIF;\n"
+        "\t\t\t\t{ extern void nac_rx_vsi_refresh(u8 p, bool hdr10p, bool dv); nac_rx_vsi_refresh(port, false, true); }\n"
+        "\t\t\t\ti++;\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_pktinfo.c",
+        "\t\t\t\trx[port].vs_info_details.vsi_state |= E_VSI_DV15;\n"
+        "\t\t\t\trx[port].vs_info_details.dolby_vision_flag = DV_VSIF;\n",
+        "\t\t\t\trx[port].vs_info_details.vsi_state |= E_VSI_DV15;\n"
+        "\t\t\t\trx[port].vs_info_details.dolby_vision_flag = DV_VSIF;\n"
+        "\t\t\t\t{ extern void nac_rx_vsi_refresh(u8 p, bool hdr10p, bool dv); nac_rx_vsi_refresh(port, false, true); }\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_pktinfo.c",
+        "\t\t\trx[port].vs_info_details.vsi_state |= E_VSI_HDR10PLUS;\n"
+        "\t\t\trx[port].vs_info_details.hdr10plus = true;\n"
+        "\t\t} else if (pkt->ieee == IEEE_CUVAHDR) {\n",
+        "\t\t\trx[port].vs_info_details.vsi_state |= E_VSI_HDR10PLUS;\n"
+        "\t\t\trx[port].vs_info_details.hdr10plus = true;\n"
+        "\t\t\t{ extern void nac_rx_vsi_refresh(u8 p, bool hdr10p, bool dv); nac_rx_vsi_refresh(port, true, false); }\n"
+        "\t\t} else if (pkt->ieee == IEEE_CUVAHDR) {\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_pktinfo.c",
+        "\t\t\t\t\trx[port].vs_info_details.dolby_vision_flag = DV_VSIF;\n"
+        "\t\t\t\t\trx[port].vs_info_details.vsi_state |= E_VSI_DV10;\n",
+        "\t\t\t\t\trx[port].vs_info_details.dolby_vision_flag = DV_VSIF;\n"
+        "\t\t\t\t\trx[port].vs_info_details.vsi_state |= E_VSI_DV10;\n"
+        "\t\t\t\t\t{ extern void nac_rx_vsi_refresh(u8 p, bool hdr10p, bool dv); nac_rx_vsi_refresh(port, false, true); }\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_pktinfo.c",
+        "\t\trx[port].vs_info_details.dolby_vision_flag = DV_EMP;\n"
+        "\t\trx[port].vs_info_details.vsi_state |= E_VSI_DV15;\n",
+        "\t\trx[port].vs_info_details.dolby_vision_flag = DV_EMP;\n"
+        "\t\trx[port].vs_info_details.vsi_state |= E_VSI_DV15;\n"
+        "\t\t{ extern void nac_rx_vsi_refresh(u8 p, bool hdr10p, bool dv); nac_rx_vsi_refresh(port, false, true); }\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_pktinfo.c",
+        "void rx_get_em_info(u8 port)\n",
+        "#include <linux/spinlock.h>\n"
+        "static DEFINE_SPINLOCK(nac_rx_vsi_lock);\n"
+        "static struct {\n"
+        "\tu8 vsi_hdr10p_ttl;\n"
+        "\tu8 vsi_hdr10p_ref;\n"
+        "\tu8 vsi_dv_ttl;\n"
+        "\tu8 vsi_dv_ref;\n"
+        "} nac_rx_vsi_latch[4];\n\n"
+        "void nac_rx_vsi_refresh(u8 port, bool hdr10p, bool dv)\n"
+        "{\n"
+        "\tunsigned long flags;\n\n"
+        "\tif (port >= 4)\n"
+        "\t\treturn;\n"
+        "\tspin_lock_irqsave(&nac_rx_vsi_lock, flags);\n"
+        "\tif (hdr10p) {\n"
+        "\t\tnac_rx_vsi_latch[port].vsi_hdr10p_ttl = 6;\n"
+        "\t\tnac_rx_vsi_latch[port].vsi_hdr10p_ref = 1;\n"
+        "\t}\n"
+        "\tif (dv) {\n"
+        "\t\tnac_rx_vsi_latch[port].vsi_dv_ttl = 6;\n"
+        "\t\tnac_rx_vsi_latch[port].vsi_dv_ref = 1;\n"
+        "\t}\n"
+        "\tspin_unlock_irqrestore(&nac_rx_vsi_lock, flags);\n"
+        "}\n"
+        "EXPORT_SYMBOL(nac_rx_vsi_refresh);\n\n"
+        "void nac_rx_vsi_clear(u8 port)\n"
+        "{\n"
+        "\tunsigned long flags;\n\n"
+        "\tif (port >= 4)\n"
+        "\t\treturn;\n"
+        "\tspin_lock_irqsave(&nac_rx_vsi_lock, flags);\n"
+        "\tnac_rx_vsi_latch[port].vsi_hdr10p_ttl = 0;\n"
+        "\tnac_rx_vsi_latch[port].vsi_hdr10p_ref = 0;\n"
+        "\tnac_rx_vsi_latch[port].vsi_dv_ttl = 0;\n"
+        "\tnac_rx_vsi_latch[port].vsi_dv_ref = 0;\n"
+        "\tspin_unlock_irqrestore(&nac_rx_vsi_lock, flags);\n"
+        "}\n"
+        "EXPORT_SYMBOL(nac_rx_vsi_clear);\n\n"
+        "void nac_rx_vsi_on_vsync(u8 port)\n"
+        "{\n"
+        "\tunsigned long flags;\n"
+        "\tbool clr_hdr10p_vsi = false, clr_dv_vsi = false;\n\n"
+        "\tif (port >= 4)\n"
+        "\t\treturn;\n"
+        "\tspin_lock_irqsave(&nac_rx_vsi_lock, flags);\n"
+        "\tif (nac_rx_vsi_latch[port].vsi_hdr10p_ref) {\n"
+        "\t\tnac_rx_vsi_latch[port].vsi_hdr10p_ref = 0;\n"
+        "\t} else if (nac_rx_vsi_latch[port].vsi_hdr10p_ttl > 0) {\n"
+        "\t\tnac_rx_vsi_latch[port].vsi_hdr10p_ttl--;\n"
+        "\t\tif (nac_rx_vsi_latch[port].vsi_hdr10p_ttl == 0)\n"
+        "\t\t\tclr_hdr10p_vsi = true;\n"
+        "\t}\n"
+        "\tif (nac_rx_vsi_latch[port].vsi_dv_ref) {\n"
+        "\t\tnac_rx_vsi_latch[port].vsi_dv_ref = 0;\n"
+        "\t} else if (nac_rx_vsi_latch[port].vsi_dv_ttl > 0) {\n"
+        "\t\tnac_rx_vsi_latch[port].vsi_dv_ttl--;\n"
+        "\t\tif (nac_rx_vsi_latch[port].vsi_dv_ttl == 0)\n"
+        "\t\t\tclr_dv_vsi = true;\n"
+        "\t}\n"
+        "\tspin_unlock_irqrestore(&nac_rx_vsi_lock, flags);\n"
+        "\tif (clr_hdr10p_vsi) {\n"
+        "\t\trx[port].vs_info_details.hdr10plus = false;\n"
+        "\t\trx[port].vs_info_details.vsi_state &= ~E_VSI_HDR10PLUS;\n"
+        "\t}\n"
+        "\tif (clr_dv_vsi) {\n"
+        "\t\trx[port].vs_info_details.dolby_vision_flag = DV_NULL;\n"
+        "\t\trx[port].vs_info_details.low_latency = false;\n"
+        "\t\trx[port].vs_info_details.dv_allm = false;\n"
+        "\t\trx[port].vs_info_details.vsi_state &= ~(E_VSI_DV15 | E_VSI_DV10);\n"
+        "\t}\n"
+        "}\n"
+        "EXPORT_SYMBOL(nac_rx_vsi_on_vsync);\n\n"
+        "void rx_get_em_info(u8 port)\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_pktinfo.c",
+        "\tfor (i = 0; i < rx[port].emp_dsf_cnt; i++) {\n"
+        "\t\tpkt = (struct emp_pkt_st *)rx[port].emp_dsf_info[i].pkt_addr;\n",
+        "\tfor (i = 0; i < rx[port].emp_dsf_cnt; i++) {\n"
+        "\t\temp_type = -1;\n"
+        "\t\tpkt = (struct emp_pkt_st *)rx[port].emp_dsf_info[i].pkt_addr;\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_wrapper.c",
+        "\tu8 emp_rcvd;\n"
+        "\tu8 tmp = 0;\n"
+        "\tbool need_check;\n",
+        "\tstatic bool emp_rcvd[4];\n"
+        "\tu8 tmp = 0;\n"
+        "\tbool need_check = false;\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_wrapper.c",
+        "\t\t\tif (rx[port].state >= FSM_SIG_STABLE) {\n"
+        "\t\t\t\temp_rcvd = true;\n"
+        "\t\t\t\t//rx_emp_field_done_irq(port);\n"
+        "\t\t\t\t//rx_pkt_handler(PKT_BUFF_SET_EMP, port);\n"
+        "\t\t\t}\n",
+        "\t\t\tif (rx[port].state >= FSM_SIG_STABLE) {\n"
+        "\t\t\t\temp_rcvd[port & 3] = true;\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\temp_rcvd[port & 3] = false;\n"
+        "\t\t\t}\n",
+    )
+    replace_once(
+        hdmirx / "hdmi_rx_wrapper.c",
+        "\t\t\t\tif (emp_rcvd) {\n"
+        "\t\t\t\t\trx_emp_field_done_irq(port);\n"
+        "\t\t\t\t\trx_pkt_handler(PKT_BUFF_SET_EMP, port);\n"
+        "\t\t\t\t\trx_update_sig_info(port);\n"
+        "\t\t\t\t\temp_rcvd = false;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\ttvin_update_vdin_prop();\n",
+        "\t\t\t\tif (emp_rcvd[port & 3]) {\n"
+        "\t\t\t\t\tu32 emp_cnt;\n\n"
+        "\t\t\t\t\trx_emp_field_done_irq(port);\n"
+        "\t\t\t\t\temp_cnt = rx[port].emp_vid_idx ?\n"
+        "\t\t\t\t\t\trx_info.emp_buff_b.emp_pkt_cnt :\n"
+        "\t\t\t\t\t\trx_info.emp_buff_a.emp_pkt_cnt;\n"
+        "\t\t\t\t\tif (emp_cnt > 0) {\n"
+        "\t\t\t\t\t\trx_pkt_handler(PKT_BUFF_SET_EMP, port);\n"
+        "\t\t\t\t\t\trx_update_sig_info(port);\n"
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t\temp_rcvd[port & 3] = false;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\t{ extern void nac_rx_vsi_on_vsync(u8 p); nac_rx_vsi_on_vsync(port); }\n"
+        "\t\t\t\ttvin_update_vdin_prop();\n",
     )
 
 

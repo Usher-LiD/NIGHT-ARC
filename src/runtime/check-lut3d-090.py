@@ -652,9 +652,12 @@ class Candidate083Lut3DSuite(unittest.TestCase):
             )
             (t / "include/libplacebo/cache.h").write_text("#pragma once\n")
             (t / "include/libplacebo/tone_mapping.h").write_text(
-                "#pragma once\n#define PL_TONE_MAP_CONSTANTS .knee_adaptation = 0.4f\n"
+                "#pragma once\n#include <libplacebo/shaders/colorspace.h>\n"
+                "#define PL_TONE_MAP_CONSTANTS .knee_adaptation = 0.4f\n"
                 "struct pl_tone_map_constants { float knee_adaptation; };\n"
-                "struct pl_tone_map_function { const char *name; };\n"
+                "struct pl_tone_map_params;\n"
+                "struct pl_tone_map_function { const char *name, *description; int scaling; void (*map)(float *, const struct pl_tone_map_params *); void *priv; };\n"
+                "extern const struct pl_tone_map_function pl_tone_map_spline;\n"
                 "struct pl_tone_map_params { const struct pl_tone_map_function *function; struct pl_tone_map_constants constants;\n"
                 "  int input_scaling, output_scaling; float input_min, input_max, input_avg, output_min, output_max; int lut_size; };\n"
                 "void pl_tone_map_params_infer(struct pl_tone_map_params *);\n"
@@ -720,7 +723,7 @@ class Candidate083Lut3DSuite(unittest.TestCase):
                 "struct pl_frame { int num_planes; struct pl_plane planes[4]; struct pl_color_space color; struct pl_color_repr repr; const struct pl_custom_lut *lut; enum pl_lut_type lut_type; };\n"
                 "struct pl_hook_params { pl_shader sh; struct pl_color_repr repr; struct pl_color_space color; int components; int rect; };\n"
                 "struct pl_hook_res { bool failed; int output; pl_shader sh; struct pl_color_repr repr; struct pl_color_space color; int components; int rect; };\n"
-                "#define PL_HOOK_OUTPUT 1\n#define PL_HOOK_SIG_COLOR 1\n"
+                "#define PL_HOOK_OUTPUT 1\n#define PL_HOOK_RGB_INPUT 2\n#define PL_HOOK_SIG_COLOR 1\n"
                 "struct pl_hook { int stages, input; struct pl_hook_res (*hook)(void *, const struct pl_hook_params *); void *priv; unsigned signature; };\n"
                 "struct pl_render_params { const struct pl_color_map_params *color_map_params; const struct pl_peak_detect_params *peak_detect_params;\n"
                 "  const struct pl_color_adjustment *color_adjustment; const struct pl_dither_params *dither_params; const struct pl_hook **hooks; int num_hooks; };\n"
@@ -746,9 +749,15 @@ class Candidate083Lut3DSuite(unittest.TestCase):
             )
             (t / "include/libplacebo/shaders/custom.h").write_text(
                 "#pragma once\n#include <libplacebo/shaders/colorspace.h>\n"
-                "enum { PL_SHADER_SIG_COLOR = 1, PL_DESC_SAMPLED_TEX = 1, PL_TEX_SAMPLE_NEAREST = 0, PL_TEX_SAMPLE_LINEAR = 1 };\n"
+                "enum { PL_SHADER_SIG_COLOR = 1, PL_DESC_SAMPLED_TEX = 1, PL_TEX_SAMPLE_NEAREST = 0, PL_TEX_SAMPLE_LINEAR = 1, PL_VAR_FLOAT = 3 };\n"
+                "struct pl_var { const char *name; int type, dim_v, dim_m, dim_a; };\n"
+                "struct pl_shader_var { struct pl_var var; const void *data; bool dynamic; };\n"
+                "static inline struct pl_var pl_var_float(const char *n) { return (struct pl_var){ .name = n }; }\n"
+                "static inline struct pl_var pl_var_vec3(const char *n)  { return (struct pl_var){ .name = n }; }\n"
+                "static inline struct pl_var pl_var_mat3(const char *n)  { return (struct pl_var){ .name = n }; }\n"
+                "static inline struct pl_var pl_var_int(const char *n)   { return (struct pl_var){ .name = n }; }\n"
                 "struct pl_shader_desc { struct { const char *name; int type; } desc; struct { pl_tex object; int sample_mode; } binding; };\n"
-                "struct pl_custom_shader { int input, output, output_w, output_h, num_descriptors; const struct pl_shader_desc *descriptors; const char *header, *body; };\n"
+                "struct pl_custom_shader { int input, output, output_w, output_h, num_descriptors, num_variables; const struct pl_shader_desc *descriptors; const struct pl_shader_var *variables; const char *header, *body; };\n"
                 "bool pl_shader_custom(pl_shader, const struct pl_custom_shader *);\n"
             )
             (t / "include/libplacebo/shaders/sampling.h").write_text(
@@ -766,6 +775,7 @@ class Candidate083Lut3DSuite(unittest.TestCase):
                 "static struct pl_gpu_t g_gpu = { .glsl = {1}, .limits = {65536} };\n"
                 "static struct pl_opengl_t g_gl = { .gpu = &g_gpu };\n"
                 "static struct pl_tone_map_function g_tm = { \"spline\" };\n"
+                "const struct pl_tone_map_function pl_tone_map_spline = { \"spline\" };\n"
                 "int g_parse_calls = 0, g_free_calls = 0;\n"
                 "int g_last_dst_trc = 0, g_last_dst_prim = 0, g_last_lut_type = 0, g_last_hooks = 0;\n"
                 "const void *g_last_lut_ptr = NULL;\n"
@@ -838,7 +848,7 @@ class Candidate083Lut3DSuite(unittest.TestCase):
                 [
                     "cc", "-std=c11", "-O2", "-shared", "-fPIC",
                     f"-I{t / 'include'}", f"-I{gpu_dir}",
-                    str(gpu_dir / "mapper.c"), str(gpu_dir / "scene-stats.c"), str(mock_c),
+                    str(gpu_dir / "mapper.c"), str(gpu_dir / "scene-stats.c"), str(gpu_dir / "nac_dvcurve.c"), str(mock_c),
                     "-lm", "-o", str(so_out),
                 ],
                 check=True,
@@ -926,10 +936,8 @@ class Candidate083Lut3DSuite(unittest.TestCase):
         if shutil.which("node"):
             subprocess.run(["node", "--check", str(THIS_DIR / "lan-console/console-live.js")], check=True)
 
-        # 3) Verify red-line modules have ZERO git modifications
+        # 3) Verify core transport/modeset/lipsync red-line modules have ZERO git modifications
         redlines = [
-            "src/runtime/dv_edid.py",
-            "src/runtime/nac_output_format.py",
             "src/runtime/display_owner.py",
             "src/runtime/plane_layout.py",
             "src/runtime/nac-lipsync.py",

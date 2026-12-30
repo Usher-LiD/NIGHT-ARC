@@ -50,15 +50,46 @@ static int select_controller_mode(const rx_info *r, const struct drm_mode_modein
     int bluray_compat = (getenv("NAC_BLURAY_1080P_HDR_COMPAT") &&
                          !strcmp(getenv("NAC_BLURAY_1080P_HDR_COMPAT"), "1")) ||
                         access("/storage/.config/night-arc/bluray-1080p-hdr-compat", F_OK) == 0;
-    if (req.h == 3840 && req.v == 2160 && bluray_compat &&
-        (!strcmp(req.eotf, "SMPTE_ST_2048") || !strcmp(req.eotf, "HLG"))) {
-        rx_info output = req;
-        output.h = 1920;
-        output.v = 1080;
-        if (!select_mode(&output, modes, count, target)) {
-            printf("NIGHT_ARC_BLURAY_1080P_COMPAT input=%dx%d output=%s eotf=%s\\n",
-                   r->h, r->v, target->name, r->eotf);
-            return 0;
+    if (req.h == 3840 && req.v == 2160 && bluray_compat) {
+        int sink_has_4k = 0;
+        for (unsigned i = 0; i < count; i++) {
+            if (!(modes[i].flags & DRM_MODE_FLAG_INTERLACE) &&
+                modes[i].hdisplay >= 3840 && modes[i].vdisplay >= 2160) {
+                sink_has_4k = 1;
+                break;
+            }
+        }
+        int is_dv_hdr = v13d1_rx_is_lldv();
+        if (!is_dv_hdr) {
+            const char *hp = getenv("NAC_RX_HDR_PATH");
+            FILE *hf = fopen(hp && *hp ? hp : "/sys/class/hdmirx/hdmirx0/hdmi_hdr_status", "r");
+            if (hf) {
+                char hdr[64] = {0};
+                if (fscanf(hf, "%63s", hdr) == 1 && !strncmp(hdr, "DolbyVision", 11))
+                    is_dv_hdr = 1;
+                fclose(hf);
+            }
+        }
+        if (!sink_has_4k &&
+            (!strcmp(req.eotf, "SMPTE_ST_2048") || !strcmp(req.eotf, "HLG") || is_dv_hdr)) {
+            rx_info output = req;
+            output.h = 1920;
+            output.v = 1080;
+            if (!select_mode(&output, modes, count, target)) {
+                printf("NIGHT_ARC_BLURAY_1080P_COMPAT input=%dx%d output=%s eotf=%s\\n",
+                       r->h, r->v, target->name, r->eotf);
+                return 0;
+            }
+            int bc_cad[6];
+            unsigned n_bc = nac_cadence_targets(req.rate100, bc_cad);
+            for (unsigned c = 0; c < n_bc; c++) {
+                output.rate100 = bc_cad[c];
+                if (!select_mode(&output, modes, count, target)) {
+                    printf("NIGHT_ARC_BLURAY_1080P_COMPAT input=%dx%d output=%s eotf=%s\\n",
+                           r->h, r->v, target->name, r->eotf);
+                    return 0;
+                }
+            }
         }
     }
     /* Preserve legacy 1080p HDR10 -> 4K and SD SDR exact-cadence scaling */

@@ -42,20 +42,47 @@ READER_HASHES = {
     '8f276003afd76f3708eaa96d9a7c478d0bc91c7d53a8baa7b12e105588ce0d66',  # candidate-08.2 rebuild-aware hysteresis gear recovery
     '333372915c6aa97d7c2289b22e1e18fd864d9e984b78fb41fb0a2cb7eb4cfaa4',  # candidate-08.3 rebuild-aware hysteresis gear recovery
     'a345172819f70b150cbabe294d3d4475884621571e3c64a7f270620df60e50b3',  # candidate-09.0-beta 3-slot dual-engine 3D-LUT live hot-reload
+    'c5475c094ee2bcf782e90c0d2e5fc39e3bb068edf9d01acc359834f0bd13e54a',  # full-chain TV-Led RPU 97³ RGBA32F / 81³ RGBA16F + L5 + parity mask
+    'e3965d4237cb86f5a4281b7f43d3c38e2242b137d902399bff0201f53cfbef43',  # TV-LED RPU + passthrough toggle finish_frame_stats guard
 }
 LIB_SHA = 'fd1c47e6cf77595d14b02eaf0e2716e78b37b476ec29bd9a5e2d32b434ec8fc7'
 CLOCK = Path('/sys/kernel/debug/clk/mali/clk_rate')
 U,I,P = C.c_uint,C.c_int,C.c_void_p
 NAMES=('ramp','noise')
 PAIR_READ = '''uniform highp usampler2D source12;
+uniform int u_tvledMetaRows;
+vec2 normTvledPT(uvec2 pt){
+    return clamp((vec2(pt) - 2048.0) * (1.0 / 4096.0) + 0.5, 0.0, 1.0);
+}
 vec3 readPair(ivec2 p){
     uvec4 v=texelFetch(source12,ivec2(p.x>>1,p.y),0);
+#ifdef SOURCE_MATRIX
+    if (u_tvledMode != 0) {
+        uvec2 pt = (p.y < u_tvledMetaRows) ? (v.xz & ~1u) : v.xz;
+        uint ic = (p.x&1)==0 ? v.y : v.w;
+        return vec3(normalize12(uvec3(ic,0u,0u)).x, normTvledPT(pt));
+    }
+#endif
     return normalize12(uvec3((p.x&1)==0?v.y:v.w,v.x,v.z));
 }'''
 PAIR_READ_COSITED = '''uniform highp usampler2D source12;
+uniform int u_tvledMetaRows;
+vec2 normTvledPT(uvec2 pt){
+    return clamp((vec2(pt) - 2048.0) * (1.0 / 4096.0) + 0.5, 0.0, 1.0);
+}
 vec3 readPair(ivec2 p){
     int px=p.x>>1;
     uvec4 v0=texelFetch(source12,ivec2(px,p.y),0);
+#ifdef SOURCE_MATRIX
+    if (u_tvledMode != 0) {
+        uvec2 pt0 = (p.y < u_tvledMetaRows) ? (v0.xz & ~1u) : v0.xz;
+        if((p.x&1)==0) return vec3(normalize12(uvec3(v0.y,0u,0u)).x, normTvledPT(pt0));
+        int maxTvPx=textureSize(source12,0).x-1;
+        uvec4 v1=texelFetch(source12,ivec2(min(px+1,maxTvPx),p.y),0);
+        uvec2 pt1 = (p.y < u_tvledMetaRows) ? (v1.xz & ~1u) : v1.xz;
+        return vec3(normalize12(uvec3(v0.w,0u,0u)).x, (normTvledPT(pt0)+normTvledPT(pt1))*0.5);
+    }
+#endif
     if((p.x&1)==0) return normalize12(uvec3(v0.y,v0.x,v0.z));
     int maxPx=textureSize(source12,0).x-1;
     uvec4 v1=texelFetch(source12,ivec2(min(px+1,maxPx),p.y),0);

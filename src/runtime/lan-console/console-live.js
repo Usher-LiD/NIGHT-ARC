@@ -2,10 +2,11 @@
 const el=id=>document.getElementById(id);
 const titles={status:'当前状态',picture:'画面处理',system:'系统设置'};
 const VPP_MODE_HINTS={
-  auto:'非加密 ≤30p 电影走 Mali 81³ 精算；高帧率 50/60p、HDCP 加密、HLG 等自动切换 VPP 硬件低延迟处理',
+  auto:'非加密 ≤30p 电影走 Mali 97³ (≤25p) / 81³ 精算；高帧率 50/60p、HDCP 加密、HLG 等自动切换 VPP 硬件低延迟处理',
   auto_allm:'除自动兜底外，识别主机/PC 游戏 ALLM 信号时自动切入 ~8ms VPP 超低延迟模式',
   force:'所有格式强制走 VPP 硬件引擎，零 GPU 负载、超低延迟'
 };
+const MAPPED_ROUTES=new Set(['81³ 映射','97³ RPU 映射','81³ RPU 映射','VPP 映射','VPP RPU 映射','逐帧映射']);
 let tab='status', section='网络';
 let state=null, system=null, pending=null, busy=false, refreshId=0, systemAt=0;
 let selectedLutSlot=null, userPickedLutSlot=false;
@@ -117,29 +118,43 @@ function drawSystem(){
 }
 function drawEdidTest(test){
   const phase=test?.phase, active=phase==='on'?test.profile:null;
+  const plusOn=Boolean(test?.hdr10plus?.enabled);
   for(const key of ['hdr10','hdr10plus']){
     const item=test?.[key],sel=el(key);
+    if(!sel)continue;
     sel.disabled=item?.capability!=='available';
     if(document.activeElement!==sel||sel.disabled)sel.value=item?.enabled?'on':'off';
-    label(key+'State',item?.capability==='native'?'显示设备已支持':item?.capability==='available'?
-          (item.enabled?(key==='hdr10plus'?'向播放器声明 HDR10+ 及基础 HDR10':'向播放器声明基础 HDR10'):
-          (key==='hdr10'&&test?.hdr10plus?.enabled?'由 HDR10+ 注入同时声明':'跟随显示设备')):'等待EDID');
+    let st='等待EDID';
+    if(item?.capability==='native')st='显示设备已支持';
+    else if(item?.capability==='available'){
+      if(item.enabled){
+        st=key==='hdr10plus'?'向播放器声明 HDR10+ 及基础 HDR10':'向播放器声明基础 HDR10';
+      }else if(key==='hdr10'&&plusOn){
+        st='由 HDR10+ 注入同时声明';
+      }else{
+        st='跟随显示设备';
+      }
+    }
+    label(key+'State',st);
   }
   const dvSel=el('dvEdid'), resetBtn=el('edidReset');
-  const dvOn=active==='ll422';
+  const dvOn=active==='ll422'||active==='tvled';
   const dvOffPhase=phase==='off'||(phase==='on'&&active==='off');
-  const dvAvailable=dvOffPhase&&test?.manual422==='available';
+  const dvAvailable=dvOffPhase&&(test?.manual422==='available'||test?.manual422==='native');
   dvSel.disabled=!dvOn&&!dvAvailable;
-  if(document.activeElement!==dvSel||dvSel.disabled)dvSel.value=dvOn?'on':'off';
-  const needReset=phase==='recover'||(phase==='on'&&active!=='ll422'&&active!=='off');
+  if(document.activeElement!==dvSel||dvSel.disabled)dvSel.value=dvOn?active:'off';
+  const needReset=phase==='recover'||(phase==='on'&&active!=='ll422'&&active!=='tvled'&&active!=='off');
   resetBtn.hidden=!needReset;
   resetBtn.disabled=!needReset;
-  const reason={native:'显示设备已支持 LLDV 4:2:2 12-bit',
-    available:'注入目标：LLDV 4:2:2 12-bit · 峰值约 9,434 nit',unknown:'等待识别显示设备和输入口 EDID'};
-  label('dvEdidState',dvOn?'已开启 · LLDV 4:2:2 12-bit · 两档 EDID 已回读':
-    (phase==='on'&&active!=='off')?'旧测试档已开启，请先恢复原 EDID':
-    phase==='recover'?'有未完成的切换，请恢复原设置':
-    dvOffPhase?(reason[test?.manual422]||reason.unknown):'等待设备');
+  const reason={native:'注入目标：TV-LED V2 内嵌 RPU（推荐）或保持原生 LLDV',
+    available:'注入目标：TV-LED V2（内嵌 RPU）或 LLDV 4:2:2 12-bit · 峰值约 9,434 nit',unknown:'等待识别显示设备和输入口 EDID'};
+  let dvStateText='等待设备';
+  if(active==='tvled')dvStateText=test?.dvfixActive?'已开启 TV-LED · 检测到上游 4:2:2 损毁，本会话已自愈降级 LLDV':'已开启 · TV-LED V2 内嵌 RPU · 两档 EDID 已回读';
+  else if(active==='ll422')dvStateText='已开启 · LLDV 4:2:2 12-bit · 两档 EDID 已回读';
+  else if(phase==='on'&&active!=='off')dvStateText='旧测试档已开启，请先恢复原 EDID';
+  else if(phase==='recover')dvStateText='有未完成的切换，请恢复原设置';
+  else if(dvOffPhase)dvStateText=reason[test?.manual422]||reason.unknown;
+  label('dvEdidState',dvStateText);
   el('dvRx').hidden=!test?.rx;
   if(test?.rx)el('dvRx').textContent=tr('HDMI IN 实收')+' · '+tr(test.rx);
   if(typeof test?.bluray1080pHdrCompat==='boolean'){
@@ -180,7 +195,9 @@ function draw(){
   label('inFormat',[sig['输入格式'],sig['输入色域']].filter(Boolean).join(' · '));label('outFormat',[sig['输出格式'],sig['输出色域']].filter(Boolean).join(' · '));
   const route=s.route||'—';
   const vppActive=s.vpp_active===true;
-  const mapped=route!=='原生直通'&&(route==='81³ 映射'||route==='VPP 映射'||route==='逐帧映射');
+  const mapped=route!=='原生直通'&&MAPPED_ROUTES.has(route);
+  const inFmtStr=String(sig['输入格式']||'');
+  const isTvledNow=inFmtStr.includes('TV-LED')||route==='97³ RPU 映射'||route==='81³ RPU 映射'||route==='VPP RPU 映射';
   label('route',route);
   el('route').dataset.engine=mapped?(vppActive?'vpp':'gpu'):'passthrough';
   label('processInfo',sig['输入分流']);
@@ -188,6 +205,21 @@ function draw(){
   el('allmBadge').hidden=s.allm!==true;
   el('genlockStatusRow').hidden=!vppActive;
   if(vppActive)label('genlockStatus',s.vpp_genlock_status||'—');
+  const rpu=s.rpu||{};
+  if(rpu.active){
+    el('rpuStatusRow').hidden=false;
+    const cm=rpu.cm_version||'CMv2.9';
+    const l1=rpu.l1_peak_nits>0?` · L1 ${rpu.l1_peak_nits}/${rpu.l1_avg_nits||0} nit`:'';
+    const l5=Array.isArray(rpu.l5_bars)&&rpu.l5_bars.some(x=>x>0)?` · L5 ${rpu.l5_bars.join(',')}`:'';
+    el('rpuStatus').textContent=`${cm} (${rpu.tunnel_space||'IPT'})${l1}`;
+    el('rpuStatusHint').textContent=`${rpu.trims_enabled?tr('调色师微调已启用'):tr('调色师微调已关闭')}${l5}`;
+  }else if(rpu.dvfix_active){
+    el('rpuStatusRow').hidden=false;
+    label('rpuStatus','链路自愈已激活');
+    label('rpuStatusHint','检测到上游 4:2:2 损毁，本会话已自动降级为 LLDV');
+  }else{
+    el('rpuStatusRow').hidden=true;
+  }
   el('edid').replaceChildren();for(const [k,v] of Object.entries(s.edid)){const r=document.createElement('div'),a=document.createElement('dt'),b=document.createElement('dd');a.textContent=tr(k==='末端设备'?'显示设备':k);b.textContent=k==='末端设备'?v:tr(v);r.append(a,b);el('edid').append(r)}
   el('picture').querySelector('.grid>.panel:nth-child(2)>p').textContent=s.edid['末端设备']||tr('等待 EDID');
   const vppMode=s.vpp_mode||'auto';
@@ -221,9 +253,27 @@ function draw(){
       if(key==='sdr_gamut')label('sdrGamutHint','观影中实时生效');
     }
   }
+  el('dvRpuModeRow').hidden=!isTvledNow&&s.dvEdid?.profile!=='tvled';
+  el('dvTrimsRow').hidden=!isTvledNow&&s.dvEdid?.profile!=='tvled';
+  for(const rKey of ['dv_rpu_mode','dv_trims']){
+    const rc=el(rKey),rChoices=s.options?.[rKey];
+    if(rChoices){
+      const items=Object.entries(rChoices),stamp=locale+JSON.stringify(items);
+      if(rc.dataset.stamp!==stamp){rc.replaceChildren(...items.map(([v,n])=>new Option(tr(n),v)));rc.dataset.stamp=stamp}
+    }
+    rc.disabled=!s.screen||!rChoices;
+    if(document.activeElement!==rc||rc.disabled)rc.value=s.values[rKey]||(rKey==='dv_rpu_mode'?'dv_ref':'on');
+  }
   const pqOk=s.sink_hdr10_pq!==false;
   for(const [key,fallbackVal] of [['vpp_output_range',effRange],['vpp_highlight_color',s.vpp_highlight_color||'natural'],['vpp_adapt_speed',s.vpp_adapt_speed||'normal']]){
     const control=el(key),choices=s.options?.[key];
+    if(key==='vpp_adapt_speed'&&isTvledNow){
+      const stamp=locale+'rpu_locked';
+      if(control.dataset.stamp!==stamp){control.replaceChildren(new Option(tr('由 RPU 帧级切镜接管'),'rpu_locked'));control.dataset.stamp=stamp}
+      control.disabled=true;
+      control.value='rpu_locked';
+      continue;
+    }
     if(choices){
       const items=Object.entries(choices),stamp=locale+JSON.stringify(items);
       if(control.dataset.stamp!==stamp){control.replaceChildren(...items.map(([v,n])=>new Option(tr(n),v)));control.dataset.stamp=stamp}
@@ -251,8 +301,9 @@ function draw(){
   const slotPresent=curSlotInfo.present===true;
   const badge=el('lut3dBadge'),trcNames={bt1886:'BT.1886',gamma22:'Gamma 2.2',gamma24:'Gamma 2.4'};
   const engMode=lut.active_engine_mode||'off',tSlotName=slotLabels[targetSlot]||'';
+  const gpuGridBadge=route==='97³ RPU 映射'?'GPU 97³ 四面体激活':'GPU 81³ 四面体激活';
   if(!anyLut){badge.dataset.state='off';label('lut3dBadge','未导入')}
-  else if(engMode==='gpu_65'){badge.dataset.state='gpu';el('lut3dBadge').textContent=`${tr('GPU 81³ 四面体激活')}${tSlotName?' · '+tSlotName:''}`}
+  else if(engMode==='gpu_65'){badge.dataset.state='gpu';el('lut3dBadge').textContent=`${tr(gpuGridBadge)}${tSlotName?' · '+tSlotName:''}`}
   else if(engMode==='vpp_hybrid_17'){badge.dataset.state='vpp';el('lut3dBadge').textContent=`${tr('VPP 149pt+17³ 硬件激活')}${tSlotName?' · '+tSlotName:''}`}
   else if(engMode==='vpp_direct_17'){badge.dataset.state='vpp';el('lut3dBadge').textContent=`${tr('VPP 17³ 直通激活')}${tSlotName?' · '+tSlotName:''}`}
   else if(engMode==='slot_empty'){badge.dataset.state='ready';el('lut3dBadge').textContent=`${tSlotName||'BT.709'} ${tr('槽位未导入')}`}
@@ -323,10 +374,18 @@ function draw(){
   el('map').disabled=!s.ready;el('bypass').disabled=!s.requested&&!mapped;
   el('map').setAttribute('aria-pressed',String(mapped));el('bypass').setAttribute('aria-pressed',String(!mapped&&route.includes('直通')));
   el('mapHint').textContent=tr(s.requested&&!mapped&&s.ready?'已请求映射，等待实际送显':s.ready?'':'当前未就绪，保持设备原有输出策略。');
+  const rpuTakesCurve=isTvledNow&&(s.values.dv_rpu_mode||'dv_ref')==='dv_ref';
   for(const k of ['curve','gamma','peak','black']){
     const key=k==='curve'?s.curveKey:k;
     const select=el(k),available=s.options[key];
     if(k==='curve')select.dataset.action=key;
+    if(k==='curve'&&rpuTakesCurve){
+      const stamp=locale+'rpu_ref';
+      if(select.dataset.stamp!==stamp){select.replaceChildren(new Option(tr('由杜比基准接管'),'dv_ref_locked'));select.dataset.stamp=stamp}
+      select.disabled=true;
+      select.value='dv_ref_locked';
+      continue;
+    }
     const entries=k==='curve'?Object.entries(available||{}):Array.from(available||[],v=>[v,v]);
     const calibration=k==='peak'||k==='black';
     const items=entries.map(([v,n])=>[v,k==='curve'&&curves[n]?n+' · '+curves[n][0]:n+(calibration?' cd/m²':'')]);
@@ -336,11 +395,13 @@ function draw(){
     select.disabled=!available||!s.screen;
   }
   const selected=s.values[s.curveKey],name=s.options.curve?.[selected];
-  el('curveHelp').textContent=selected==='source'
+  el('curveHelp').textContent=rpuTakesCurve
+    ?tr('当前由杜比基准 RPU 接管；切换杜比 RPU 模式可启用自选或混合曲线')
+    :selected==='source'
     ?tr('没有有效的 HDR10+ 片源曲线时使用')+' '+s.options.curve[s.values.ordinary_curve]
     :tr(curves[name]?.[1]||'曲线和 Gamma 由支持它们的映射引擎提供。');
 }
-for(const k of ['default_mapping','curve','gamma','peak','black','lldv_depth','sdr_gamut','vpp_output_range','vpp_highlight_color','vpp_adapt_speed','lut3d_enabled','lut3d_trc'])el(k).onchange=()=>{const v=el(k).value;el(k).blur();action(el(k).dataset.action||k,v,{screen:state.screen})};
+for(const k of ['default_mapping','dv_rpu_mode','dv_trims','curve','gamma','peak','black','lldv_depth','sdr_gamut','vpp_output_range','vpp_highlight_color','vpp_adapt_speed','lut3d_enabled','lut3d_trc'])el(k).onchange=()=>{const v=el(k).value;el(k).blur();action(el(k).dataset.action||k,v,{screen:state.screen})};
 el('lut3dSlots').querySelectorAll('button[data-lut-slot]').forEach(btn=>{
   btn.onclick=()=>{selectedLutSlot=btn.dataset.lutSlot;userPickedLutSlot=true;if(state)draw()};
 });
@@ -385,7 +446,7 @@ el('cecLipSync').onchange=()=>action('cec-lipsync',el('cecLipSync').checked);
 el('hdmiReset').onclick=()=>ask('重新握手？','画面会短暂中断。保留现有注入和网络设置。',()=>action('hdmi-rehandshake',true));
 for(const key of ['hdr10','hdr10plus'])el(key).onchange=()=>{const s=el(key);s.blur();action(key,s.value==='on')};
 el('bdHdrCompat').onchange=()=>{const s=el('bdHdrCompat');s.blur();action('bluray-1080p-hdr-compat',s.value==='on')};
-el('dvEdid').onchange=()=>{const s=el('dvEdid');s.blur();action('dv-edid-test',s.value==='on'?'ll422':'off')};
+el('dvEdid').onchange=()=>{const s=el('dvEdid');s.blur();action('dv-edid-test',s.value)};
 el('edidReset').onclick=()=>ask('恢复原 EDID？','关闭手动注入，HDR 声明跟随显示设备。',()=>action('restore-edid',true));
 el('tvOsd').onchange=()=>{
   const control=el('tvOsd'),requested=control.checked;

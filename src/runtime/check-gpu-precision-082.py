@@ -136,19 +136,28 @@ class Candidate082PrecisionTests(unittest.TestCase):
         end = reader_text.index("        def compile_pass(", start)
         block = "\n".join(line[8:] for line in reader_text[start:end].splitlines())
 
-        def make_harness(frame_w: int, rate100: int, pref: str = "auto"):
+        def make_harness(frame_w: int, rate100: int, pref: str = "auto", *, volume_rgba32f: bool = False, tvled_rpu_session: bool = False):
             calls = []
-            obj = types.SimpleNamespace(table_rebuilt=False, restore=lambda: None, program=lambda _p: None)
+            obj = types.SimpleNamespace(
+                table_rebuilt=False,
+                volume_rgba32f=volume_rgba32f,
+                tvled_rpu_session=tvled_rpu_session,
+                restore=lambda: None,
+                program=lambda _p: None,
+            )
 
             def fake_fun(_lib, name, _ret, _args):
                 if name == "glUniform1i":
                     return lambda _loc, val: calls.append(val)
+                if name == "glUniform4i":
+                    return lambda _loc, *_vals: None
                 raise AssertionError(name)
 
             ns = {
                 "self": obj,
                 "os": types.SimpleNamespace(environ={"NAC_FRAME_RATE100": str(rate100), "NAC_GPU_TETRA": pref}),
                 "FRAME_W": frame_w,
+                "H": 2160,
                 "fun": fake_fun,
                 "lib": None,
                 "i": int,
@@ -157,7 +166,13 @@ class Candidate082PrecisionTests(unittest.TestCase):
             obj.tetra_uniforms.append((101, 7))
             return obj, calls
 
-        # 1. Static resolution / refresh gear selection
+        # 1. Static resolution / refresh gear selection (including 97^3 RGBA32F lock & TV-Led 30p 81^3 Tetra)
+        m97, _ = make_harness(3840, 2400, "auto", volume_rgba32f=True, tvled_rpu_session=True)
+        self.assertEqual((m97.base_use_tetra, m97.tetra_auto), (1, False))
+        m97.set_tetra_gear(0)
+        self.assertEqual(m97.active_use_tetra, 1)
+        mtv30, _ = make_harness(3840, 3000, "auto", volume_rgba32f=False, tvled_rpu_session=True)
+        self.assertEqual(mtv30.base_use_tetra, 1)
         for w, r, pref, expected in (
             (1920, 3000, "auto", 1),
             (2560, 3000, "auto", 1),
@@ -266,7 +281,7 @@ class Candidate082PrecisionTests(unittest.TestCase):
 
         atlas_stub = "out vec4 result;\nvoid main(){\nivec2 xy=ivec2(gl_FragCoord.xy);\n}"
         carrier_glsl = carrier.carrier_shader(atlas_stub, paired=True, panel=False, reuse_equal=True, primaries="bt2020")
-        self.assertIn("if (codes.y!=codes.w || codes.xz!=nextCodes.xz)", carrier_glsl)
+        self.assertIn("if (codes.y!=codes.w || codes.xz!=nextCodes.xz || (u_tvledMode!=0 && (left.x+1==u_l5Rect.x || left.x+1==u_l5Rect.z)))", carrier_glsl)
 
         present_text = (PLAYER / "nac-ll422-present.py").read_text()
         self.assertIn('os.environ["NAC_FRAME_RATE100"]=rate_s', present_text)

@@ -54,9 +54,31 @@ struct nac_vpp_lut3d_blob {
 	u16 rgb12[NAC_VPP_LUT3D_NODES][3]; /* [addr][0=R, 1=G, 2=B] in 0..4095, addr=(r*17+g)*17+b */
 };
 
+#define NAC_VPP_RPU_LIVE_MAGIC   0x5250554cU /* "LUPR" little-endian */
+#define NAC_VPP_RPU_LIVE_VERSION 1U
+#define NAC_RPU_MAX_BYTES        512U
+
+struct nac_vpp_rpu_live {
+	u32 magic;
+	u32 version;
+	u32 flags;            /* bit 0: active; bit 1: cm40; bit 2: has_bars */
+	u32 peak_nits;
+	u64 shot_hash;
+	s32 ipt_in_q10[9];    /* VD1_HDR2_MATRIXI (1024 = 1.0) */
+	s32 ipt_pre_q10[3];   /* VD1_HDR2_MATRIXI_PRE_OFFSET (1024 = 1.0) */
+	s32 tvled_gmut_q8[9]; /* Merged (C_gamut * LMS->2020) in Q8 (256 = 1.0) */
+	u16 l1_peak_nits;
+	u16 l1_avg_nits;
+	u16 l5_bars[4];       /* left, right, top, bottom */
+	u16 ogain_lut[NAC_VPP_OE_POINTS];
+	u16 oetf_lut[NAC_VPP_OE_POINTS];
+	u16 cgain_lut[NAC_VPP_CGAIN_POINTS];
+};
+
 void nac_vpp_tmo_init(void);
 bool nac_vpp_dtm_enabled(void);
 bool nac_vpp_lldv_dtm_enabled(void);
+bool nac_vpp_tvled_dtm_enabled(void);
 bool nac_vpp_sdr_lut3d_enabled(void);
 bool nac_vpp_ll422_carrier_active(void);
 bool nac_vpp_peek_policy_dirty(void);
@@ -73,10 +95,15 @@ void nac_vpp_on_vdin0_vsync(void);
 void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 			    int hdr_proc_mode, int hdr10p_proc_mode,
 			    int vpp_index);
+void nac_vpp_record_hw_rpu(const u8 *data, u32 size, bool crc_ok,
+			   u32 width, u32 height);
+void nac_vpp_reset_hw_rpu(void);
 
 ssize_t nac_vpp_cfg_show(struct class *cla, struct class_attribute *attr, char *buf);
 ssize_t nac_vpp_cfg_store(struct class *cla, struct class_attribute *attr,
 			  const char *buf, size_t count);
 ssize_t nac_vpp_status_show(struct class *cla, struct class_attribute *attr, char *buf);
+ssize_t nac_rpu_status_show(struct class *cla, struct class_attribute *attr, char *buf);
+ssize_t nac_rpu_raw_show(struct class *cla, struct class_attribute *attr, char *buf);
 
 #endif /* NAC_VPP_TMO_H */

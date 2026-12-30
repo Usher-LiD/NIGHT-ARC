@@ -296,6 +296,9 @@ if [[ ${1:-} == --boot || ${1:-} == --vsync-boot || ${1:-} == --slot-boot || $st
                         grep -E ' [Tt] nac_vpp_peek_policy_dirty(\..*)?$' "$scratch/final-symbols"
                         grep -E ' [Tt] nac_hdmitx21_is_hdr_or_dv(\..*)?$' "$scratch/final-symbols"
                         grep -E ' [Tt] nac_hdmirx_hdcp_active(\..*)?$' "$scratch/final-symbols"
+                        grep -E ' [Tt] nac_vpp_tvled_dtm_enabled(\..*)?$' "$scratch/final-symbols"
+                        grep -E ' [Tt] nac_vpp_record_hw_rpu(\..*)?$' "$scratch/final-symbols"
+                        grep -E ' [Tt] nac_tvcore_tunnel_proc(\..*)?$' "$scratch/final-symbols"
                         target="$here/nac-candidate08-boot.img"
                     fi
                 fi

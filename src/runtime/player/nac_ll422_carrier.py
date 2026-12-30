@@ -42,7 +42,7 @@ def carrier_shader(atlas, paired=False, panel=False, reuse_equal=False, primarie
     highp int maxPairX=textureSize(source12,0).x-1;
     highp uvec4 nextCodes=texelFetch(source12,ivec2(min(p.x+1,maxPairX),p.y),0);
     highp vec3 b=a;
-    if (codes.y!=codes.w || codes.xz!=nextCodes.xz) {
+    if (codes.y!=codes.w || codes.xz!=nextCodes.xz || (u_tvledMode!=0 && (left.x+1==u_l5Rect.x || left.x+1==u_l5Rect.z))) {
         lookupPixel(left + ivec2(1,0));
         b=clamp(result.rgb,0.,1.);
     }""")

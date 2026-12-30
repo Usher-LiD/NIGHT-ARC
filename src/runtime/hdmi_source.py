@@ -1,6 +1,48 @@
 """Source-side CTA packets captured with a VDIN queue descriptor on T7."""
 import struct
 
+_AVI_EXT_GAMUTS = (
+    "xvYCC601",
+    "xvYCC709",
+    "sYCC601",
+    "opYCC601",
+    "opRGB",
+    "BT.2020 CL",
+    "BT.2020",
+)
+
+
+def decode_avi_gamut_packet(packet):
+    """Decode CTA-861 AVI InfoFrame colorimetry for any HDMI color space (RGB/YUV)."""
+    if len(packet) < 17:
+        return "--"
+    length = packet[2]
+    if not (packet[0] == 0x82 and packet[1] in (2, 3, 4) and 13 <= length <= len(packet) - 4):
+        return "--"
+    if sum(packet[:4 + length]) % 256 != 0:
+        return "--"
+    c = (packet[5] >> 6) & 3
+    ec = (packet[6] >> 4) & 7
+    if c == 1:
+        return "BT.601"
+    if c == 2:
+        return "BT.709"
+    if c != 3:
+        return "--"
+    return _AVI_EXT_GAMUTS[ec] if ec < len(_AVI_EXT_GAMUTS) else "Extended"
+
+
+def live_avi_gamut(dev_path="/dev/hdmirx0"):
+    """Read live CTA-861 AVI colorimetry directly from hdmirx0 without VDIN start lag."""
+    import fcntl
+    packet = bytearray(20)
+    try:
+        with open(dev_path, "rb", buffering=0) as rx:
+            fcntl.ioctl(rx, 0x80144817, packet, True)
+    except OSError:
+        return "--"
+    return decode_avi_gamut_packet(packet)
+
 
 def legacy_avi():
     """Old queue ABI only exposes live AVI. The capture matrix is unknown."""

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * NIGHT ARC (NAC) Candidate-08 VPP VD1_HDR2 Real-Time DTM & Genlock Engine.
+ * NIGHT ARC (NAC) VPP VD1_HDR2 Real-Time DTM, TV-Led RPU & Genlock Engine.
  *
- * Evaluates 128-bin VD1_HDR2 hardware histograms and ST 2094-40 HDR10+ dynamic
- * metadata on VSYNC, interpolates libplacebo-generated 2D OGAIN/OETF/CGAIN
- * tables and Pre-Blend 3x3 Gamut matrices in integer arithmetic, and trims
- * the T7 HDMI PLL fractional divider via a bumpless PI Genlock servo.
+ * Evaluates 128-bin VD1_HDR2 hardware histograms, ST 2094-40 HDR10+ dynamic
+ * metadata, and Standard ("TV-Led") Dolby Vision HDMI RPU payloads on VSYNC,
+ * interpolates libplacebo/Dolby-reference OGAIN/OETF/CGAIN tables and
+ * Pre-Blend 3x3 Gamut matrices in integer arithmetic, and trims the T7 HDMI
+ * PLL fractional divider via a bumpless PI Genlock servo.
  */
 
 #include <linux/kernel.h>
@@ -28,6 +29,7 @@
 #include "set_hdr2_v0.h"
 #include "amcsc.h"
 #include "nac_vpp_tmo.h"
+#include "nac_dvmeta.h"
 
 extern u32 hist_maxrgb_luminance[128];
 extern void set_oetf_lut(enum hdr_module_sel module_sel,
@@ -87,6 +89,28 @@ static struct nac_vpp_blob nac_vpp_blobs[2];
 static int nac_vpp_active_slot = -1;
 static DEFINE_SPINLOCK(nac_vpp_cfg_lock);
 
+/* Double-buffered live RPU curve/matrix storage for VPP TV-Led shots. */
+static struct nac_vpp_rpu_live nac_rpu_live_slots[2];
+static int nac_rpu_live_slot = -1;
+
+/* IRQ-safe pre-TVP VDIN2 hardware RPU snapshot & parser state. */
+static DEFINE_SPINLOCK(nac_hw_rpu_lock);
+static struct {
+	u64 crc_ok_cnt;
+	u64 crc_bad_cnt;
+	u32 crc_bad_streak;
+	u32 seq;
+	u32 raw_size;
+	u32 width;
+	u32 height;
+	int have_valid;
+	u8  raw[NAC_RPU_MAX_BYTES];
+	struct nac_dvm_meta meta;
+	s32 ipt_in_q10[9];
+	s32 ipt_pre_q10[3];
+	s32 ipt_gmut_q11[9];
+} nac_hw_rpu;
+
 /* Pre-staged 17^3 3D-LUT slots in BSS (~88.5 KB total: DTM residual + SDR709 + SDR2020). */
 static struct nac_vpp_lut3d_blob nac_lut3d_slots[NAC_VPP_LUT3D_NUM_SLOTS];
 static int nac_lut3d_slot_valid[NAC_VPP_LUT3D_NUM_SLOTS];
@@ -95,6 +119,7 @@ static u32 nac_lut3d_slot_hash[NAC_VPP_LUT3D_NUM_SLOTS];
 static struct {
 	int enable;
 	int lldv_dtm;
+	int tvled_dtm;
 	int hdr10p_mode;   /* 0 = authored ST 2094-40, 1 = manual libplacebo */
 	int output_range;  /* 0 = sdr, 1 = hdr10_peak */
 	int adapt_speed;   /* 0 = normal, 1 = calm, 2 = fast */
@@ -103,13 +128,14 @@ static struct {
 	int gamut_mode;    /* 0 = bt2020, 1 = bt709, 2 = p3_d65 */
 	int lut3d_en;      /* 1 = enable post-DTM 17^3 hardware 3D-LUT (slot 0) */
 	int sdr_lut3d_en;  /* 1 = enable direct 17^3 hardware 3D-LUT on SDR passthrough (slots 1/2) */
-	int ll422_carrier; /* 1 only during active GPU 81³ 12-bit YUV422 byte-carrier */
+	int ll422_carrier; /* 1 only during active GPU 81³/97³ 12-bit YUV422 byte-carrier */
 	int tx_rgb;        /* -1 = auto from live hdmitx21, 0 = YUV TX, 1 = RGB TX */
 	int policy_dirty;
 	u32 peak_nits;
 } nac_cfg = {
 	.enable = 0,
 	.lldv_dtm = 0,
+	.tvled_dtm = 0,
 	.hdr10p_mode = 0,
 	.output_range = 0,
 	.adapt_speed = 0,
@@ -125,7 +151,7 @@ static struct {
 
 static struct {
 	int active;
-	int signal_mode; /* 0=none, 1=sdr, 2=hdr10, 3=hdr10plus, 4=hlg, 5=lldv, 6=sdr2020 */
+	int signal_mode; /* 0=none, 1=sdr, 2=hdr10, 3=hdr10plus, 4=hlg, 5=lldv, 6=sdr2020, 7=tvled_dv */
 	int hdr10p_active;
 	int applied_dither;
 	int lut3d_loaded;
@@ -135,10 +161,12 @@ static struct {
 	int lut3d_hw_active;
 	int lut3d_active_slot;
 	int lut3d_dirty_teardown;
+	int tvled_mtxi_dirty;
 	u32 smooth_peak_q8;
 	u32 smooth_avg_q8;
 	u32 prev_hist[128];
 	bool have_hist;
+	u64 last_rpu_shot_hash;
 	u32 cut_count;
 	u64 frames;
 	unsigned long last_vsync_jiffies;
@@ -191,6 +219,62 @@ static inline s64 nac_clamp64(s64 v, s64 lo, s64 hi)
 		return hi;
 	return v;
 }
+
+/* Approximate 12-bit PQ code (0..4095) -> nits using kernel's 128-bin PQ table. */
+static u32 nac_pq12_to_nits_approx(u16 pq12)
+{
+	u32 bin = ((u32)pq12 * 127u + 2047u) / 4095u;
+
+	if (bin > 127u)
+		bin = 127u;
+	return hist_maxrgb_luminance[bin];
+}
+
+void nac_vpp_reset_hw_rpu(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&nac_hw_rpu_lock, flags);
+	memset(&nac_hw_rpu, 0, sizeof(nac_hw_rpu));
+	spin_unlock_irqrestore(&nac_hw_rpu_lock, flags);
+}
+EXPORT_SYMBOL(nac_vpp_reset_hw_rpu);
+
+void nac_vpp_record_hw_rpu(const u8 *data, u32 size, bool crc_ok,
+			   u32 width, u32 height)
+{
+	struct nac_dvm_meta parsed;
+	s32 in_q10[9], pre_q10[3], gmut_q11[9];
+	unsigned long flags;
+	bool valid = false;
+
+	if (crc_ok && data && size >= 71U && size <= NAC_RPU_MAX_BYTES &&
+	    nac_dvm_parse(data, size, &parsed) == 0) {
+		nac_dvm_vpp_matrices(&parsed, in_q10, pre_q10, gmut_q11);
+		valid = true;
+	}
+
+	spin_lock_irqsave(&nac_hw_rpu_lock, flags);
+	nac_hw_rpu.width = width;
+	nac_hw_rpu.height = height;
+	if (valid) {
+		nac_hw_rpu.crc_ok_cnt++;
+		nac_hw_rpu.crc_bad_streak = 0;
+		nac_hw_rpu.seq++;
+		nac_hw_rpu.raw_size = size;
+		memcpy(nac_hw_rpu.raw, data, size);
+		nac_hw_rpu.meta = parsed;
+		memcpy(nac_hw_rpu.ipt_in_q10, in_q10, sizeof(in_q10));
+		memcpy(nac_hw_rpu.ipt_pre_q10, pre_q10, sizeof(pre_q10));
+		memcpy(nac_hw_rpu.ipt_gmut_q11, gmut_q11, sizeof(gmut_q11));
+		nac_hw_rpu.have_valid = 1;
+	} else {
+		nac_hw_rpu.crc_bad_cnt++;
+		nac_hw_rpu.crc_bad_streak++;
+	}
+	spin_unlock_irqrestore(&nac_hw_rpu_lock, flags);
+}
+EXPORT_SYMBOL(nac_vpp_record_hw_rpu);
 
 static void nac_gl_pll_apply(int ofs)
 {
@@ -358,6 +442,12 @@ bool nac_vpp_lldv_dtm_enabled(void)
 }
 EXPORT_SYMBOL(nac_vpp_lldv_dtm_enabled);
 
+bool nac_vpp_tvled_dtm_enabled(void)
+{
+	return READ_ONCE(nac_cfg.enable) != 0 && READ_ONCE(nac_cfg.tvled_dtm) != 0;
+}
+EXPORT_SYMBOL(nac_vpp_tvled_dtm_enabled);
+
 bool nac_vpp_sdr_lut3d_enabled(void)
 {
 	return READ_ONCE(nac_cfg.enable) == 0 &&
@@ -417,7 +507,8 @@ EXPORT_SYMBOL(nac_vpp_force_bypass_post_lut3d);
 bool nac_vpp_post_lut3d_needs_service(void)
 {
 	return READ_ONCE(nac_rt.lut3d_hw_active) != 0 ||
-	       READ_ONCE(nac_rt.lut3d_dirty_teardown) != 0;
+	       READ_ONCE(nac_rt.lut3d_dirty_teardown) != 0 ||
+	       READ_ONCE(nac_rt.tvled_mtxi_dirty) != 0;
 }
 EXPORT_SYMBOL(nac_vpp_post_lut3d_needs_service);
 
@@ -430,12 +521,24 @@ bool nac_vpp_post_lut3d_needs_teardown(void)
 			!nac_vpp_ll422_carrier_active();
 	bool want_sdr = nac_vpp_sdr_lut3d_enabled();
 
-	return !(want_dtm || want_sdr) && nac_vpp_post_lut3d_needs_service();
+	if (!nac_vpp_dtm_enabled() && READ_ONCE(nac_rt.tvled_mtxi_dirty) != 0)
+		return true;
+	return !(want_dtm || want_sdr) &&
+	       (READ_ONCE(nac_rt.lut3d_hw_active) != 0 ||
+		READ_ONCE(nac_rt.lut3d_dirty_teardown) != 0);
 }
 EXPORT_SYMBOL(nac_vpp_post_lut3d_needs_teardown);
 
+static void nac_restore_vd1_std_bt2020_matrixi(const struct vframe_s *vf,
+					       int vpp_sel);
+
 void nac_vpp_disable_post_lut3d_vsync(int vpp_sel)
 {
+	if (!nac_vpp_dtm_enabled() && READ_ONCE(nac_rt.tvled_mtxi_dirty)) {
+		nac_restore_vd1_std_bt2020_matrixi(NULL, vpp_sel);
+		WRITE_ONCE(nac_rt.tvled_mtxi_dirty, 0);
+		WRITE_ONCE(nac_cfg.policy_dirty, 1);
+	}
 	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VPP_LUT3D_CTRL, 0, 0, 1, vpp_sel);
 	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VPP_POST2_MATRIX_EN_CTRL, 0, 0, 1, vpp_sel);
 	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VPP_POST_MATRIX_EN_CTRL, 0, 0, 1, vpp_sel);
@@ -588,7 +691,8 @@ static void nac_program_post_lut3d_sandwich_vsync(enum nac_post_csc_e in_csc,
 						  int vpp_sel)
 {
 	if (!want_on) {
-		if (nac_vpp_post_lut3d_needs_service())
+		if (READ_ONCE(nac_rt.lut3d_hw_active) ||
+		    READ_ONCE(nac_rt.lut3d_dirty_teardown))
 			nac_vpp_disable_post_lut3d_vsync(vpp_sel);
 		return;
 	}
@@ -741,7 +845,105 @@ static void nac_find_bracket(const u16 *anchors, int n, u32 val,
 	*w_q8 = 0;
 }
 
-static void nac_program_preblend_gamut(const s32 coef[9], int gamut_mode,
+/* Program VD1_HDR2_MATRIXI_* ONLY (never OSD1_HDR2_*) for TV-Led IPT/YCbCr -> LMS'. */
+static void nac_program_vd1_tvled_matrixi(const s32 in_q10[9],
+					  const s32 pre_q10[3],
+					  int vpp_sel)
+{
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_EN_CTRL, 1u, vpp_sel);
+	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VD1_HDR2_CTRL, 1u, 4, 1, vpp_sel);
+	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VD1_HDR2_CTRL, 0u, 16, 1, vpp_sel);
+	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VD1_HDR2_CTRL, 1u, 14, 1, vpp_sel);
+	VSYNC_WRITE_VPP_REG_BITS_VPP_SEL(VD1_HDR2_CTRL, 1u, 13, 1, vpp_sel);
+
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_COEF00_01,
+				    (((u32)in_q10[0] & 0x1fffu) << 16) |
+				    ((u32)in_q10[1] & 0x1fffu), vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_COEF02_10,
+				    (((u32)in_q10[2] & 0x1fffu) << 16) |
+				    ((u32)in_q10[3] & 0x1fffu), vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_COEF11_12,
+				    (((u32)in_q10[4] & 0x1fffu) << 16) |
+				    ((u32)in_q10[5] & 0x1fffu), vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_COEF20_21,
+				    (((u32)in_q10[6] & 0x1fffu) << 16) |
+				    ((u32)in_q10[7] & 0x1fffu), vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_COEF22,
+				    (u32)in_q10[8] & 0x1fffu, vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_OFFSET0_1, 0u, vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_OFFSET2,   0u, vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_PRE_OFFSET0_1,
+				    (((u32)pre_q10[0] & 0xfffu) << 16) |
+				    ((u32)pre_q10[1] & 0xfffu), vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_PRE_OFFSET2,
+				    (u32)pre_q10[2] & 0xfffu, vpp_sel);
+	WRITE_ONCE(nac_rt.tvled_mtxi_dirty, 1);
+}
+
+/* Restore standard Amlogic set_hdr2_v0.c VD1_HDR2_MATRIXI_* BT.2020 NCL / RGB
+ * coefficients immediately upon exiting a VIDTYPE_EXT_VP_TUNNEL VFrame so stale
+ * Dolby IPT-to-LMS coefficients never leak into subsequent HDR10/LLDV/Vivid/SDR frames.
+ */
+static void nac_restore_vd1_std_bt2020_matrixi(const struct vframe_s *vf,
+					       int vpp_sel)
+{
+	static const s32 yuv_lim_2020[9] = {
+		1197, 0, 1726,
+		1197, -193, -669,
+		1197, 2202, 0
+	};
+	static const s32 yuv_full_2020[9] = {
+		1024, 0, 1510,
+		1024, -169, -585,
+		1024, 1927, 0
+	};
+	static const s32 rgb_lim[9] = {
+		1192, 0, 0,
+		0, 1192, 0,
+		0, 0, 1192
+	};
+	static const s32 rgb_full[9] = {
+		1024, 0, 0,
+		0, 1024, 0,
+		0, 0, 1024
+	};
+	static const s32 pre_yuv_lim[3]  = { -64, -512, -512 };
+	static const s32 pre_yuv_full[3] = { 0, -512, -512 };
+	static const s32 pre_rgb_lim[3]  = { -64, -64, -64 };
+	static const s32 pre_rgb_full[3] = { 0, 0, 0 };
+	bool is_rgb = vf && ((vf->type & VIDTYPE_RGB_444) != 0);
+	bool is_full = vf && (((vf->signal_type >> 25) & 1u) != 0);
+	const s32 *in_q10 = is_rgb ? (is_full ? rgb_full : rgb_lim)
+				   : (is_full ? yuv_full_2020 : yuv_lim_2020);
+	const s32 *pre_q10 = is_rgb ? (is_full ? pre_rgb_full : pre_rgb_lim)
+				    : (is_full ? pre_yuv_full : pre_yuv_lim);
+
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_COEF00_01,
+				    (((u32)in_q10[0] & 0x1fffu) << 16) |
+				    ((u32)in_q10[1] & 0x1fffu), vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_COEF02_10,
+				    (((u32)in_q10[2] & 0x1fffu) << 16) |
+				    ((u32)in_q10[3] & 0x1fffu), vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_COEF11_12,
+				    (((u32)in_q10[4] & 0x1fffu) << 16) |
+				    ((u32)in_q10[5] & 0x1fffu), vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_COEF20_21,
+				    (((u32)in_q10[6] & 0x1fffu) << 16) |
+				    ((u32)in_q10[7] & 0x1fffu), vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_COEF22,
+				    (u32)in_q10[8] & 0x1fffu, vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_OFFSET0_1, 0u, vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_OFFSET2,   0u, vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_PRE_OFFSET0_1,
+				    (((u32)pre_q10[0] & 0xfffu) << 16) |
+				    ((u32)pre_q10[1] & 0xfffu), vpp_sel);
+	VSYNC_WRITE_VPP_REG_VPP_SEL(VD1_HDR2_MATRIXI_PRE_OFFSET2,
+				    (u32)pre_q10[2] & 0xfffu, vpp_sel);
+}
+
+static void nac_program_preblend_gamut(const s32 coef[9],
+				       const s32 *direct_q8,
+				       int gamut_mode,
 				       int output_range, bool tx_rgb,
 				       int vpp_index)
 {
@@ -755,9 +957,11 @@ static void nac_program_preblend_gamut(const s32 coef[9], int gamut_mode,
 		-103, -345, 448,
 		448, -407, -41
 	};
-	/* Keep 3x3 GMUT primaries uncompressed for BT.2020 / HDR10 Peak, while
-	 * selecting Rec.709 RGB->YCbCr whenever HDMI TX is outputting RGB so
-	 * T7 hdmitx21's fixed Rec.709 VP_CMS_CSC0 (0x0865) cancels to Identity.
+	/* Keep 3x3 GMUT primaries uncompressed for BT.2020 / HDR10 Peak on YCbCr
+	 * inputs, while selecting Rec.709 RGB->YCbCr whenever HDMI TX is
+	 * outputting RGB so T7 hdmitx21's fixed Rec.709 VP_CMS_CSC0 cancels.
+	 * When direct_q8 != NULL (TV-Led RPU), GMUT MUST run the merged
+	 * (C_gamut * LMS->2020) Q8 matrix across ALL gamut_mode & HDR10 Peak!
 	 */
 	bool bt2020_gamut = (output_range == 1 || gamut_mode == 0);
 	bool bt2020_ycc = !tx_rgb && bt2020_gamut;
@@ -766,7 +970,10 @@ static void nac_program_preblend_gamut(const s32 coef[9], int gamut_mode,
 	s32 c[9];
 	int i, r;
 
-	if (bt2020_gamut) {
+	if (direct_q8) {
+		for (i = 0; i < 9; i++)
+			c[i] = clamp_t(s32, direct_q8[i], -2048, 2047);
+	} else if (bt2020_gamut) {
 		memset(c, 0, sizeof(c));
 		c[0] = 256;
 		c[4] = 256;
@@ -837,6 +1044,44 @@ static void nac_program_preblend_gamut(const s32 coef[9], int gamut_mode,
 				    (u32)(m[8] & 0x1fff), vpp_sel);
 }
 
+/* Compose fallback Q8 GMUT matrix = (C_gamut_q11 * ipt_gmut_q11) >> 14 with
+ * D65 white-point row-sum=256 balance when user-space live blob is not yet aligned.
+ */
+static void nac_compose_tvled_gmut_q8(const s32 gmut_coef_q11[9],
+				      const s32 ipt_gmut_q11[9],
+				      bool bt2020_gamut,
+				      s32 out_q8[9])
+{
+	int r, c, k;
+
+	for (r = 0; r < 3; r++) {
+		s32 sum = 0;
+
+		for (c = 0; c < 3; c++) {
+			s64 v;
+
+			if (bt2020_gamut) {
+				v = (s64)ipt_gmut_q11[r * 3 + c];
+				/* Q11 -> Q8 (>> 3, rounded) */
+				v = (v >= 0) ? ((v + 4) >> 3) : -(((-v) + 4) >> 3);
+			} else {
+				v = 0;
+				for (k = 0; k < 3; k++)
+					v += (s64)gmut_coef_q11[r * 3 + k] *
+					     (s64)ipt_gmut_q11[k * 3 + c];
+				/* Q11 * Q11 = Q22 -> Q8 (>> 14, rounded) */
+				v = (v >= 0) ? ((v + (1LL << 13)) >> 14)
+					     : -(((-v) + (1LL << 13)) >> 14);
+			}
+			out_q8[r * 3 + c] = clamp_t(s32, (s32)v, -2048, 2047);
+			sum += out_q8[r * 3 + c];
+		}
+		if (256 - sum >= -4 && 256 - sum <= 4)
+			out_q8[r * 3 + r] = clamp_t(s32, out_q8[r * 3 + r] + (256 - sum),
+						    -2048, 2047);
+	}
+}
+
 static void nac_measure_scene_hist(const u32 hist[128], u32 max_cap_nits,
 				   u32 *out_peak, u32 *out_avg, bool *out_cut)
 {
@@ -903,6 +1148,17 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 	static const u16 hlg_avgs[NAC_VPP_HLG_AVG_BINS] = {
 		10, 40, 110, 250
 	};
+	static const s32 def_ipt_in_q10[9] = {
+		1024, 100, 210,
+		1024, -117, 136,
+		1024, 33, -693
+	};
+	static const s32 def_ipt_pre_q10[3] = { 0, -512, -512 };
+	static const s32 def_ipt_gmut_q11[9] = {
+		6632, -4762, 178,
+		-1473, 3846, -325,
+		-6, -146, 2200
+	};
 	/* Frame-rate-normalized IIR alpha (Q8) at 60Hz reference:
 	 * normal (~0.45s -> 9/256), calm (~1.2s -> 3/256), fast (~0.16s -> 24/256) */
 	static const u32 base_alpha_60hz[3] = { 9, 3, 24 };
@@ -910,11 +1166,14 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 	static struct hdr_proc_lut_param_s lut_param;
 	const struct nac_vpp_blob *b;
 	int slot = READ_ONCE(nac_vpp_active_slot);
-	bool is_hlg = (source_format == HDRTYPE_HLG) ||
-		      (source_format == HDRTYPE_CUVA_HLG);
-	bool is_hdr10p = (source_format == HDRTYPE_HDR10PLUS) ||
-			 (vf && ((vf->signal_type >> 8) & 0xff) == 0x30);
-	bool is_hdr = is_hlg || is_hdr10p ||
+	bool is_tvled = vf && (vf->type_ext & 0x8000u) != 0;
+	bool is_hlg = !is_tvled &&
+		      ((source_format == HDRTYPE_HLG) ||
+		       (source_format == HDRTYPE_CUVA_HLG));
+	bool is_hdr10p = !is_tvled &&
+			 ((source_format == HDRTYPE_HDR10PLUS) ||
+			  (vf && ((vf->signal_type >> 8) & 0xff) == 0x30));
+	bool is_hdr = is_tvled || is_hlg || is_hdr10p ||
 		      (source_format == HDRTYPE_HDR10) ||
 		      (source_format == HDRTYPE_CUVA_HDR);
 	bool scene_cut = false;
@@ -924,6 +1183,13 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 
 	(void)hdr_proc_mode;
 	(void)hdr10p_proc_mode;
+
+	if ((!is_tvled || !READ_ONCE(nac_cfg.enable) || slot < 0) &&
+	    READ_ONCE(nac_rt.tvled_mtxi_dirty)) {
+		nac_restore_vd1_std_bt2020_matrixi(vf, vpp_index);
+		WRITE_ONCE(nac_rt.tvled_mtxi_dirty, 0);
+		WRITE_ONCE(nac_cfg.policy_dirty, 1);
+	}
 
 	if (!READ_ONCE(nac_cfg.enable) || slot < 0 || !is_hdr) {
 		WRITE_ONCE(nac_rt.active, 0);
@@ -942,6 +1208,121 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 	b = &nac_vpp_blobs[slot & 1];
 	if (b->magic != NAC_VPP_BLOB_MAGIC) {
 		nac_program_post_lut3d_vsync(0, 0, false, false, vpp_index);
+		return;
+	}
+
+	out_range = READ_ONCE(nac_cfg.output_range);
+	gamut_mode = READ_ONCE(nac_cfg.gamut_mode);
+	hdr10p_manual = READ_ONCE(nac_cfg.hdr10p_mode);
+
+	if (is_tvled) {
+		int rslot = READ_ONCE(nac_rpu_live_slot);
+		const struct nac_vpp_rpu_live *rl = (rslot >= 0) ? &nac_rpu_live_slots[rslot & 1] : NULL;
+		bool use_live = rl && rl->magic == NAC_VPP_RPU_LIVE_MAGIC && (rl->flags & 1u);
+		s32 hw_in[9], hw_pre[3], hw_gmut_q11[9], gmut_q8[9];
+		u64 hw_shot = 0;
+		u16 hw_eff_max = 0, hw_eff_avg = 0;
+		bool have_hw = false;
+		unsigned long rflags;
+		bool tx_rgb = nac_effective_tx_rgb();
+
+		spin_lock_irqsave(&nac_hw_rpu_lock, rflags);
+		if (nac_hw_rpu.have_valid) {
+			memcpy(hw_in, nac_hw_rpu.ipt_in_q10, sizeof(hw_in));
+			memcpy(hw_pre, nac_hw_rpu.ipt_pre_q10, sizeof(hw_pre));
+			memcpy(hw_gmut_q11, nac_hw_rpu.ipt_gmut_q11, sizeof(hw_gmut_q11));
+			hw_shot = nac_hw_rpu.meta.shot_hash;
+			hw_eff_max = nac_hw_rpu.meta.eff_max;
+			hw_eff_avg = nac_hw_rpu.meta.eff_avg;
+			have_hw = true;
+		}
+		spin_unlock_irqrestore(&nac_hw_rpu_lock, rflags);
+
+		memset(&lut_param, 0, sizeof(lut_param));
+		lut_param.lut_on = 1;
+		lut_param.cgain_en = 1;
+		lut_param.bitdepth = 12;
+
+		if (use_live) {
+			bool live_matches_hw = !have_hw || (rl->shot_hash == hw_shot);
+
+			nac_program_vd1_tvled_matrixi(live_matches_hw ? rl->ipt_in_q10 : hw_in,
+						      live_matches_hw ? rl->ipt_pre_q10 : hw_pre,
+						      vpp_index);
+			for (i = 0; i < 9; i++)
+				gmut_q8[i] = rl->tvled_gmut_q8[i];
+			for (i = 0; i < NAC_VPP_OE_POINTS; i++) {
+				lut_param.ogain_lut[i] = rl->ogain_lut[i];
+				lut_param.oetf_lut[i]  = rl->oetf_lut[i];
+			}
+			for (i = 0; i < NAC_VPP_CGAIN_POINTS; i++)
+				lut_param.cgain_lut[i] = rl->cgain_lut[i];
+			peak_nits = clamp_t(u32, rl->l1_peak_nits, 100u, 10000u);
+			avg_nits  = clamp_t(u32, rl->l1_avg_nits, 5u, 1000u);
+			if (rl->shot_hash != nac_rt.last_rpu_shot_hash) {
+				if (nac_rt.last_rpu_shot_hash != 0)
+					nac_rt.cut_count++;
+				nac_rt.last_rpu_shot_hash = rl->shot_hash;
+			}
+		} else {
+			int p0, p1, a0, a1;
+			u32 wp, wa;
+
+			nac_program_vd1_tvled_matrixi(have_hw ? hw_in : def_ipt_in_q10,
+						      have_hw ? hw_pre : def_ipt_pre_q10,
+						      vpp_index);
+			nac_compose_tvled_gmut_q8(b->gmut_coef,
+						  have_hw ? hw_gmut_q11 : def_ipt_gmut_q11,
+						  (out_range == 1 || gamut_mode == 0),
+						  gmut_q8);
+			peak_nits = (have_hw && hw_eff_max) ? clamp_t(u32, nac_pq12_to_nits_approx(hw_eff_max), 100u, 10000u) : 1000u;
+			avg_nits  = (have_hw && hw_eff_avg) ? clamp_t(u32, nac_pq12_to_nits_approx(hw_eff_avg), 5u, 400u) : 80u;
+			if (have_hw && hw_shot != nac_rt.last_rpu_shot_hash) {
+				if (nac_rt.last_rpu_shot_hash != 0)
+					nac_rt.cut_count++;
+				nac_rt.last_rpu_shot_hash = hw_shot;
+			}
+			nac_find_bracket(b->peak_anchors_nits, NAC_VPP_PEAK_BINS,
+					 peak_nits, &p0, &p1, &wp);
+			nac_find_bracket(b->avg_anchors_nits, NAC_VPP_AVG_BINS,
+					 avg_nits, &a0, &a1, &wa);
+			for (i = 0; i < NAC_VPP_OE_POINTS; i++) {
+				u32 g00 = b->ogain_pq[p0][a0][i];
+				u32 g01 = b->ogain_pq[p0][a1][i];
+				u32 g10 = b->ogain_pq[p1][a0][i];
+				u32 g11 = b->ogain_pq[p1][a1][i];
+				u32 g0 = ((256u - wa) * g00 + wa * g01) >> 8;
+				u32 g1 = ((256u - wa) * g10 + wa * g11) >> 8;
+
+				lut_param.ogain_lut[i] = ((256u - wp) * g0 + wp * g1) >> 8;
+				lut_param.oetf_lut[i] = b->oetf_lut[i];
+			}
+			for (i = 0; i < NAC_VPP_CGAIN_POINTS; i++)
+				lut_param.cgain_lut[i] = b->cgain_lut[i];
+		}
+
+		nac_rt.smooth_peak_q8 = peak_nits << 8;
+		nac_rt.smooth_avg_q8  = avg_nits << 8;
+		set_ootf_lut(VD1_HDR, &lut_param, vpp_index);
+		set_oetf_lut(VD1_HDR, &lut_param, vpp_index);
+		set_c_gain(VD1_HDR, &lut_param, vpp_index);
+		nac_program_preblend_gamut(b->gmut_coef, gmut_q8, gamut_mode,
+					   out_range, tx_rgb, vpp_index);
+		nac_program_post_lut3d_vsync(gamut_mode, out_range,
+					     tx_rgb, true, vpp_index);
+		{
+			int want_dither = READ_ONCE(nac_cfg.dither_8bit) ? 1 : 0;
+
+			if (want_dither != nac_rt.applied_dither) {
+				vpp_dither_bits_comp_mode(want_dither != 0);
+				nac_rt.applied_dither = want_dither;
+			}
+		}
+		WRITE_ONCE(nac_rt.hdr10p_active, 0);
+		WRITE_ONCE(nac_rt.signal_mode, 7);
+		nac_rt.frames++;
+		nac_rt.last_vsync_jiffies = jiffies;
+		WRITE_ONCE(nac_rt.active, 1);
 		return;
 	}
 
@@ -983,10 +1364,6 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 
 	peak_nits = nac_rt.smooth_peak_q8 >> 8;
 	avg_nits = nac_rt.smooth_avg_q8 >> 8;
-
-	out_range = READ_ONCE(nac_cfg.output_range);
-	gamut_mode = READ_ONCE(nac_cfg.gamut_mode);
-	hdr10p_manual = READ_ONCE(nac_cfg.hdr10p_mode);
 
 	memset(&lut_param, 0, sizeof(lut_param));
 	lut_param.lut_on = 1;
@@ -1046,8 +1423,8 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 	{
 		bool tx_rgb = nac_effective_tx_rgb();
 
-		nac_program_preblend_gamut(b->gmut_coef, gamut_mode, out_range,
-					   tx_rgb, vpp_index);
+		nac_program_preblend_gamut(b->gmut_coef, NULL, gamut_mode,
+					   out_range, tx_rgb, vpp_index);
 		nac_program_post_lut3d_vsync(gamut_mode, out_range,
 					     tx_rgb, true, vpp_index);
 	}
@@ -1174,6 +1551,7 @@ static void nac_lut3d_sram_work_fn(struct work_struct *work)
 static void nac_parse_kv_config(const char *buf, size_t count)
 {
 	int was_en = READ_ONCE(nac_cfg.enable);
+	int was_tvled = READ_ONCE(nac_cfg.tvled_dtm);
 	int was_sdr_lut = READ_ONCE(nac_cfg.sdr_lut3d_en);
 	bool policy_changed = false;
 	char *kbuf, *cur, *line;
@@ -1199,6 +1577,8 @@ static void nac_parse_kv_config(const char *buf, size_t count)
 			WRITE_ONCE(nac_cfg.enable, nv);
 			if (!nv) {
 				WRITE_ONCE(nac_rt.active, 0);
+				WRITE_ONCE(nac_rpu_live_slot, -1);
+				nac_rt.last_rpu_shot_hash = 0;
 				nac_vpp_on_vdin0_vsync();
 			}
 		} else if (!strcmp(line, "lldv_dtm")) {
@@ -1206,6 +1586,15 @@ static void nac_parse_kv_config(const char *buf, size_t count)
 			if (nv != READ_ONCE(nac_cfg.lldv_dtm))
 				policy_changed = true;
 			WRITE_ONCE(nac_cfg.lldv_dtm, nv);
+		} else if (!strcmp(line, "tvled_dtm")) {
+			nv = val ? 1 : 0;
+			if (nv != READ_ONCE(nac_cfg.tvled_dtm))
+				policy_changed = true;
+			WRITE_ONCE(nac_cfg.tvled_dtm, nv);
+			if (!nv) {
+				WRITE_ONCE(nac_rpu_live_slot, -1);
+				nac_rt.last_rpu_shot_hash = 0;
+			}
 		} else if (!strcmp(line, "hdr10p_mode")) {
 			nv = val ? 1 : 0;
 			if (nv != READ_ONCE(nac_cfg.hdr10p_mode))
@@ -1271,6 +1660,9 @@ static void nac_parse_kv_config(const char *buf, size_t count)
 				mutex_unlock(&nac_lut3d_hw_mtx);
 				policy_changed = true;
 			}
+		} else if (!strcmp(line, "rpu_reset")) {
+			if (val)
+				nac_vpp_reset_hw_rpu();
 		} else if (!strcmp(line, "ll422_carrier")) {
 			WRITE_ONCE(nac_cfg.ll422_carrier, val ? 1 : 0);
 		} else if (!strcmp(line, "tx_rgb")) {
@@ -1296,16 +1688,40 @@ static void nac_parse_kv_config(const char *buf, size_t count)
 		mutex_unlock(&nac_lut3d_hw_mtx);
 	}
 
-	/* Never fire SIG_FORCE_CHG during an active GPU 81³ 12-bit YUV422
+	/* Never fire SIG_FORCE_CHG during an active GPU 81³/97³ 12-bit YUV422
 	 * byte-carrier session, or OSD1_HDR2_MATRIXI_EN_CTRL (0x38db) will clobber
 	 * the byte carrier. Only mark policy_dirty when VPP DTM or VPP SDR LUT3D
 	 * was or is active outside ll422_carrier.
 	 */
 	if (policy_changed && !READ_ONCE(nac_cfg.ll422_carrier) &&
-	    (was_en || was_sdr_lut ||
-	     READ_ONCE(nac_cfg.enable) || READ_ONCE(nac_cfg.sdr_lut3d_en)))
+	    (was_en || was_tvled || was_sdr_lut ||
+	     READ_ONCE(nac_cfg.enable) || READ_ONCE(nac_cfg.tvled_dtm) ||
+	     READ_ONCE(nac_cfg.sdr_lut3d_en)))
 		WRITE_ONCE(nac_cfg.policy_dirty, 1);
 	kfree(kbuf);
+}
+
+static bool nac_try_commit_rpu_live(const void *buf, size_t len)
+{
+	const struct nac_vpp_rpu_live *rl = buf;
+	unsigned long flags;
+	int next_slot;
+
+	if (len != sizeof(*rl) || rl->magic != NAC_VPP_RPU_LIVE_MAGIC ||
+	    rl->version != NAC_VPP_RPU_LIVE_VERSION)
+		return false;
+
+	spin_lock_irqsave(&nac_vpp_cfg_lock, flags);
+	if (!(rl->flags & 1u)) {
+		WRITE_ONCE(nac_rpu_live_slot, -1);
+	} else {
+		next_slot = (nac_rpu_live_slot < 0) ? 0 : ((nac_rpu_live_slot + 1) & 1);
+		memcpy(&nac_rpu_live_slots[next_slot], rl, sizeof(*rl));
+		smp_wmb();
+		WRITE_ONCE(nac_rpu_live_slot, next_slot);
+	}
+	spin_unlock_irqrestore(&nac_vpp_cfg_lock, flags);
+	return true;
 }
 
 static bool nac_try_commit_lut3d_blob(const void *buf, size_t len)
@@ -1371,14 +1787,15 @@ ssize_t nac_vpp_cfg_show(struct class *cla, struct class_attribute *attr, char *
 	(void)cla;
 	(void)attr;
 	return scnprintf(buf, PAGE_SIZE,
-		"enable=%d\nlldv_dtm=%d\nhdr10p_mode=%d\noutput_range=%d\n"
+		"enable=%d\nlldv_dtm=%d\ntvled_dtm=%d\nhdr10p_mode=%d\noutput_range=%d\n"
 		"adapt_speed=%d\ngenlock=%d\ndither_8bit=%d\ngamut_mode=%d\n"
 		"lut3d_en=%d\nsdr_lut3d_en=%d\nlut3d_loaded=%d\nlut3d_sram_slot=%d\n"
 		"lut3d_slots=%d,%d,%d\nlut3d_active=%d\nlut3d_active_slot=%d\n"
 		"ll422_carrier=%d\ntx_rgb=%d\n"
-		"peak_nits=%u\nblob_ready=%d\nblob_size=%zu\n",
+		"peak_nits=%u\nblob_ready=%d\nblob_size=%zu\nrpu_live_size=%zu\n",
 		READ_ONCE(nac_cfg.enable),
 		READ_ONCE(nac_cfg.lldv_dtm),
+		READ_ONCE(nac_cfg.tvled_dtm),
 		READ_ONCE(nac_cfg.hdr10p_mode),
 		READ_ONCE(nac_cfg.output_range),
 		READ_ONCE(nac_cfg.adapt_speed),
@@ -1398,7 +1815,8 @@ ssize_t nac_vpp_cfg_show(struct class *cla, struct class_attribute *attr, char *
 		READ_ONCE(nac_cfg.tx_rgb),
 		READ_ONCE(nac_cfg.peak_nits),
 		READ_ONCE(nac_vpp_active_slot) >= 0 ? 1 : 0,
-		sizeof(struct nac_vpp_blob));
+		sizeof(struct nac_vpp_blob),
+		sizeof(struct nac_vpp_rpu_live));
 }
 
 ssize_t nac_vpp_cfg_store(struct class *cla, struct class_attribute *attr,
@@ -1414,7 +1832,8 @@ ssize_t nac_vpp_cfg_store(struct class *cla, struct class_attribute *attr,
 		return 0;
 
 	/* Direct full-blob write or chunked sysfs (PAGE_SIZE=4096) binary upload */
-	if (nac_try_commit_blob(buf, count) ||
+	if (nac_try_commit_rpu_live(buf, count) ||
+	    nac_try_commit_blob(buf, count) ||
 	    nac_try_commit_lut3d_blob(buf, count)) {
 		mutex_lock(&nac_staging_mtx);
 		nac_staging_len = 0;
@@ -1432,6 +1851,8 @@ ssize_t nac_vpp_cfg_store(struct class *cla, struct class_attribute *attr,
 			nac_staging_expected = sizeof(struct nac_vpp_blob);
 		else if (magic == NAC_VPP_LUT3D_MAGIC)
 			nac_staging_expected = sizeof(struct nac_vpp_lut3d_blob);
+		else if (magic == NAC_VPP_RPU_LIVE_MAGIC)
+			nac_staging_expected = sizeof(struct nac_vpp_rpu_live);
 		else
 			nac_staging_expected = 0;
 	}
@@ -1445,8 +1866,10 @@ ssize_t nac_vpp_cfg_store(struct class *cla, struct class_attribute *attr,
 			if (nac_staging_len == nac_staging_expected) {
 				if (nac_staging_expected == sizeof(struct nac_vpp_blob))
 					nac_try_commit_blob(nac_staging_buf, nac_staging_len);
-				else
+				else if (nac_staging_expected == sizeof(struct nac_vpp_lut3d_blob))
 					nac_try_commit_lut3d_blob(nac_staging_buf, nac_staging_len);
+				else
+					nac_try_commit_rpu_live(nac_staging_buf, nac_staging_len);
 				nac_staging_len = 0;
 				nac_staging_expected = 0;
 			}
@@ -1465,14 +1888,14 @@ ssize_t nac_vpp_cfg_store(struct class *cla, struct class_attribute *attr,
 ssize_t nac_vpp_status_show(struct class *cla, struct class_attribute *attr, char *buf)
 {
 	static const char * const sig_names[] = {
-		"none", "sdr", "hdr10", "hdr10plus", "hlg", "lldv", "sdr2020"
+		"none", "sdr", "hdr10", "hdr10plus", "hlg", "lldv", "sdr2020", "tvled_dv"
 	};
 	static const char * const gamut_names[] = {
 		"bt2020", "bt709", "p3_d65"
 	};
 	int active = READ_ONCE(nac_rt.active);
 	int lut_hw = READ_ONCE(nac_rt.lut3d_hw_active);
-	int sm = clamp_t(int, READ_ONCE(nac_rt.signal_mode), 0, 6);
+	int sm = clamp_t(int, READ_ONCE(nac_rt.signal_mode), 0, 7);
 	int gm = clamp_t(int, READ_ONCE(nac_cfg.gamut_mode), 0, 2);
 	int out_r = READ_ONCE(nac_cfg.output_range);
 
@@ -1488,6 +1911,7 @@ ssize_t nac_vpp_status_show(struct class *cla, struct class_attribute *attr, cha
 	return scnprintf(buf, PAGE_SIZE,
 		"active=%d\n"
 		"lldv_dtm=%d\n"
+		"tvled_dtm=%d\n"
 		"signal_mode=%s\n"
 		"hdr10p_active=%d\n"
 		"output_range=%s\n"
@@ -1507,6 +1931,7 @@ ssize_t nac_vpp_status_show(struct class *cla, struct class_attribute *attr, cha
 		"frames=%llu\n",
 		active,
 		READ_ONCE(nac_cfg.lldv_dtm),
+		READ_ONCE(nac_cfg.tvled_dtm),
 		sig_names[sm],
 		READ_ONCE(nac_rt.hdr10p_active),
 		out_r ? "hdr10_peak" : "sdr",
@@ -1524,4 +1949,98 @@ ssize_t nac_vpp_status_show(struct class *cla, struct class_attribute *attr, cha
 		READ_ONCE(nac_gl.err_lines),
 		get_tvin_delay(),
 		nac_rt.frames);
+}
+
+ssize_t nac_rpu_status_show(struct class *cla, struct class_attribute *attr, char *buf)
+{
+	struct nac_dvm_meta m;
+	unsigned long flags;
+	u64 ok_cnt, bad_cnt, live_hash = 0;
+	u32 streak, seq, rsize, w, h;
+	int have_valid, rslot, live_active = 0;
+
+	(void)cla;
+	(void)attr;
+	spin_lock_irqsave(&nac_hw_rpu_lock, flags);
+	ok_cnt = nac_hw_rpu.crc_ok_cnt;
+	bad_cnt = nac_hw_rpu.crc_bad_cnt;
+	streak = nac_hw_rpu.crc_bad_streak;
+	seq = nac_hw_rpu.seq;
+	rsize = nac_hw_rpu.raw_size;
+	w = nac_hw_rpu.width;
+	h = nac_hw_rpu.height;
+	have_valid = nac_hw_rpu.have_valid;
+	m = nac_hw_rpu.meta;
+	spin_unlock_irqrestore(&nac_hw_rpu_lock, flags);
+
+	rslot = READ_ONCE(nac_rpu_live_slot);
+	if (rslot >= 0 && (nac_rpu_live_slots[rslot & 1].flags & 1u)) {
+		live_active = 1;
+		live_hash = nac_rpu_live_slots[rslot & 1].shot_hash;
+	}
+
+	return scnprintf(buf, PAGE_SIZE,
+		"have_valid=%d\n"
+		"crc_ok=%llu\n"
+		"crc_bad=%llu\n"
+		"crc_bad_streak=%u\n"
+		"seq=%u\n"
+		"size=%u\n"
+		"width=%u\n"
+		"height=%u\n"
+		"cm_version=%u\n"
+		"signal_cs=%u\n"
+		"src_min_pq=%u\n"
+		"src_max_pq=%u\n"
+		"l1_min=%u\n"
+		"l1_max=%u\n"
+		"l1_avg=%u\n"
+		"trims=%u\n"
+		"l8_trims=%u\n"
+		"has_l5=%u\n"
+		"l5_bars=%u,%u,%u,%u\n"
+		"shot_hash=0x%016llx\n"
+		"live_active=%d\n"
+		"live_shot_hash=0x%016llx\n",
+		have_valid,
+		ok_cnt,
+		bad_cnt,
+		streak,
+		seq,
+		rsize,
+		w,
+		h,
+		have_valid ? m.cm_version : 0u,
+		have_valid ? m.signal_color_space : 0u,
+		have_valid ? m.source_min_pq : 0u,
+		have_valid ? m.source_max_pq : 0u,
+		have_valid ? m.eff_min : 0u,
+		have_valid ? m.eff_max : 0u,
+		have_valid ? m.eff_avg : 0u,
+		have_valid ? m.num_l2 : 0u,
+		have_valid ? m.num_l8 : 0u,
+		have_valid ? m.has_l5 : 0u,
+		have_valid ? m.l5_left : 0u,
+		have_valid ? m.l5_right : 0u,
+		have_valid ? m.l5_top : 0u,
+		have_valid ? m.l5_bottom : 0u,
+		have_valid ? m.shot_hash : 0ULL,
+		live_active,
+		live_hash);
+}
+
+ssize_t nac_rpu_raw_show(struct class *cla, struct class_attribute *attr, char *buf)
+{
+	unsigned long flags;
+	u32 n = 0;
+
+	(void)cla;
+	(void)attr;
+	spin_lock_irqsave(&nac_hw_rpu_lock, flags);
+	if (nac_hw_rpu.have_valid && nac_hw_rpu.raw_size <= NAC_RPU_MAX_BYTES) {
+		n = nac_hw_rpu.raw_size;
+		memcpy(buf, nac_hw_rpu.raw, n);
+	}
+	spin_unlock_irqrestore(&nac_hw_rpu_lock, flags);
+	return (ssize_t)n;
 }

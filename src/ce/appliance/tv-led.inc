@@ -26,10 +26,36 @@ static bool tv_led_line(const char *path, const char *text)
     return found;
 }
 
+static bool tv_led_mapping_requested(void)
+{
+    const char *rp = getenv("NAC_MAPPING_REQ_PATH");
+    if (access(rp && *rp ? rp : "/run/night-arc-mapping-request", F_OK) == 0)
+        return true;
+    const char *pp = getenv("NAC_PRESERVE_MAPPING_PATH");
+    if (access(pp && *pp ? pp : "/run/nac-preserve-mapping.until", F_OK) == 0)
+        return true;
+    const char *mp = getenv("NAC_MANUAL_PASSTHROUGH_PATH");
+    bool manual_pt = (access(mp && *mp ? mp : "/run/night-arc/manual-passthrough-override", F_OK) == 0);
+    const char *pol = getenv("NAC_VPP_POLICY_PATH");
+    FILE *fp = fopen(pol && *pol ? pol : "/run/night-arc/vpp-policy.env", "r");
+    bool map_en = false, def_map = false;
+    if (fp) {
+        char line[128];
+        while (fgets(line, sizeof(line), fp)) {
+            if (!strncmp(line, "MAPPING_ENABLED=1", 17)) map_en = true;
+            else if (!strncmp(line, "DEFAULT_MAPPING=1", 17)) def_map = true;
+        }
+        fclose(fp);
+    }
+    return map_en || (!manual_pt && def_map);
+}
+
 static bool tv_led_wanted(const rx_info *rx)
 {
-    return rx->rx_rgb && rx->depth == 8 &&
-        tv_led_line(NAC_RX_HDR, "DolbyVision-Std") &&
+    const char *hdr_p = getenv("NAC_RX_HDR_PATH");
+    return !tv_led_mapping_requested() &&
+        rx && !rx->rx_yuv422 && (rx->rx_rgb || rx->rx_cs == 0 || rx->rx_cs == 2) &&
+        tv_led_line(hdr_p && *hdr_p ? hdr_p : NAC_RX_HDR, "DolbyVision-Std") &&
         tv_led_line(NAC_TX "dv_cap", "DV_RGB_444_8BIT");
 }
 

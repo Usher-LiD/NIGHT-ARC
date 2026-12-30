@@ -23,14 +23,14 @@ ce_cc=("$tc/bin/aarch64-libreelec-linux-gnu-gcc")
 if [[ ! -x /home/cube3/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain/bin/ccache && -x "$tc/bin/aarch64-libreelec-linux-gnu-gcc-16.2.0" ]]; then
     ce_cc=("$tc/bin/aarch64-libreelec-linux-gnu-gcc-16.2.0" "--sysroot=$tc/aarch64-libreelec-linux-gnu/sysroot")
 fi
-"${ce_cc[@]}" -O2 -shared -fPIC \
+"${ce_cc[@]}" -std=c11 -O2 -shared -fPIC \
     -I "$pl/source/src/include" -I "$pl/build/src/include" \
-    "$gpu/ll422-chain-probe.c" "$gpu/scene-stats.c" \
-    -L "$pl/build/src" -lplacebo -Wl,-rpath,'$ORIGIN' -o "$work/chain.so"
+    "$gpu/ll422-chain-probe.c" "$gpu/scene-stats.c" "$gpu/nac_dvcurve.c" \
+    -L "$pl/build/src" -lplacebo -lm -Wl,-rpath,'$ORIGIN' -o "$work/chain.so"
 cd "$work"
 sha256sum -c <<'SUMS'
 b0632fb006723c383d3760ad92c0f627717ab4ef63d5c9ae2969ef8f9d266f08  display.so
 ce426eed00d94faafdec7b9b973efd2fd8b26fca13b7f2d83a60edd9bcc6b419  nac-ll422-queue-tvin.so
-7e5720e1d84625fe7fd47d1a5fc2724db4b66e74df813d8289142aadc19c9dbe  chain.so
+a389c61beaa85fec26c65fc205e6ffdf2563435d27003e70555e5ea754945e71  chain.so
 SUMS
 install -m 755 display.so nac-ll422-queue-tvin.so chain.so "$dest/"

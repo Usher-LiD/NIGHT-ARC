@@ -190,7 +190,7 @@ class DefaultMappingSuite(unittest.TestCase):
                     self.assertEqual(backend.active_mapping_engine(), "none")
                     self.assertFalse(backend.should_auto_enable_mapping())
 
-                # 2. Dolby Vision TV-LED (DolbyVision-Std) MUST NEVER auto-map!
+                # 2. Dolby Vision TV-LED (DolbyVision-Std): 4K24 RGB/444 non-HDCP -> GPU RPU; 4K60 -> VPP RPU!
                 backend._LAST_LIVE_HDR = (None, None, 0.0)
                 hdr_file.write_text("DolbyVision-Std\n")
                 live_rx[0] = {
@@ -199,8 +199,12 @@ class DefaultMappingSuite(unittest.TestCase):
                     "HDR EOTF": "SDR", "Dolby Vision": "1", "_live_hw": "1",
                 }
                 self.assertEqual(backend.input_hdr_text(live_rx[0]), "Dolby Vision（TV-LED）")
-                self.assertEqual(backend.active_mapping_engine(), "none")
-                self.assertFalse(backend.should_auto_enable_mapping())
+                self.assertEqual(backend.active_mapping_engine(), "gpu")
+                self.assertTrue(backend.should_auto_enable_mapping())
+                live_rx[0]["Frame Rate"] = "5994"
+                self.assertEqual(backend.active_mapping_engine(), "vpp")
+                self.assertTrue(backend.should_auto_enable_mapping())
+                map_req.unlink(missing_ok=True)
 
                 # 3. 4K24 YUV422 non-HDCP HDR10 -> GPU 81³: run_film pre-arms MAPPING_REQUEST!
                 backend._LAST_LIVE_HDR = (None, None, 0.0)
@@ -423,9 +427,14 @@ int main(void) {
     nac_vpp_arm_default_mapping_if_needed(0, 0, 0);
     assert(access(req, F_OK) != 0);
 
-    /* 2. TV-LED transition never arms mapping even with DEFAULT_MAPPING=1 */
+    /* 2. TV-LED transition arms mapping with tvled_dtm=1 and lldv_dtm=0 when DEFAULT_MAPPING=1 */
     nac_vpp_arm_default_mapping_if_needed(1, 0, 1);
-    assert(access(req, F_OK) != 0);
+    assert(access(req, F_OK) == 0);
+    assert(nac_vpp_cfg_enable_state() == 1);
+    assert(nac_vpp_lldv_dtm_cfg() == 0);
+    assert(nac_vpp_tvled_dtm_cfg() == 1);
+    unlink(req);
+    { FILE *fc0 = fopen(cfg, "w"); assert(fc0); fputs("enable=0 lldv_dtm=0 tvled_dtm=0\n", fc0); fclose(fc0); }
 
     /* 3. 4K60 SDR menu -> 4K24 HDCP HDR10 internal switch BEFORE Python updates TX_MODE_HZ=60:
      *    arms MAPPING_REQUEST + VPP enable=1 lldv_dtm=0, and picks MAPPED_TX_LO (cs=0 RGB, depth=8)! */

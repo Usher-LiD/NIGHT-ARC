@@ -1,6 +1,7 @@
 """Paint only the lower-left rectangle of the live controller's framebuffer."""
 import mmap
 import os
+import re
 import sys
 import ctypes
 import json
@@ -11,6 +12,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from settings import (ROOT, TABS, SYSTEM_PAGES, Settings, EDIT_LABELS, ENTER, BACK,
                       VIDEO_SWITCHES, DEFAULT_MAPPING_SWITCH, DEPTH_SWITCH, GAMUT_SWITCH,
+                      EDID_SWITCH, DV_EDID_OPTIONS, DV_RPU_MODE_SWITCH, DV_RPU_MODE_OPTIONS, DV_TRIMS_SWITCH,
                       LUT3D_SWITCH, LUT3D_FILE_SWITCH, LUT3D_SLOT_ROW_NAMES, LUT3D_SLOT_GAMMA_NAMES,
                       LUT3D_TRC_KEYS, LUT3D_TRC_OPTIONS, lut3d_status_value, lut3d_route_banner,
                       option_text, CURVE_CHOICES,
@@ -18,7 +20,7 @@ from settings import (ROOT, TABS, SYSTEM_PAGES, Settings, EDIT_LABELS, ENTER, BA
                       VPP_ADAPT_SPEED_SWITCH, VPP_GENLOCK_SWITCH, VPP_LOW_LATENCY_OPTIONS,
                       VPP_LOW_LATENCY_HINTS, VPP_OUTPUT_RANGE_OPTIONS, VPP_HIGHLIGHT_COLOR_OPTIONS,
                       VPP_ADAPT_SPEED_OPTIONS, vpp_low_latency_mode_value, vpp_engine_active_value)
-from backend import display_route, fields, SDR_GAMUT_OPTIONS
+from backend import display_route, fields, SDR_GAMUT_OPTIONS, live_rpu_telemetry
 
 _PICKER_OPTIONS={
     "sdr_gamut":SDR_GAMUT_OPTIONS,
@@ -26,7 +28,50 @@ _PICKER_OPTIONS={
     "vpp_output_range":VPP_OUTPUT_RANGE_OPTIONS,
     "vpp_highlight_color":VPP_HIGHLIGHT_COLOR_OPTIONS,
     "vpp_adapt_speed":VPP_ADAPT_SPEED_OPTIONS,
+    "dv_rpu_mode":DV_RPU_MODE_OPTIONS,
+    "edid_switch":DV_EDID_OPTIONS,
 }
+
+_ATOMIC_COMPOUND_RE=re.compile(
+    r"Dolby\s+Vision|NIGHT\s+ARC|Gamma\s+2\.[24]|BT\.2446\s+A|"
+    r"ST\s+2094-(?:10|40)|Linear\s+(?:light|\(PQ\))|(?:YUV|RGB)\s+4:[24]:[024]|"
+    r"HDCP\s+[12]\.[24]|HDMI\s+(?:IN|Input|Output)|TV\s+OSD|"
+    r"(?:DV|HDR10\+?)\s+\(",
+    re.IGNORECASE,
+)
+
+
+def _is_inside_atomic(s,idx):
+    for m in _ATOMIC_COMPOUND_RE.finditer(s):
+        if m.start()<idx<m.end():
+            return True
+    return False
+
+
+def _paren_depth_at(s,idx):
+    depth=0
+    for ch in s[:idx]:
+        if ch in "(（":
+            depth+=1
+        elif ch in ")）" and depth>0:
+            depth-=1
+    return depth
+
+
+def _safe_compound_cut(s,idx,floor=1):
+    for m in _ATOMIC_COMPOUND_RE.finditer(s):
+        if m.start()<idx<m.end() and m.start()>floor:
+            idx=m.start()
+            break
+    if idx<len(s) and idx>floor:
+        is_tok=lambda ch: ch.isascii() and (ch.isalnum() or ch in ".+-%")
+        if is_tok(s[idx-1]) and is_tok(s[idx]):
+            back=idx
+            while back>floor and is_tok(s[back-1]):
+                back-=1
+            if back>floor:
+                return back
+    return idx
 
 
 def output_ink():
@@ -141,7 +186,7 @@ class Overlay(Settings):
 
     def _video_viewport_first(self,visible=None):
         if visible is None:
-            visible=max(19,len(self.rows))
+            visible=min(21,len(self.rows))
         max_first=max(0,len(self.rows)-visible)
         scroll=getattr(self,"video_scroll",0)
         if self.index<scroll:
@@ -156,7 +201,13 @@ class Overlay(Settings):
         rows=[("处理方式",display_route(),None) if k=="当前画面" else (k,v,a)
               for k,v,a in super().status_rows()]
         hdmi_in=next((v for k,v,_ in rows if k=="HDMI 输入"),"等待信号")
+        in_fmt=next((v for k,v,_ in rows if k=="输入格式"),"")
         gamut="--" if hdmi_in=="等待信号" else self.input_gamut(202).decode("ascii")
+        if hdmi_in!="等待信号" and gamut=="--":
+            import backend as _backend
+            fn=getattr(_backend,"resolve_input_gamut",None)
+            if callable(fn):
+                gamut=fn(in_fmt=in_fmt,vdin_gamut=gamut)
         rows.insert(2,("输入色域","未声明或未锁定" if gamut=="--" else gamut,None))
         rows.append(("局域网",network_status(),None))
         return rows
@@ -276,6 +327,9 @@ class Overlay(Settings):
                     search_end=min(len(full),cut+(0 if keep_sep else len(sep)))
                     pos=full.rfind(sep,min_pos,search_end+1)
                     while pos>=min_pos:
+                        if sep==" " and _is_inside_atomic(full,pos):
+                            pos=full.rfind(sep,min_pos,pos)
+                            continue
                         end1=pos+(len(sep.rstrip()) if keep_sep else 0)
                         l1=full[:end1].rstrip()
                         l2=full[pos+len(sep):].lstrip(" ·")
@@ -286,18 +340,8 @@ class Overlay(Settings):
                                 l2+="…"
                             return [l1,l2] if l2 else [l1]
                         pos=full.rfind(sep,min_pos,pos)
-            # Avoid splitting an ASCII word/number token (e.g. BT.2020, HDR10+, 12-bit)
-            def _safe_ascii_cut(s, idx, floor=1):
-                if idx < len(s) and idx > floor:
-                    is_tok = lambda ch: ch.isascii() and (ch.isalnum() or ch in ".+-%")
-                    if is_tok(s[idx - 1]) and is_tok(s[idx]):
-                        back = idx
-                        while back > floor and is_tok(s[back - 1]):
-                            back -= 1
-                        if back > floor:
-                            return back
-                return idx
-            safe_cut=_safe_ascii_cut(full,cut,1)
+            # Avoid splitting compound terms (Dolby Vision, NIGHT ARC) or ASCII word/number tokens
+            safe_cut=_safe_compound_cut(full,cut,1)
             l1=full[:safe_cut].rstrip()
             l2=full[safe_cut:].lstrip()
             if f.getlength(l2)>max_px:
@@ -379,12 +423,23 @@ class Overlay(Settings):
                     24*z-(bounds[1]+bounds[3])/2)
             color="#97dbff" if i==self.tab else "#c3d0da"
             d.text(origin,tab,font=self.font[19],fill=ink.get(color,color))
-        values={k:str(v) for k,v,_ in (self.rows if self.tab==0 else self.overview_rows())}
+        values={k:str(v) for k,v,_ in (self.rows if self.tab==0 else (getattr(self,"overview",None) or self.overview_rows()))}
         def value(key):
             return values.get(key,"—")
         vpp_active=vpp_engine_active_value()
         pic_lines=["当前处理  "+value("画面处理"),
                    "HDCP 状态  "+value("HDCP 状态")]
+        rpu_ov=live_rpu_telemetry()
+        if rpu_ov.get("active"):
+            cm_v=rpu_ov.get("cm_version","CMv2.9")
+            p_nit=int(rpu_ov.get("l1_peak_nits") or 0)
+            a_nit=int(rpu_ov.get("l1_avg_nits") or 0)
+            if p_nit>0:
+                pic_lines.append(f"杜比 RPU  {cm_v} · L1 {p_nit}/{a_nit} nit")
+            else:
+                pic_lines.append(f"杜比 RPU  {cm_v} · {rpu_ov.get('tunnel_space','IPT')}")
+        elif rpu_ov.get("dvfix_active"):
+            pic_lines.append("链路自愈  已降级 LLDV")
         if vpp_active:
             pic_lines.append("锁相与延迟  "+value("锁相与延迟"))
         pic_lines.append("建议前端音频延迟  "+value("建议前端音频延迟"))
@@ -413,31 +468,41 @@ class Overlay(Settings):
             cut=len(text)
             while cut>min_pos+1 and font.getlength(text[:cut])>max_px:
                 cut-=1
-            # Prefer natural clause/list separators so complete tokens stay intact.
-            best_pos=-1
-            best_keep=False
-            best_len=0
-            for sep,keep_sep in ((" · ",False),("、",True),("，",True),(", ",True),(" / ",False),(" ",False)):
-                search_end=min(len(text),cut+(0 if keep_sep else len(sep)))
-                pos=text.rfind(sep,min_pos,search_end+1)
-                if pos>=min_pos:
-                    end1=pos+(len(sep.rstrip()) if keep_sep else 0)
-                    if end1>min_pos and font.getlength(text[:end1].rstrip())<=max_px and pos>best_pos:
-                        best_pos,best_keep,best_len=pos,keep_sep,len(sep)
-            if best_pos>=min_pos:
-                end1=best_pos+(best_len if best_keep else 0)
-                head=text[:end1].rstrip(" ,")
-                tail=text[best_pos+best_len:].lstrip(" ·,、")
-                return head,tail
-            # Never split inside an ASCII word/number token (e.g. BT.2020, HDR10+, 12-bit, LLDV).
-            is_tok=lambda ch: ch.isascii() and (ch.isalnum() or ch in ".+-%")
-            safe_cut=cut
-            if safe_cut<len(text) and safe_cut>min_pos and is_tok(text[safe_cut-1]) and is_tok(text[safe_cut]):
-                back=safe_cut
-                while back>min_pos and is_tok(text[back-1]):
-                    back-=1
-                if back>min_pos:
-                    safe_cut=back
+            # Tier 1: top-level list/clause separators outside parentheses.
+            # Tier 2: word/slash breaks outside parentheses and outside atomic compounds (e.g. Dolby Vision).
+            # Tier 3: inside-parentheses fallback, still never splitting atomic compounds.
+            tiers=(
+                (((" · ",False),("、",True),("，",True),(", ",True),("；",True),("; ",True)),True),
+                (((" / ",False),(" ",False)),True),
+                (((" · ",False),(" / ",False),(" ",False)),False),
+            )
+            for tier_seps,require_top_level in tiers:
+                best_pos=-1
+                best_keep=False
+                best_len=0
+                for sep,keep_sep in tier_seps:
+                    search_end=min(len(text),cut+(0 if keep_sep else len(sep)))
+                    pos=text.rfind(sep,min_pos,search_end+1)
+                    while pos>=min_pos:
+                        if require_top_level and _paren_depth_at(text,pos)>0:
+                            pos=text.rfind(sep,min_pos,pos)
+                            continue
+                        if sep==" " and _is_inside_atomic(text,pos):
+                            pos=text.rfind(sep,min_pos,pos)
+                            continue
+                        end1=pos+(len(sep.rstrip()) if keep_sep else 0)
+                        if end1>min_pos and font.getlength(text[:end1].rstrip())<=max_px:
+                            if pos>best_pos:
+                                best_pos,best_keep,best_len=pos,keep_sep,len(sep)
+                            break
+                        pos=text.rfind(sep,min_pos,pos)
+                if best_pos>=min_pos:
+                    end1=best_pos+(best_len if best_keep else 0)
+                    head=text[:end1].rstrip(" ,")
+                    tail=text[best_pos+best_len:].lstrip(" ·,、")
+                    return head,tail
+            # Never split inside an atomic compound (Dolby Vision, NIGHT ARC) or ASCII token.
+            safe_cut=_safe_compound_cut(text,cut,min_pos)
             return text[:safe_cut].rstrip(),text[safe_cut:].lstrip()
 
         def wrap_status_lines(raw_lines,width):
@@ -484,11 +549,17 @@ class Overlay(Settings):
             for (title,lines),x,width in zip(sections,(18,33+left),(left-6,674-left)):
                 text(x+(width-self.font[19].getlength(title)/z)/2,top,title,19,"#97dbff")
                 y=top+24
-                for line in wrap_status_lines(lines,width):
+                wrapped=wrap_status_lines(lines,width)
+                avail_h=limit_y-y
+                if len(wrapped)>1 and (len(wrapped)-1)*line_step+16>avail_h:
+                    step=max(17,(avail_h-16)//(len(wrapped)-1))
+                else:
+                    step=line_step
+                for line in wrapped:
                     if y+16>limit_y:
                         break
                     text(x,y,line,16,limit=width)
-                    y+=line_step
+                    y+=step
             rect(23+left,top+3,1,limit_y-top-3,"#304452")
             if row==0:
                 rect(16,164,688,1,"#304452")
@@ -507,6 +578,10 @@ class Overlay(Settings):
                 cell_text(236,44,pane-256,24,lut3d_route_banner(lut_banner_info),16,"#c3d0da")
                 rect(16,71,pane-32,1,"#304452")
                 row_top,row_height,row_font=78,28,18
+            elif len(self.rows)>=21:
+                row_top,row_height,row_font=43,20,16
+            elif len(self.rows)==20:
+                row_top,row_height,row_font=44,21,16
             elif len(self.rows)>17:
                 row_top,row_height,row_font=44,23,17
             elif len(self.rows)>16:
@@ -514,7 +589,7 @@ class Overlay(Settings):
             else:
                 row_top,row_height,row_font=47,27,18
             first=0 if in_lut_detail else self._video_viewport_first()
-            visible=len(self.rows)-first
+            visible=len(self.rows) if in_lut_detail else min(21,len(self.rows)-first)
             for j,(name,value,action) in enumerate(self.rows[first:first+visible],first):
                 y=row_top+row_height*(j-first)
                 if self.in_list and self.index==j: rect(12,y-1,pane-24,row_height-1,(48,76,96,215))
@@ -563,13 +638,21 @@ class Overlay(Settings):
                 elif row_name==VPP_HIGHLIGHT_COLOR_SWITCH:
                     hint="控制 VPP 高光饱和度滚降，仅 VPP 模式生效"
                 elif row_name==VPP_ADAPT_SPEED_SWITCH:
-                    hint="控制 VPP 帧间亮度平滑响应速度"
+                    hint="TV-LED RPU 信号按帧级切镜实时同步曲线，无需平滑滤波" if row_act is None else "控制 VPP 帧间亮度平滑响应速度"
+                elif row_name==DV_RPU_MODE_SWITCH:
+                    hint="杜比基准完全遵循 RPU 3 锚点与 L2/L8 微调；混合旗舰融合自选高光曲线"
+                elif row_name==DV_TRIMS_SWITCH:
+                    hint="保留调色师针对低亮度目标屏设定的明暗与饱和微调"
+                elif row_name=="映射曲线" and row_act is None:
+                    hint="当前由杜比基准 RPU 接管；切换杜比 RPU 模式可启用自选或混合曲线"
+                elif row_name==EDID_SWITCH:
+                    hint="TV-LED 声明完整内嵌 RPU 隧道（推荐）；不支持的旧链路可选 LLDV"
                 elif row_name==VPP_GENLOCK_SWITCH:
                     hint="微调像素时钟相位防止帧重复或丢帧"
                 elif row_name==DEFAULT_MAPPING_SWITCH:
                     hint="入片时自动进入映射或保持直通（按显示设备记忆）"
                 elif row_name==DEPTH_SWITCH:
-                    hint="下次播放 LLDV 时生效"
+                    hint="下次播放杜比视界时生效"
                 elif row_act=="cec-lipsync":
                     from backend import cec_lipsync_status, suggested_audio_delay_text
                     hint=f"{cec_lipsync_status()} · 建议前端音频延迟 {suggested_audio_delay_text()}"

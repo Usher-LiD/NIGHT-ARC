@@ -33,18 +33,22 @@ BT_ACTIONS = frozenset(("scan-bt", "bt-info", "pair", "connect-bt",
 SESSION_KEYS = ("NIGHT_ARC_PRESENT_SOCKET", "NIGHT_ARC_MANUAL_TRIAL",
                 "NIGHT_ARC_FILM_ENTRY", "NIGHT_ARC_OSD_MAP_START", "NIGHT_ARC_SELECT_FILM",
                 "NIGHT_ARC_LL422_PLAYBACK", "NIGHT_ARC_ATTACHED_PLANE",
-                "NAC_NATIVE_SESSION", "NAC_VPP_ENGINE")
+                "NAC_NATIVE_SESSION", "NAC_VPP_ENGINE", "NAC_TVLED_RPU")
 ASSETS = {"/": ("console-live.html", "text/html"), "/console.css": ("console.css", "text/css"),
           "/console-curves.js": ("console-curves.js", "text/javascript"),
           "/console-live.js": ("console-live.js", "text/javascript")}
-VPP_LOW_LATENCY_OPTIONS = {"auto": "自动（81³ 优先）", "auto_allm": "自动（含 ALLM 游戏联动）", "force": "强制开启"}
+VPP_LOW_LATENCY_OPTIONS = {"auto": "自动（97³ / 81³ 优先）", "auto_allm": "自动（含 ALLM 游戏联动）", "force": "强制开启"}
 DEFAULT_MAPPING_OPTIONS = {"passthrough": "原生直通", "mapped": "自动映射"}
+DV_RPU_MODES = {"dv_ref": "杜比基准", "custom": "自选曲线", "hybrid": "混合旗舰"}
+DV_TRIMS_OPTIONS = {"on": "开启", "off": "关闭"}
 VPP_OUTPUT_RANGE_OPTIONS = {"sdr": "SDR（投影标准）", "hdr10_peak": "HDR10 限峰（电视高亮）"}
 VPP_HIGHLIGHT_COLOR_OPTIONS = {"vivid": "鲜艳保色", "natural": "电影自然", "film": "胶片通透"}
 VPP_ADAPT_SPEED_OPTIONS = {"normal": "标准", "calm": "沉稳防闪烁", "fast": "敏捷响应"}
 LUT3D_ENABLED_OPTIONS = {"on": "开启", "off": "关闭"}
 LUT3D_TRC_OPTIONS = {"auto": "自动识别", "bt1886": "BT.1886", "gamma22": "Gamma 2.2", "gamma24": "Gamma 2.4"}
 VPP_SCREEN_OPTIONS = {
+    "dv_rpu_mode": DV_RPU_MODES,
+    "dv_trims": DV_TRIMS_OPTIONS,
     "vpp_output_range": VPP_OUTPUT_RANGE_OPTIONS,
     "vpp_highlight_color": VPP_HIGHLIGHT_COLOR_OPTIONS,
     "vpp_adapt_speed": VPP_ADAPT_SPEED_OPTIONS,
@@ -269,9 +273,18 @@ def _effective_vpp_output_range(screen, stored, pq_ok):
 def snapshot():
     attached=session()
     signal=dict(backend.status())
+    if "输入色域" not in signal:
+        hdmi_in=signal.get("HDMI 输入","")
+        if hdmi_in and hdmi_in!="等待信号":
+            gamut_fn=getattr(backend,"resolve_input_gamut",None)
+            gamut=gamut_fn(in_fmt=signal.get("输入格式","")) if callable(gamut_fn) else "--"
+            signal["输入色域"]="" if gamut in ("","--","未声明或未锁定") else gamut
+        else:
+            signal["输入色域"]=""
     edid={k:v for k,v,_ in backend.edid_status()}
     route=backend.display_route()
-    curve_key="hdr10plus_choice" if "HDR10+（PQ）" in signal.get("输入格式","") else "ordinary_curve"
+    in_fmt_text=signal.get("输入格式","")
+    curve_key="hdr10plus_choice" if "HDR10+（PQ）" in in_fmt_text else "ordinary_curve"
     try:
         screen=backend.calibration_path()
         values={key:backend.calibration_value(screen,key) for key in OPTIONS if key not in ("curve_choice","ordinary_curve","hdr10plus_choice","curve","gamma","hdr10plus_curve")}
@@ -298,8 +311,9 @@ def snapshot():
         vpp_mode="auto"
     vpp_active=signal.get("vpp_active") if isinstance(signal.get("vpp_active"),bool) else _backend_bool("vpp_engine_active",None)
     if vpp_active is None:
-        vpp_active=(route=="VPP 映射")
-    engine=signal.get("engine") if isinstance(signal.get("engine"),str) else ("vpp" if vpp_active else ("gpu" if route=="81³ 映射" else "passthrough"))
+        vpp_active=getattr(backend,"is_vpp_mapped_route",lambda r: r=="VPP 映射")(route)
+    is_gpu_r=getattr(backend,"is_gpu_mapped_route",lambda r: r=="81³ 映射")(route)
+    engine=signal.get("engine") if isinstance(signal.get("engine"),str) else ("vpp" if vpp_active else ("gpu" if is_gpu_r else "passthrough"))
     hdcp=signal.get("hdcp") if isinstance(signal.get("hdcp"),str) else (_backend_str("hdcp_status_text","") or "—")
     allm=signal.get("allm") if isinstance(signal.get("allm"),bool) else False
     vpp_genlock=_backend_bool("vpp_genlock_enabled",True)
@@ -314,6 +328,12 @@ def snapshot():
     vpp_adapt_speed=raw_adapt if raw_adapt in VPP_ADAPT_SPEED_OPTIONS else "normal"
     raw_def_map=values.get("default_mapping") if isinstance(values.get("default_mapping"),str) else ""
     values["default_mapping"]=raw_def_map if raw_def_map in DEFAULT_MAPPING_OPTIONS else "passthrough"
+    raw_rpu_mode=values.get("dv_rpu_mode") if isinstance(values.get("dv_rpu_mode"),str) else ""
+    values["dv_rpu_mode"]=raw_rpu_mode if raw_rpu_mode in DV_RPU_MODES else "dv_ref"
+    raw_dv_trims=values.get("dv_trims") if isinstance(values.get("dv_trims"),str) else ""
+    values["dv_trims"]=raw_dv_trims if raw_dv_trims in DV_TRIMS_OPTIONS else "on"
+    rpu_fn=getattr(backend,"live_rpu_telemetry",None)
+    rpu_live=rpu_fn(route=route) if callable(rpu_fn) else {"active":False}
     lut3d_fn=getattr(backend,"lut3d_status",None)
     if callable(lut3d_fn):
         try: lut3d=lut3d_fn(screen,route=route)
@@ -346,7 +366,7 @@ def snapshot():
                 vpp_genlock=vpp_genlock, vpp_genlock_status=vpp_genlock_status,
                 sink_hdr10_pq=sink_hdr10_pq, vpp_output_range=vpp_output_range,
                 effective_vpp_output_range=effective_range, vpp_highlight_color=vpp_highlight_color,
-                vpp_adapt_speed=vpp_adapt_speed, lut3d=lut3d)
+                vpp_adapt_speed=vpp_adapt_speed, lut3d=lut3d, rpu=rpu_live)
 
 
 def system_info():

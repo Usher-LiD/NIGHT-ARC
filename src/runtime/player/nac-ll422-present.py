@@ -34,6 +34,13 @@ class RetiredInputNotice(OSError):
     """The VDIN epoch ended before a DMA-BUF was claimed."""
 
 
+class SessionStopRequested(Exception):
+    """Graceful SIGTERM/SIGINT exit requested between un-claimed frames."""
+
+
+STOP_REQUESTED = [False]
+
+
 def _read_rx_session_marker():
     edges = None
     eq_runs = None
@@ -57,12 +64,12 @@ def _read_rx_session_marker():
 
 
 def film_timing():
-    from backend import fields, mapping_timing_422
+    from backend import fields, mapping_timing_422, mapping_timing_tvled
     samples = []
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
         rx = fields(live["RX"] / "info")
-        if mapping_timing_422(rx) and rx.get("Dolby Vision") in ("1", "2"):
+        if (mapping_timing_422(rx) or mapping_timing_tvled(rx)) and rx.get("Dolby Vision") in ("1", "2"):
             samples.append(int(rx["Frame Rate"]))
             if len(samples) == 3:
                 rate = sorted(samples)[1] / 100
@@ -72,7 +79,7 @@ def film_timing():
         else:
             samples.clear()
         time.sleep(.015)
-    raise RuntimeError("LLDV 4:2:2 film timing did not lock before display setup")
+    raise RuntimeError("Dolby Vision film timing did not lock before display setup")
 
 
 @contextmanager
@@ -290,9 +297,42 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
         stages=None
         if args.stage_test:
             words_prog=unpack_program("nac-ll422-tunnel-words.comp")
+        is_tvled = os.environ.get("NAC_TVLED_RPU") == "1"
+        sink_has_std_dv = False
+        if is_tvled:
+            try:
+                sink_has_std_dv = "DV_RGB_444_8BIT" in Path("/sys/class/amhdmitx/amhdmitx0/dv_cap").read_text()
+            except OSError:
+                sink_has_std_dv = False
+        if getattr(m, "frame_policy", None) is not None:
+            m.frame_policy.route_code = (1 if getattr(m, "volume_rgba32f", False) else 2) if is_tvled else 0
+        set_rpu_fn = ext("nac_set_rpu_payload", I, P, P, C.c_size_t, I, I) if is_tvled else None
+        extract_rpu_fn = (
+            ext("nac_extract_rpu_from_top", I, C.c_char_p, C.c_size_t, U, U,
+                C.POINTER(U), P, C.c_size_t, C.POINTER(C.c_uint64), C.POINTER(C.c_uint16))
+            if is_tvled else None
+        )
+        parse_rpu_fn = (
+            ext("nac_parse_rpu_summary", I, P, C.c_size_t,
+                C.POINTER(C.c_uint64), C.POINTER(C.c_uint16), C.POINTER(C.c_int16))
+            if is_tvled else None
+        )
+        rpu_payload_buf = C.create_string_buffer(1024) if is_tvled else None
+        rpu_meta_lines = U(4 if W >= 3840 else (6 if W >= 2560 else 8))
+        rpu_shot_hash = C.c_uint64(0)
+        rpu_info_arr = (C.c_uint16 * 8)()
+        rpu_trim_arr = (C.c_int16 * 6)()
+        top_meta_rows_max = 4 if W >= 3840 else (6 if W >= 2560 else 10)
+        top_read_bytes = top_meta_rows_max * PITCH
+        top_map_bytes = ((top_read_bytes + 4095) // 4096) * 4096
+        rpu_ok_cnt = 0
+        rpu_bad_streak = 0
+        last_applied_rpu_input = None
+        last_published_rpu_key = None
+
         # The test's explicitly qualified TX format is limited BT.2020 NC;
         # the already player-processed signal is interpreted as PQ, no DRM/RPU injected.
-        if args.playback:
+        if args.playback and not is_tvled:
             from hdmi_source import legacy_avi
             avi = legacy_avi()
             if not (avi[1] in (0x63, 0x00, 0x02) and avi[2] in (0, 1, 2)):
@@ -446,6 +486,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
         report["epoch"]=epoch
         textures={}
         identities={}
+        slot_top_maps={}
         @contextmanager
         def preimport(ctl, vdin_fd):
             nonlocal panel_child
@@ -461,6 +502,8 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         if key in identities.values():
                             raise RuntimeError("duplicate preimported slot")
                         textures[slot]=refs.enter_context(import_native_slot(api,dpy,fd,PITCH,H))
+                        if is_tvled:
+                            slot_top_maps[slot]=refs.enter_context(mmap.mmap(fd,top_map_bytes,access=mmap.ACCESS_READ))
                         identities[slot]=key
                         entries.append(dict(slot=slot,inode=stat.st_ino,start_ns=start,end_ns=clock()))
                     finally:
@@ -533,7 +576,20 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             if marks is not None:
                 marks["crc_drained"]=clock()
         def import_frame(idx, with_stats=True):
-            if poll.poll(6500 if not idx else 2000)!=[(ctl.fileno(),select.POLLIN)]:
+            deadline_ms = 6500 if not idx else 2000
+            waited_ms = 0
+            ev = []
+            while waited_ms < deadline_ms:
+                if STOP_REQUESTED[0]:
+                    raise SessionStopRequested()
+                step = min(100, deadline_ms - waited_ms)
+                ev = poll.poll(step)
+                if ev:
+                    break
+                waited_ms += step
+            if ev != [(ctl.fileno(), select.POLLIN)]:
+                if STOP_REQUESTED[0]:
+                    raise SessionStopRequested()
                 raise TimeoutError(f"no VDIN notice at frame {idx}")
             notice=bytearray(32)
             fcntl.ioctl(ctl,live["POP"],notice,True)
@@ -547,6 +603,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                 if error.errno != errno.ESTALE:
                     raise
                 raise RetiredInputNotice(error.errno,error.strerror) from error
+            released = False
             try:
                 if args.preimport:
                     stat=os.fstat(fd)
@@ -554,17 +611,114 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         raise RuntimeError("claimed storage differs from preimported slot")
                 elif slot not in textures:
                     textures[slot]=image_refs.enter_context(import_native_slot(api,dpy,fd,PITCH,H))
+                    if is_tvled:
+                        slot_top_maps[slot]=image_refs.enter_context(mmap.mmap(fd,top_map_bytes,access=mmap.ACCESS_READ))
+                if is_tvled and slot in slot_top_maps:
+                    nonlocal rpu_ok_cnt, rpu_bad_streak, last_applied_rpu_input, last_published_rpu_key
+                    fcntl.ioctl(fd, 0x40086200, struct.pack("=Q", 1))
+                    try:
+                        top_slice = slot_top_maps[slot][:top_read_bytes]
+                    finally:
+                        fcntl.ioctl(fd, 0x40086200, struct.pack("=Q", 5))
+                    plen = extract_rpu_fn(
+                        top_slice, len(top_slice), PITCH, W,
+                        C.byref(rpu_meta_lines), rpu_payload_buf, 1024,
+                        C.byref(rpu_shot_hash), rpu_info_arr,
+                    )
+                    if plen <= 0:
+                        try:
+                            from backend import RPU_SYSFS_RAW, rpu_sysfs_status
+                            rst = rpu_sysfs_status()
+                            if rst.get("valid") == 1 and int(rst.get("len") or 0) > 0:
+                                sys_raw = RPU_SYSFS_RAW.read_bytes()[: int(rst["len"])]
+                                if 71 <= len(sys_raw) <= 1024:
+                                    rpu_payload_buf.raw = sys_raw.ljust(1024, b"\x00")
+                                    if (parse_rpu_fn is not None and
+                                            parse_rpu_fn(rpu_payload_buf, len(sys_raw),
+                                                         C.byref(rpu_shot_hash), rpu_info_arr, rpu_trim_arr) == 1):
+                                        plen = len(sys_raw)
+                                        rpu_meta_lines.value = 4 if W >= 3840 else (6 if W >= 2560 else 8)
+                        except Exception:
+                            plen = 0
+                    if plen > 0:
+                        rpu_ok_cnt += 1
+                        rpu_bad_streak = 0
+                        l5_l, l5_r, l5_t, l5_b = (int(rpu_info_arr[4]), int(rpu_info_arr[5]),
+                                                  int(rpu_info_arr[6]), int(rpu_info_arr[7]))
+                        if l5_l + l5_r >= W - 64:
+                            l5_l = l5_r = 0
+                        if l5_t + l5_b >= H - 64:
+                            l5_t = l5_b = 0
+                        if hasattr(m, "set_tvled_frame_state"):
+                            m.set_tvled_frame_state(True, int(rpu_meta_lines.value), (l5_l, l5_t, W - l5_r, H - l5_b))
+                        if getattr(m, "frame_policy", None) is not None:
+                            m.policy_stats()
+                            rmode_s = m.frame_policy.dv_rpu_mode
+                            trims_s = m.frame_policy.dv_trims
+                        else:
+                            rmode_s, trims_s = "dv_ref", "on"
+                        rmode_i = {"dv_ref": 1, "custom": 2, "hybrid": 3}.get(rmode_s, 1)
+                        trims_i = 0 if trims_s == "off" else 1
+                        rpu_input_key = (int(rpu_shot_hash.value), int(plen), rmode_i, trims_i)
+                        need_apply = (rpu_input_key != last_applied_rpu_input) or not getattr(m, "rpu_frame_active", False)
+                        applied_ok = bool(set_rpu_fn(m.ctx, rpu_payload_buf, plen, rmode_i, trims_i)) if need_apply else True
+                        if applied_ok:
+                            last_applied_rpu_input = rpu_input_key
+                            m.rpu_frame_active = True
+                            m.rpu_scene_key = (
+                                int(rpu_shot_hash.value),
+                                int(plen),
+                                rmode_i,
+                                trims_i,
+                                getattr(m, "display_request", None),
+                                getattr(m, "style", None),
+                                getattr(m, "gamut_request", None),
+                                getattr(m, "lut3d_applied", None),
+                            )
+                            pub_key = (int(rpu_shot_hash.value), rmode_i, trims_i)
+                            if pub_key != last_published_rpu_key:
+                                last_published_rpu_key = pub_key
+                                try:
+                                    from backend import publish_live_rpu_telemetry
+                                    has_trims_now = False
+                                    if parse_rpu_fn is not None and parse_rpu_fn(rpu_payload_buf, plen, None, None, rpu_trim_arr) == 1:
+                                        has_trims_now = bool(rpu_trim_arr[5])
+                                    publish_live_rpu_telemetry(
+                                        engine="gpu",
+                                        grid=97 if getattr(m, "volume_rgba32f", False) else 81,
+                                        shot_hash=f"0x{int(rpu_shot_hash.value):016x}",
+                                        cm_version=int(rpu_info_arr[0]),
+                                        color_space=int(rpu_info_arr[1]),
+                                        l1_peak_nits=int(rpu_info_arr[2]),
+                                        l1_avg_nits=int(rpu_info_arr[3]),
+                                        l5_bars=[l5_l, l5_r, l5_t, l5_b],
+                                        has_trims=has_trims_now,
+                                        trims_enabled=bool(trims_i),
+                                        rpu_mode=rmode_s,
+                                    )
+                                except Exception:
+                                    pass
+                    else:
+                        rpu_bad_streak += 1
                 row["gpu_start_ns"]=clock()
                 unpack(textures[slot])
-                queue_stats=with_stats and not (stages and stages.probe)
+                queue_stats=(not is_tvled) and with_stats and not (stages and stages.probe)
                 with complete(m.queue_frame_stats if queue_stats else None) as (fence,_,seen):
                     if args.tail_probe:
                         row["release_start_ns"]=clock()
                     fcntl.ioctl(ctl,live["RELEASE"],struct.pack("=4Q",epoch,slot,seq,fence))
+                    released = True
                     if args.tail_probe:
                         row["release_end_ns"]=clock()
                     row["input_done_ns"]=seen
             finally:
+                if not released:
+                    try:
+                        with complete() as (emerg_fence, _, _):
+                            fcntl.ioctl(ctl, live["RELEASE"], struct.pack("=4Q", epoch, slot, seq, emerg_fence))
+                            released = True
+                    except Exception as rel_exc:
+                        print("NAC_LL422_EMERGENCY_RELEASE_ERR", repr(rel_exc), flush=True)
                 os.close(fd)
             return row
         if args.playback:
@@ -669,9 +823,13 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         h22_enc = False
                     if h14_enc or h22_enc:
                         return False
-                    avi = legacy_avi()
-                    if live['chart_signal'](W, H) and avi[1] in (0x63, 0x00, 0x02) and avi[2] in (0, 1, 2):
-                        return True
+                    if is_tvled:
+                        if live['chart_signal'](W, H):
+                            return True
+                    else:
+                        avi = legacy_avi()
+                        if live['chart_signal'](W, H) and avi[1] in (0x63, 0x00, 0x02) and avi[2] in (0, 1, 2):
+                            return True
                 report['end_input'] = {k:rx.get(k) for k in ('Hactive','Vactive','Frame Rate','Color Space','Dolby Vision')}
                 return False
             def confirm_input_retirement():
@@ -752,9 +910,12 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         # first flip. Keep the next real frame in a second output
                         # buffer so the first flip wait cannot stall its render.
                         minimum_ready=1 if args.wire12 else 2
-                        while (not task.done() or len(buffered)<minimum_ready) and queue.free and mapping_requested():
+                        while (not task.done() or len(buffered)<minimum_ready) and queue.free and mapping_requested() and not STOP_REQUESTED[0]:
                             try:
                                 item=import_frame(report["delivered"])
+                            except SessionStopRequested:
+                                report["end"]="terminated"
+                                return []
                             except (RetiredInputNotice, OSError, TimeoutError) as exc:
                                 reason=classify_input_interruption(from_retired_claim=isinstance(exc, RetiredInputNotice))
                                 if not reason:
@@ -769,9 +930,12 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                             buffered.append((slot,item))
                         # The fourth input can reside in the existing private
                         # texture until a confirmed flip frees an output slot.
-                        if not task.done() and mapping_requested():
+                        if not task.done() and mapping_requested() and not STOP_REQUESTED[0]:
                             try:
                                 prefetched=import_frame(report["delivered"])
+                            except SessionStopRequested:
+                                report["end"]="terminated"
+                                return []
                             except (RetiredInputNotice, OSError, TimeoutError) as exc:
                                 reason=classify_input_interruption(from_retired_claim=isinstance(exc, RetiredInputNotice))
                                 if not reason:
@@ -784,7 +948,9 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                                 start_flush()
                                 prefetched["startup_stats_flushed_ns"]=clock()
                         verify=task.result()
-                    if not mapping_requested() or not source_valid():
+                    if STOP_REQUESTED[0] or not mapping_requested() or not source_valid():
+                        if STOP_REQUESTED[0]:
+                            report.setdefault("end","terminated")
                         return []
                     first_row["submit_ns"]=clock()
                     queue.ready(first_slot)
@@ -807,12 +973,15 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             try:
                 try:
                     while True:
+                        if STOP_REQUESTED[0]:
+                            report["end"] = "terminated"
+                            break
                         count = report["delivered"]
                         if args.audit_dir and not mapped:
                             drain_crc()
                             if not rows:
                                 crc_chunks.clear()
-                        if count % 8 == 0:
+                        if count % 4 == 0:
                             diag = hdcp_diag()
                             vpp_mode = vpp_low_latency_mode()
                             hdcp_triggered = bool(diag.get("hdcp_sts") or diag.get("handshake_active"))
@@ -826,6 +995,14 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                                 break
                         if count % 12 == 0:
                             _check_tx_disturbed()
+                            if is_tvled and rpu_bad_streak >= 24 and rpu_ok_cnt == 0:
+                                try:
+                                    from backend import check_dvfix_watchdog
+                                    if check_dvfix_watchdog(bad_streak_override=rpu_bad_streak, ok_cnt_override=rpu_ok_cnt):
+                                        report["end"] = "dvfix fallback to lldv"
+                                        break
+                                except Exception:
+                                    pass
                         if count % 12 == 0 and not source_valid():
                             rx_chk = fields('/sys/class/hdmirx/hdmirx0/info')
                             if rx_chk.get('HDCP14 state', '0') != '0' or rx_chk.get('HDCP22 state', '0') != '0':
@@ -838,6 +1015,9 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         if panel_child.poll() is not None:
                             raise RuntimeError("Playback panel exited")
                         selected = mapping_requested()
+                        if is_tvled and sink_has_std_dv and not selected:
+                            report["end"] = "tvled native passthrough handoff"
+                            break
                         request_seen=clock() if selected and not mapped else None
                         arm=early_setup and not selected and not mapped and armed_slot is None
                         if selected and stages:
@@ -850,6 +1030,9 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                                 row,prefetched=prefetched,None
                                 if not selected and m.peak_pending:
                                     m.finish_frame_stats()
+                        except SessionStopRequested:
+                            report["end"] = "terminated"
+                            break
                         except RetiredInputNotice:
                             _check_tx_disturbed()
                             reason = classify_input_interruption(from_retired_claim=True)
@@ -875,6 +1058,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                             report["prearmed_real_frame"]={"seq":row["seq"],"fence_ns":armed_at}
                             m.reset(m.ctx)
                             m.scene_key=None
+                            last_applied_rpu_input=None
                         if not count:
                             ready.touch()
                         if selected:
@@ -901,6 +1085,11 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                                 # Unpack one already waiting notice before waiting for the prior flip.
                                 try:
                                     prefetched=import_frame(report["delivered"])
+                                except SessionStopRequested:
+                                    queue.rendering.remove(out)
+                                    queue.free.add(out)
+                                    report["end"]="terminated"
+                                    break
                                 except (RetiredInputNotice, OSError, TimeoutError) as exc:
                                     reason=classify_input_interruption(from_retired_claim=isinstance(exc, RetiredInputNotice))
                                     if not reason:
@@ -1003,6 +1192,12 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                     queue.free.add(slot)
                 startup_slots.clear()
                 ready.unlink(missing_ok=True)
+                if is_tvled:
+                    try:
+                        from backend import LIVE_RPU_JSON
+                        LIVE_RPU_JSON.unlink(missing_ok=True)
+                    except Exception:
+                        pass
                 if not PRESERVE_MAPPING_UNTIL.is_file():
                     MAPPING_REQUEST.unlink(missing_ok=True)
                 try:
@@ -1131,9 +1326,10 @@ if __name__=="__main__":
         if args.preflight:
             parser.error("playback and preflight are separate sessions")
         args.preimport = True
-        def stop_session(signum, _frame):
-            raise SystemExit(128 + signum)
+        def stop_session(_signum, _frame):
+            STOP_REQUESTED[0] = True
         signal.signal(signal.SIGTERM, stop_session)
+        signal.signal(signal.SIGINT, stop_session)
     release=args.release.resolve()
     reader=release/"foreground-reader.py"
     if bench["hashfile"](reader) not in bench["READER_HASHES"] or bench["hashfile"](release/"libplacebo.so.387")!=bench["LIB_SHA"]:
@@ -1142,9 +1338,9 @@ if __name__=="__main__":
     in_w_s,in_h_s=os.environ.get("NAC_FRAME_WIDTH",""),os.environ.get("NAC_FRAME_HEIGHT","")
     rate_s=os.environ.get("NAC_FRAME_RATE100","")
     if not (in_w_s.isdecimal() and in_h_s.isdecimal()):
-        from backend import fields,mapping_timing_422
+        from backend import fields,mapping_timing_422,mapping_timing_tvled
         rx=fields(live["RX"]/"info")
-        if mapping_timing_422(rx):
+        if mapping_timing_422(rx) or mapping_timing_tvled(rx):
             in_w_s,in_h_s=rx["Hactive"],rx["Vactive"]
             if not rate_s.isdecimal():
                 rate_s=rx["Frame Rate"]
@@ -1154,6 +1350,18 @@ if __name__=="__main__":
         os.environ["NAC_FRAME_HEIGHT"]=in_h_s
     if rate_s.isdecimal():
         os.environ["NAC_FRAME_RATE100"]=rate_s
+    is_tvled_hdr = os.environ.get("NAC_TVLED_RPU") == "1"
+    if not is_tvled_hdr and args.playback:
+        try:
+            is_tvled_hdr = (live["RX"] / "hdmi_hdr_status").read_text().strip() == "DolbyVision-Std"
+        except OSError:
+            is_tvled_hdr = False
+    if is_tvled_hdr:
+        rate100_num = int(rate_s) if rate_s.isdecimal() and int(rate_s) > 0 else 2400
+        use_97_fp32 = rate100_num <= 2550
+        os.environ["NAC_TVLED_RPU"] = "1"
+        os.environ["NAC_VOLUME_RGBA32F"] = "1" if use_97_fp32 else "0"
+        os.environ["NIGHT_ARC_VOLUME_SIDE"] = "97" if use_97_fp32 else "81"
     W,H=int(in_w_s),int(in_h_s)
     if (W,H) not in ((3840,2160),(2560,1440),(1920,1080)):
         raise ValueError(f"Unsupported LLDV geometry {W}x{H}")

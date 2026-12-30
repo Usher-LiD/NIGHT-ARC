@@ -39,6 +39,9 @@ class FramePolicy:
         self.gamut_mode = init_mode
         self.wire_primaries = init_wire
         self.lut3d_spec = ("", 0, 0, 0)
+        self.dv_rpu_mode = "dv_ref"
+        self.dv_trims = "on"
+        self.route_code = 0
 
     def _resolve_gamut(self, pref):
         if pref in ("bt709", "dci_p3", "bt2020"):
@@ -96,6 +99,12 @@ class FramePolicy:
                     lut_spec=("",0,0,0)
             else:
                 lut_spec=("",0,0,0)
+            rpu_mode=calibration_value(screen,'dv_rpu_mode') or "dv_ref"
+            if rpu_mode not in ("dv_ref","custom","hybrid"):
+                rpu_mode="dv_ref"
+            dv_trims=calibration_value(screen,'dv_trims') or "on"
+            if dv_trims not in ("on","off"):
+                dv_trims="on"
         except (OSError,ValueError):
             peak,black=0.,0.
             self.default_flags=3
@@ -105,10 +114,14 @@ class FramePolicy:
             gamut_pref="auto"
             resolved_gamut,resolved_wire=self._resolve_gamut(gamut_pref)
             lut_spec=("",0,0,0)
+            rpu_mode="dv_ref"
+            dv_trims="on"
         self.display=peak,black
         self.sdr_gamut_pref=gamut_pref
         self.gamut_mode,self.wire_primaries=resolved_gamut,resolved_wire
         self.lut3d_spec=lut_spec
+        self.dv_rpu_mode=rpu_mode
+        self.dv_trims=dv_trims
 
     def display_packet(self):
         if self.effective_display is None: return b""
@@ -119,7 +132,7 @@ class FramePolicy:
             _GAMUT_CODE.get(self.gamut_mode, 3),
             _WIRE_CODE.get(self.wire_primaries, 2),
             1 if self.output_bit_depth == 8 else 0,
-            0,
+            int(self.route_code) & 0xFF,
         )
 
     def source_style(self, fields, hdr10plus=False):

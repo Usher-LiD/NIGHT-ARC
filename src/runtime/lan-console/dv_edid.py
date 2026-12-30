@@ -13,6 +13,7 @@ import time
 
 RX = Path("/sys/class/hdmirx/hdmirx0")
 JOURNAL = Path("/run/night-arc-dv-edid.json")
+DVFIX_OVERRIDE = Path("/run/night-arc/dvfix-override")
 SCREEN_PREFS_DIR = Path("/storage/.config/night-arc/edid-prefs")
 DOLBY = bytes.fromhex("01 46 d0 00")
 # V2 lab target for banks without a Dolby block: BT.2020-like primaries,
@@ -716,7 +717,7 @@ def _trim_audio_block(block, max_len):
 def build_upstream_edid(
     sink_edid: bytes,
     *,
-    inject_dv: bool = False,
+    inject_dv: bool | str = False,
     inject_hdr10: bool = False,
     inject_hdr10plus: bool = False,
     bluray_1080p_hdr_compat: bool = False,
@@ -731,7 +732,11 @@ def build_upstream_edid(
     raw = info["_raw"]
     edid = raw["edid"]
 
-    any_inj = bool(inject_dv or inject_hdr10 or inject_hdr10plus)
+    dv_mode = (
+        "off" if (inject_dv is False or inject_dv == "off" or not inject_dv)
+        else ("tvled" if inject_dv == "tvled" else "ll422")
+    )
+    any_inj = bool(dv_mode != "off" or inject_hdr10 or inject_hdr10plus)
     strip_4096 = bool(info["supports_4k"] and info["supports_4096"])
     compat_2160p24 = bool(bluray_1080p_hdr_compat and not info["supports_4k"] and any_inj)
 
@@ -930,8 +935,13 @@ def build_upstream_edid(
         core_blocks.extend(raw["hdr10plus_blocks"])
 
     # Dolby Vision VSVDB (0x00D046)
-    if inject_dv:
-        core_blocks.append(bytes(dv_block) if dv_block else manual_dolby_block(edid))
+    if dv_mode != "off":
+        if dv_block:
+            core_blocks.append(bytes(dv_block))
+        elif dv_mode == "tvled":
+            core_blocks.append(manual_tvled_dolby_block(edid))
+        else:
+            core_blocks.append(manual_dolby_block(edid))
     elif raw["dv_block"] is not None:
         core_blocks.append(raw["dv_block"])
 
@@ -1070,8 +1080,23 @@ def manual_dolby_block(sink):
     return bytes([0xe0 | (len(DOLBY) + len(data))]) + DOLBY + data
 
 
+def manual_tvled_dolby_block(sink):
+    display = dolby_payload(sink)
+    # 12-byte Dolby V2 VSVDB declaring Standard (TV-Led 8-bit RGB tunnel with
+    # full embedded RPU) + Low-Latency 12-bit 4:2:2, DM v4.x, and ~9434 cd/m²
+    # Target Max PQ so upstream sources send unclipped native RPU metadata.
+    base = display if (display and display[0] >> 5 == 2 and len(display) >= 7) else LAB_TARGET
+    data = bytearray(base[:7])
+    data[0] = (2 << 5) | (2 << 2) | 0x01  # V2 + DM v4.x + YUV422 12-bit
+    data[1] = (12 << 1) | (data[1] & 0x01 if display else 0x01)
+    data[2] = (MANUAL_MAX_PQ_FIELD << 3) | (data[2] & 0x04) | 0x02  # Standard + Low-Latency
+    data[3] &= ~1
+    data[4] &= ~1
+    return bytes([0xe0 | (len(DOLBY) + len(data))]) + DOLBY + data
+
+
 def test_profile(original, mode="422", manual_block=None):
-    if mode not in ("422", "ll422") or (mode == "ll422" and manual_block is None):
+    if mode not in ("422", "ll422", "tvled") or (mode in ("ll422", "tvled") and manual_block is None):
         raise ValueError("未知的 DV 测试档")
     cta = bytearray(checked(original)[128:])
     records = bytearray()
@@ -1082,11 +1107,11 @@ def test_profile(original, mode="422", manual_block=None):
                 raise ValueError("输入口存在重复的 Dolby 数据块")
             found = True
             payload = block[5:]
-            records.extend(manual_block if mode == "ll422" else dolby_block(payload))
+            records.extend(manual_block if mode in ("ll422", "tvled") else dolby_block(payload))
         else:
             records.extend(block)
     if not found:
-        records.extend(manual_block if mode == "ll422" else dolby_block(LAB_TARGET))
+        records.extend(manual_block if mode in ("ll422", "tvled") else dolby_block(LAB_TARGET))
     cta[3] |= 0x10
     return replace_records(original, cta, records)
 
@@ -1124,7 +1149,7 @@ def dynamic_entries(block):
 
 
 def hdr_declarations(sink):
-    """Extract only PQ/static Type 1 and the HDR10+ transports from the display."""
+    """Extract PQ/static Type 1 and HDR10+ transports from the display."""
     sink = normalize_edid(sink)
     static = ""
     plus = []
@@ -1144,17 +1169,20 @@ def hdr_declarations(sink):
                 for entry in dynamic_entries(block):
                     if entry[1:3] == b"\x04\x00":
                         plus.append((bytes([0xe1 + len(entry), 7]) + entry).hex())
-    return {"static": static, "plus": list(dict.fromkeys(plus))}
+    return {
+        "static": static,
+        "plus": list(dict.fromkeys(plus)),
+    }
 
 
 def follow_hdr(original, native, hdr10, hdr10plus):
     cta = bytearray(checked(original)[128:])
     blocks = []
-    plus = [bytes.fromhex(v) for v in native["plus"]]
+    plus = [bytes.fromhex(v) for v in native.get("plus", ())]
     if hdr10plus and not plus:
         plus.append(bytes.fromhex("e5 01 8b 84 90 01"))
-    pq = bool(native["static"] or hdr10 or plus)
-    metadata = bytes.fromhex(native["static"]) or b"\x01"
+    pq = bool(native.get("static") or hdr10 or plus)
+    metadata = bytes.fromhex(native.get("static", "")) or b"\x01"
     static_seen = False
     for block in cta_blocks(cta):
         if plus_vendor(block):
@@ -1179,7 +1207,7 @@ def follow_hdr(original, native, hdr10, hdr10plus):
         blocks.append(bytes(block))
     if pq and not static_seen:
         blocks.append(bytes([0xe2 + len(metadata), 6, 4]) + metadata)
-    if (hdr10 or hdr10plus) and not native["static"]:
+    if (hdr10 or hdr10plus) and not native.get("static"):
         for i, block in enumerate(blocks):
             if block[0] >> 5 == 7 and block[1:2] == b"\x05":
                 if len(block) < 4:
@@ -1187,7 +1215,7 @@ def follow_hdr(original, native, hdr10, hdr10plus):
                 blocks[i] = block[:2] + bytes([block[2] | 0x40]) + block[3:]
                 break
         else:
-            blocks.append(bytes.fromhex("e3 05 40 00"))
+            blocks.append(bytes([0xe3, 0x05, 0x40, 0x00]))
     for block in plus:
         if block[1:2] == b"\x07" and block[0] >> 5 == 7:
             for i, other in enumerate(blocks):
@@ -1206,7 +1234,6 @@ def follow_hdr(original, native, hdr10, hdr10plus):
 def hdr_profile(original, plus):
     cta = bytearray(checked(original)[128:])
     blocks = list(cta_blocks(cta))
-    # Only add the BT.2020 YCC capability used by the capture route.
     for tag, mask, second in ((6, 4, 1), (5, 0x40, 0)):
         found = [i for i, b in enumerate(blocks) if b[0] >> 5 == 7 and b[1:2] == bytes([tag])]
         if len(found) > 1:
@@ -1298,9 +1325,10 @@ def test_state():
     profile = state.get("profile", "422") if phase == "on" else None
     if profile == "off":
         return {"phase": "off", "profile": None}
-    if profile == "ll422" and not current_manual_profile(state):
-        profile = "legacy-ll422"
-    result = {"phase": phase, "profile": profile}
+    if profile in ("ll422", "tvled") and not current_manual_profile(state):
+        profile = f"legacy-{profile}"
+    eff_profile = "ll422" if (profile == "tvled" and DVFIX_OVERRIDE.is_file()) else profile
+    result = {"phase": phase, "profile": profile, "effectiveProfile": eff_profile, "dvfixActive": bool(profile == "tvled" and DVFIX_OVERRIDE.is_file())}
     if state and state.get("rollback_failed"):
         result["rollbackFailed"] = True
         result["rollbackError"] = state.get("rollback_error", "")
@@ -1312,8 +1340,14 @@ def status():
 
 
 def current_manual_profile(state):
-    return (state.get("phase") == "on" and state.get("profile") == "ll422" and
-            state.get("ll422_only") and state.get("max_pq_field") == MANUAL_MAX_PQ_FIELD)
+    if state.get("phase") != "on" or state.get("max_pq_field") != MANUAL_MAX_PQ_FIELD:
+        return False
+    prof = state.get("profile")
+    if prof == "ll422":
+        return bool(state.get("ll422_only"))
+    if prof == "tvled":
+        return bool(state.get("tvled_v2"))
+    return False
 
 
 def save(state):
@@ -1358,8 +1392,10 @@ def restore(state):
 
 
 def set_profile(mode, read_sink=None):
-    if mode not in ("off", "422", "ll422"):
+    if mode not in ("off", "422", "ll422", "tvled"):
         raise ValueError("未知的 DV 测试档")
+    if mode != "tvled":
+        DVFIX_OVERRIDE.unlink(missing_ok=True)
     update_override("dv", mode, read_sink)
 
 
@@ -1371,16 +1407,21 @@ def set_hdr(kind, enabled, read_sink):
 
 def effective_banks(originals, state):
     mode = state["profile"]
+    dvfix_ll = (mode == "tvled" and DVFIX_OVERRIDE.is_file())
+    eff_mode = "ll422" if dvfix_ll else mode
     if "sink_edid" in state:
         sink = bytes.fromhex(state["sink_edid"])
-        inject_dv = mode != "off"
+        inject_dv = eff_mode if eff_mode != "off" else False
         inject_hdr10 = bool(state.get("hdr10"))
         inject_hdr10plus = bool(state.get("hdr10plus"))
         compat = bool(state.get("bluray_1080p_hdr_compat"))
         lipsync = state.get("cec_lipsync", True)
         vpp_mode = state.get("vpp_low_latency_mode", "auto")
-        block = bytes.fromhex(state.get("dv_block", "")) or None
-        if mode == "422" and not block:
+        if dvfix_ll:
+            block = manual_dolby_block(sink)
+        else:
+            block = bytes.fromhex(state.get("dv_block", "")) or None
+        if eff_mode == "422" and not block:
             payload = dolby_payload(originals[0]) or LAB_TARGET
             block = dolby_block(payload)
         upstream = build_upstream_edid(
@@ -1395,9 +1436,9 @@ def effective_banks(originals, state):
         )
         return [upstream for _ in originals]
     profiles = originals
-    if mode != "off":
-        block = bytes.fromhex(state.get("dv_block", ""))
-        profiles = [test_profile(data, mode, block or None) for data in profiles]
+    if eff_mode != "off":
+        block = manual_dolby_block(originals[0]) if dvfix_ll else bytes.fromhex(state.get("dv_block", ""))
+        profiles = [test_profile(data, eff_mode, block or None) for data in profiles]
     if "native_hdr" in state:
         profiles = [follow_hdr(data, state["native_hdr"], state.get("hdr10"),
                                state.get("hdr10plus")) for data in profiles]
@@ -1438,7 +1479,7 @@ def load_screen_prefs(sink: bytes):
         if not isinstance(data, dict):
             return None
         profile = data.get("profile", "off")
-        if profile not in ("off", "ll422"):
+        if profile not in ("off", "ll422", "tvled"):
             profile = "off"
         return {
             "profile": profile,
@@ -1456,7 +1497,7 @@ def save_screen_prefs(sink: bytes, state: dict) -> None:
         SCREEN_PREFS_DIR.mkdir(parents=True, exist_ok=True)
         path = _screen_pref_path(sink)
         payload = {
-            "profile": state.get("profile", "off") if state.get("profile") in ("off", "ll422") else "off",
+            "profile": state.get("profile", "off") if state.get("profile") in ("off", "ll422", "tvled") else "off",
             "hdr10": bool(state.get("hdr10", False)),
             "hdr10plus": bool(state.get("hdr10plus", False)),
         }
@@ -1486,8 +1527,8 @@ def update_override(
         else:
             raise ValueError("请先恢复测试前 EDID")
     previous_mode = previous.get("profile", "422") if previous else "off"
-    legacy = previous_mode not in ("422", "off", "ll422") or (
-        previous_mode == "ll422" and not current_manual_profile(previous))
+    legacy = previous_mode not in ("422", "off", "ll422", "tvled") or (
+        previous_mode in ("ll422", "tvled") and not current_manual_profile(previous))
     if legacy and not (kind == "reset" or (kind == "dv" and value == "off")):
         raise ValueError("请先恢复测试前 EDID")
     state = dict(previous or {}, profile=previous_mode)
@@ -1500,7 +1541,7 @@ def update_override(
         state["sink_edid"] = sink.hex()
         state["native_hdr"] = hdr_declarations(sink)
         for flag, field in (("hdr10", "static"), ("hdr10plus", "plus")):
-            if state["native_hdr"][field]:
+            if state["native_hdr"].get(field):
                 if kind == flag and value is True:
                     raise ValueError("显示设备已支持")
                 state.pop(flag, None)
@@ -1510,18 +1551,25 @@ def update_override(
         state["cec_lipsync"] = default_lipsync if lipsync_enabled is None else bool(lipsync_enabled)
         state["vpp_low_latency_mode"] = default_vpp_mode if vpp_low_latency_mode is None else vpp_low_latency_mode
     if kind == "follow" and sink is not None and sink_changed:
+        DVFIX_OVERRIDE.unlink(missing_ok=True)
         prefs = load_screen_prefs(sink)
         if prefs is not None:
             for flag, field in (("hdr10", "static"), ("hdr10plus", "plus")):
-                if state["native_hdr"][field]:
+                if state["native_hdr"].get(field):
                     state.pop(flag, None)
                 else:
                     state[flag] = bool(prefs.get(flag, False))
             want_prof = prefs.get("profile", "off")
-            if want_prof == "ll422":
+            if want_prof == "tvled":
+                state["profile"] = "tvled"
+                state.pop("ll422_only", None)
+                state.update(dv_block=manual_tvled_dolby_block(sink).hex(), tvled_v2=True,
+                             max_pq_field=MANUAL_MAX_PQ_FIELD)
+            elif want_prof == "ll422":
                 try:
                     if manual_capability(sink, snapshot()) == "available":
                         state["profile"] = "ll422"
+                        state.pop("tvled_v2", None)
                         state.update(dv_block=manual_dolby_block(sink).hex(), ll422_only=True,
                                      max_pq_field=MANUAL_MAX_PQ_FIELD)
                     else:
@@ -1532,15 +1580,22 @@ def update_override(
                 state["profile"] = "off"
         elif previous is not None and previous.get("sink_edid"):
             state.update(profile="off", hdr10=False, hdr10plus=False)
-    if kind == "dv" and value == "ll422" and previous_mode != value:
+    if kind == "dv" and value in ("ll422", "tvled") and previous_mode != value:
         if sink is None:
             raise ValueError("等待识别显示设备和输入口 EDID")
-        if previous_mode != "off":
+        if previous_mode not in ("off", "ll422", "tvled"):
             raise ValueError("请先恢复测试前 EDID")
-        if manual_capability(sink, snapshot()) == "native":
-            raise ValueError("DV 已仅声明 LLDV 4:2:2 12-bit")
-        state.update(dv_block=manual_dolby_block(sink).hex(), ll422_only=True,
-                     max_pq_field=MANUAL_MAX_PQ_FIELD)
+        if value == "ll422":
+            if previous_mode == "off" and manual_capability(sink, snapshot()) == "native":
+                raise ValueError("DV 已仅声明 LLDV 4:2:2 12-bit")
+            state.pop("tvled_v2", None)
+            state.update(dv_block=manual_dolby_block(sink).hex(), ll422_only=True,
+                         max_pq_field=MANUAL_MAX_PQ_FIELD)
+        else:
+            DVFIX_OVERRIDE.unlink(missing_ok=True)
+            state.pop("ll422_only", None)
+            state.update(dv_block=manual_tvled_dolby_block(sink).hex(), tvled_v2=True,
+                         max_pq_field=MANUAL_MAX_PQ_FIELD)
     if previous_mode == "ll422" and not state.get("dv_block") and not legacy:
         # Migrate an active journal written by the previous DV-only release.
         payload = dolby_payload(snapshot())
@@ -1548,11 +1603,13 @@ def update_override(
             raise ValueError("请先恢复测试前 EDID")
         state["dv_block"] = (bytes([0xe0 | (4+len(payload))]) + DOLBY + payload).hex()
     if kind == "reset":
+        DVFIX_OVERRIDE.unlink(missing_ok=True)
         state.update(profile="off", hdr10=False, hdr10plus=False)
     elif kind != "follow":
         state["profile" if kind == "dv" else kind] = value
+    state.pop("vivid", None)
     if state.get("profile") == "off":
-        for key in ("dv_block", "ll422_only", "max_pq_field"):
+        for key in ("dv_block", "ll422_only", "tvled_v2", "max_pq_field"):
             state.pop(key, None)
     if not state.get("native_hdr") and not state.get("sink_edid") and state["profile"] == "off" and not any(state.get(k) for k in HDR_FLAGS):
         if previous:

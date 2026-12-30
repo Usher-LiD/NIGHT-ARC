@@ -30,9 +30,9 @@ BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 LIMIT = 2 * 1024 * 1024
 FILES = 8
 HEARTBEAT = 60
-JOURNAL_PATTERN = (r"NIGHT_ARC_(FIRST_FLIP|SDR_(READY|REQUEST)|PRESENT_ERROR)|NAC_(LL422_ROUTE|OWNER_|(?:GPU|LL422)_HANDOFF_VPP)|"
+JOURNAL_PATTERN = (r"NIGHT_ARC_(FIRST_FLIP|SDR_(READY|REQUEST)|PRESENT_ERROR)|NAC_(LL422_ROUTE|OWNER_|(?:GPU|LL422)_HANDOFF_VPP|DVFIX)|"
                    r"NAC_HDMI_RECOVERY|V13D1_(ABORT_STALE_MUTE|CONFIRMED|STOP_DEC_RC|CLOSE_VDIN_RC|EXIT_RC|FAIL_|MODE_MATCH)|"
-                   r"nac_vpp|nac_hdcp|"
+                   r"nac_vpp|nac_rpu|nac_hdcp|"
                    r"observed_ms|timeout|timed out|fail|error|retire|quarantin|reboot|"
                    r"irq .*nobody cared|disabling irq|watchdog|kernel panic|out of memory|oom-kill|"
                    r"Oops|Call trace|Unable to handle|BUG:|hotplug|hdmi.*(hpd|unlock)|"
@@ -168,7 +168,9 @@ def sample():
                 engine=backend.active_mapping_engine(rx),
                 vpp_mode=backend.vpp_low_latency_mode(),
                 vpp_genlock=backend.vpp_genlock_enabled(),
-                hdcp_ver=backend.hdcp_diag().get("hdcp_ver", 0))
+                hdcp_ver=backend.hdcp_diag().get("hdcp_ver", 0),
+                dvfix_active=(RUN / "night-arc/dvfix-override").is_file(),
+                rpu_live=backend.live_rpu_telemetry(rx))
 
 
 def signature(state):
@@ -188,7 +190,9 @@ def context():
         screen = backend.CONFIG_DIR / "screens" / digest
         display["settings"] = {key: backend.calibration_value(screen, key) for key in
                                ("peak", "black", "gamma", "ordinary_curve", "hdr10plus_choice", "lldv_depth",
-                                "sdr_gamut", "vpp_output_range", "vpp_highlight_color", "vpp_adapt_speed")}
+                                "sdr_gamut", "vpp_output_range", "vpp_highlight_color", "vpp_adapt_speed",
+                                "dv_rpu_mode", "dv_trims", "default_mapping",
+                                "lut3d_enabled", "lut3d_bt709", "lut3d_dci_p3", "lut3d_bt2020")}
     except (ValueError, OSError) as exc:
         display = {"unavailable": str(exc)[:120]}
     try:
@@ -211,8 +215,10 @@ def context():
                 rx_phy_diag=read(RX / "nac_phy_diag", 4096), rx_phy_bw4_eq=read(RX / "nac_phy_bw4_eq"),
                 nac_hdcp_diag=read(RX / "nac_hdcp_diag", 4096) or None,
                 nac_vpp_status=read(VPP / "nac_vpp_status", 4096) or None,
+                nac_rpu_status=read(VPP / "nac_rpu_status", 4096) or None,
                 vpp_policy_env=read(RUN / "night-arc/vpp-policy.env", 4096) or None,
                 hdcp_session_latched=read(RUN / "night-arc/hdcp-session-latched", 256) or None,
+                dvfix_override=read(RUN / "night-arc/dvfix-override", 256) or None,
                 dma_buf=dict(objects=int(totals[1]), bytes=int(totals[2])) if totals else None,
                 cec_physical_address=read("/sys/class/aocec/physical_addr"))
 

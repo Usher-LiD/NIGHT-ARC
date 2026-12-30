@@ -250,6 +250,7 @@ def _compile_host_vpp_libplacebo_so(out_dir: Path) -> Path:
     cfile.write_text(
         "#include <math.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
         "#include <libplacebo/colorspace.h>\n#include <libplacebo/tone_mapping.h>\n"
+        "#include \"nac_dvcurve.h\"\n"
         + vpp_sec,
         encoding="utf-8",
     )
@@ -262,9 +263,11 @@ def _compile_host_vpp_libplacebo_so(out_dir: Path) -> Path:
             "-I", str(pl_src),
             "-I", str(pl_bld),
             "-I", str(pl_src.parent / "3rdparty/fast_float/include"),
+            "-I", str(REPO_ROOT / "src/gpu/placebo"),
             str(pl_src / "colorspace.c"),
             str(pl_src / "tone_mapping.c"),
             str(pl_src / "common.c"),
+            str(REPO_ROOT / "src/gpu/placebo/nac_dvcurve.c"),
             str(cfile),
             "-lm", "-pthread", "-o", str(so_path),
         ],
@@ -297,6 +300,7 @@ typedef int64_t  s64;
 typedef size_t   usize;
 
 #define PAGE_SIZE 4096
+#define BUILD_BUG_ON(cond) _Static_assert(!(cond), "BUILD_BUG_ON")
 #define GFP_KERNEL 0
 #define HZ 250
 #define EXPORT_SYMBOL(x)
@@ -348,6 +352,7 @@ struct vframe_prop_s { struct vframe_master_display_colour_s master_display_colo
 struct vframe_vsif_s { void *addr; u32 size; };
 struct vframe_s {
     u32 type;
+    u32 type_ext;
     u32 duration;
     u32 signal_type;
     bool dv_input;
@@ -399,8 +404,18 @@ struct hdr_proc_lut_param_s {
 };
 
 #define NUM_HDR_HIST 16
-#define VD1_HDR2_CTRL              0x3800
-#define VD1_HDR2_MATRIXO_COEF00_01 0x380e
+#define VD1_HDR2_CTRL               0x3800
+#define VD1_HDR2_MATRIXI_COEF00_01  0x3802
+#define VD1_HDR2_MATRIXI_COEF02_10  0x3803
+#define VD1_HDR2_MATRIXI_COEF11_12  0x3804
+#define VD1_HDR2_MATRIXI_COEF20_21  0x3805
+#define VD1_HDR2_MATRIXI_COEF22     0x3806
+#define VD1_HDR2_MATRIXI_OFFSET0_1  0x380b
+#define VD1_HDR2_MATRIXI_OFFSET2    0x380c
+#define VD1_HDR2_MATRIXI_EN_CTRL    0x380d
+#define VD1_HDR2_MATRIXO_COEF00_01  0x380e
+#define VD1_HDR2_MATRIXI_PRE_OFFSET0_1 0x381d
+#define VD1_HDR2_MATRIXI_PRE_OFFSET2   0x381e
 #define VD1_HDR2_MATRIXO_COEF02_10 0x380f
 #define VD1_HDR2_MATRIXO_COEF11_12 0x3810
 #define VD1_HDR2_MATRIXO_COEF20_21 0x3811
@@ -562,13 +577,25 @@ void sim_step_sdr_frame(int source_fmt, u32 sig_type, u32 vf_type, int dv_in, u3
     jiffies += 4;
     nac_vpp_on_vsync_frame(&vf, source_fmt, 0, 0, 0);
 }
+void sim_step_ext_frame(int source_fmt, u32 type_ext, u32 vf_type, u32 sig_type) {
+    struct vframe_s vf;
+    memset(&vf, 0, sizeof(vf));
+    vf.duration = 1600;
+    vf.type_ext = type_ext;
+    vf.type = vf_type;
+    vf.signal_type = sig_type;
+    jiffies += 4;
+    nac_vpp_on_vsync_frame(&vf, source_fmt, 0, 0, 0);
+}
 int sim_get_last_oetf(int idx) { return sim_last_lut.oetf_lut[idx]; }
 int sim_get_last_ogain(int idx) { return sim_last_lut.ogain_lut[idx]; }
 int sim_get_last_cgain(int idx) { return sim_last_lut.cgain_lut[idx]; }
 '''
+    dvmeta_h = REPO_ROOT / "src/ce/nac_dvmeta.h"
+    dvmeta_h_clean = re.sub(r'^#include\s+[<"].*[>"]\s*$', "", dvmeta_h.read_text(encoding="utf-8"), flags=re.M)
     tmo_h_clean = re.sub(r'^#include\s+[<"].*[>"]\s*$', "", tmo_h.read_text(encoding="utf-8"), flags=re.M)
     c_out = out_dir / "nac_vpp_tmo_sim.c"
-    c_out.write_text(shim + "\n" + tmo_h_clean + "\n" + stripped + "\n" + helpers, encoding="utf-8")
+    c_out.write_text(shim + "\n" + dvmeta_h_clean + "\n" + tmo_h_clean + "\n" + stripped + "\n" + helpers, encoding="utf-8")
     so_out = out_dir / "nac_vpp_tmo_sim.so"
     subprocess.run(
         ["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Werror", str(c_out), "-o", str(so_out)],
@@ -836,12 +863,26 @@ class Candidate08VerificationSuite(unittest.TestCase):
                 self.assertEqual(backend.active_mapping_engine(), "none")
                 self.assertFalse(backend.mapping_available())
 
-                # 3. TV-LED Dolby Vision (even in force mode + HDCP 2.2) -> engine == "none"
+                # 3. TV-LED Dolby Vision: routes to VPP (force/HDCP/60p) with tvled_dtm=1, or GPU (auto 4K24 RGB/444 non-HDCP)
                 rx_state["HDR EOTF"] = "SMPTE_ST_2048"
                 rx_state["Dolby Vision"] = "1"
+                rx_state["Color Space"] = "0-RGB"
+                rx_state["Color Depth"] = "8"
                 hdr_status_file.write_text("DolbyVision-Std\n")
-                self.assertEqual(backend.active_mapping_engine(), "none")
-                self.assertFalse(backend.mapping_available())
+                self.assertEqual(backend.active_mapping_engine(), "vpp")
+                self.assertTrue(backend.mapping_available())
+                backend.sync_vpp_hardware()
+                cfg_txt = vpp_cfg.read_text()
+                self.assertIn("enable=1 ", cfg_txt)
+                self.assertIn("lldv_dtm=0 ", cfg_txt)
+                self.assertIn("tvled_dtm=1 ", cfg_txt)
+
+                backend.set_vpp_low_latency_mode("auto")
+                hdcp_diag_file.write_text("hdcp_sts=0\nhdcp_ver=0\nhandshake_active=0\nallm=0\n")
+                backend.clear_hdcp_session_latch()
+                self.assertEqual(backend.active_mapping_engine(), "gpu")
+                rx_state["Color Space"] = "1-YUV422"
+                rx_state["Color Depth"] = "12"
 
                 # 4. LLDV 4K24 under auto: non-HDCP -> "gpu"; HDCP 2.2 -> "vpp" with lldv_dtm=1!
                 backend.set_vpp_low_latency_mode("auto")

@@ -1,6 +1,6 @@
 # NIGHT ARC
 
-[简体中文](README.zh-CN.md) · [9.0-beta 3D-LUT Notes](docs/CANDIDATE-09.0-beta.md) · [Candidate-08.3 Release Notes](docs/CANDIDATE-08.3.md) · [Candidate-08.2 Release Notes](docs/CANDIDATE-08.2.md) · [Candidate-08 Architecture](docs/CANDIDATE-08.md) · [Development and licenses](docs/DEVELOPMENT.md) · [Report a problem](https://github.com/Usher-LiD/NIGHT-ARC/issues)
+[简体中文](README.zh-CN.md) · [9.2-beta TV-LED RPU Notes](docs/CANDIDATE-09.2-beta.md) · [9.0-beta 3D-LUT Notes](docs/CANDIDATE-09.0-beta.md) · [Candidate-08.3 Release Notes](docs/CANDIDATE-08.3.md) · [Candidate-08.2 Release Notes](docs/CANDIDATE-08.2.md) · [Candidate-08 Architecture](docs/CANDIDATE-08.md) · [Development and licenses](docs/DEVELOPMENT.md) · [Report a problem](https://github.com/Usher-LiD/NIGHT-ARC/issues)
 
 NIGHT ARC turns the HDMI input of a third-generation Amazon Fire TV Cube (gazelle) into a standalone home-theater HDMI video processor. Built for projector and home-cinema setups where the AVR already handles audio, it combines a precision **Mali-G52 GPU `81³` 3D LUT** dynamic tone-mapping engine with an **Amlogic T7 VPP `VD1_HDR2` 12-bit real-time hardware DTM engine + legitimate onboard HDCP 1.4 / 2.2 Repeater**, all driven by native `libplacebo v7.387.0` color science.
 
@@ -8,9 +8,17 @@ NIGHT ARC turns the HDMI input of a third-generation Amazon Fire TV Cube (gazell
 
 **Full USB Image Downloads (Stable & Public Beta):**
 - **Latest Stable (`Candidate-08.3`):** With permission from the CoreELEC team, download **`NIGHT-ARC-Candidate-08.3-full.zip`** from the [Candidate-08.3 release page](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.3) (`NAC-20261225-Candidate-08.3.img`, [SHA-256](checksums/NAC-20261225-Candidate-08.3.img.sha256)).
-- **3D-LUT Calibration Beta (`Candidate-09.0-beta` Pre-release):** Download **`NIGHT-ARC-Candidate-09.0-beta-full.zip`** (`NAC-20261225-Candidate-09.0-beta.img`, [SHA-256](checksums/NAC-20261225-Candidate-09.0-beta.img.sha256)) and optional `NAC-LUT-Test-Cubes.zip` from the [Candidate-09.0-beta pre-release page](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-09.0-beta). All full images include the matching `/flash/dovi.ko` module pre-installed—flash directly to a spare USB drive with [Rufus](https://rufus.ie/).
+- **TV-LED RPU + 3D-LUT Public Beta (`Candidate-09.2-beta` Pre-release):** Download **`NIGHT-ARC-Candidate-09.2-beta-full.zip`** (`NAC-20261230-Candidate-09.2-beta.img`, [SHA-256](checksums/NAC-20261230-Candidate-09.2-beta.img.sha256)) and optional `NAC-LUT-Test-Cubes.zip` from the [Candidate-09.2-beta pre-release page](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-09.2-beta). All full images include the matching `/flash/dovi.ko` module pre-installed—flash directly to a spare USB drive with [Rufus](https://rufus.ie/).
 
 > **HDCP 1.4 / 2.2 Repeater Support (Candidate-08):** NIGHT ARC now enables the Amlogic T7's hardware HDCP 1.4 / 2.2 Repeater topology. On boot, the onboard `/vendor/bin/tee_hdcp` OP-TEE client provisions the Cube Gen 3's own factory-burned eMMC RPMB keys (**zero keys are bundled in the firmware image or repository**). HDCP-encrypted upstream sources (Apple TV, commercial UHD Blu-ray players, Android TV streaming boxes) automatically route through the VPU secure domain via the **VPP `VD1_HDR2` 12-bit hardware DTM engine** and re-encrypt downstream via `hdmitx21`. Unencrypted upstream sources never enable downstream HDCP encryption.
+
+## What's New in Candidate-09.2-beta (Full-Chain TV-LED Dolby Vision RPU & Stability Fixes)
+
+- **Full-Chain TV-LED Dolby Vision Embedded RPU Tone Mapping (`97³` GPU / `VPP` Hardware):**
+  - **3-Way DV EDID Override (`Off / TV-LED / LLDV`):** Synthesizes standard Dolby Vision V2 VSVDB for embedded-RPU tunnels (`RGB 8-bit` & `10/12-bit 4:4:4`) with automatic link self-healing fallback to `LLDV` if an upstream device corrupts the tunnel via 4:2:2 subsampling.
+  - **Kernel RPU Unpack & Dual-Engine Execution:** Extracts and CRC32-verifies **CMv2.9 / CMv4.0** RPU (`L1` dynamic luminance, `L2/L8` colorist trims, `L5` active-area crops, `IPT-PQ-C2` / `YCbCr` space) per frame. Unencrypted `≤25p` cinema upgrades automatically to **`97³` `FP32` tetrahedral RPU mapping** (`81³` at `29.97/30p`), while `50/60p`, HDCP-encrypted sources, or Force VPP run synchronous shot-cut **`VPP RPU` hardware mapping**.
+  - **3 Dolby RPU Modes + Independent `L2/L8` Trims Toggle:** Choose between **Dolby Reference (`杜比基准`)**, **Hybrid Flagship (`混合旗舰`)**, and **Custom Curve (`自选曲线`)** in OSD and Web Console.
+- **Additional Fixes:** Warm-reboot `mt7921s` SDIO Wi-Fi auto-recovery, GPU → VPP hot-switch flicker fix, TV-LED HDMI Input gamut telemetry, T7 `hdmirx` EMP cache & 6-VSYNC VSIF expiry fixes, and UI label/wrapping polish. Full details in [docs/CANDIDATE-09.2-beta.md](docs/CANDIDATE-09.2-beta.md).
 
 ## What's New in Candidate-09.0-beta (3-Slot Gamut-Matched Dual-Engine `.cube` 3D-LUT Calibration Beta)
 

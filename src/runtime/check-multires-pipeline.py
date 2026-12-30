@@ -715,7 +715,15 @@ int pl_cache_save_file(pl_cache, void *);
 void pl_gpu_set_cache(pl_gpu, pl_cache);
 """)
             (t / "include/libplacebo/cache.h").write_text("#pragma once\n")
-            (t / "include/libplacebo/tone_mapping.h").write_text("#pragma once\n")
+            (t / "include/libplacebo/tone_mapping.h").write_text(
+                "#pragma once\n#include <stddef.h>\n#include <libplacebo/shaders/colorspace.h>\n"
+                "#define PL_TONE_MAP_CONSTANTS .knee_adaptation = 0.4f\n"
+                "struct pl_tone_map_constants { float knee_adaptation; };\n"
+                "struct pl_tone_map_function;\n"
+                "struct pl_tone_map_params { const struct pl_tone_map_function *function; struct pl_tone_map_constants constants; enum pl_hdr_scaling input_scaling, output_scaling; size_t lut_size; float input_min, input_max, input_avg, output_min, output_max; void *priv; };\n"
+                "struct pl_tone_map_function { const char *name, *description; int scaling; void (*map)(float *, const struct pl_tone_map_params *); void *priv; };\n"
+                "extern const struct pl_tone_map_function pl_tone_map_spline;\n"
+            )
             (t / "include/libplacebo/shaders/lut.h").write_text(
                 "#pragma once\n#include <stdint.h>\n"
                 "struct pl_custom_lut { uint64_t signature; int size[3]; const float *data; };\n"
@@ -739,8 +747,11 @@ struct pl_color_space { enum pl_color_primaries primaries; enum pl_color_transfe
 static const struct pl_color_space pl_color_space_hdr10 = { .primaries = PL_COLOR_PRIM_BT_2020 };
 static const struct pl_color_repr pl_color_repr_rgb = {0};
 #define PL_COLOR_HDR_BLACK 1e-7f
+#define PL_INTENT_RELATIVE_COLORIMETRIC 0
 typedef struct { float m[3][3]; } pl_matrix3x3;
 typedef struct { pl_matrix3x3 mat; float c[3]; } pl_transform3x3;
+const void *pl_raw_primaries_get(enum pl_color_primaries);
+pl_matrix3x3 pl_get_color_mapping_matrix(const void *, const void *, int);
 struct pl_color_adjustment { float gamma; };
 static const struct pl_color_adjustment pl_color_adjustment_neutral = { .gamma = 1.0f };
 struct pl_color_map_params { const void *tone_mapping_function; int lut_size; };
@@ -787,6 +798,7 @@ struct pl_frame { int num_planes; struct pl_plane planes[4]; struct pl_color_spa
 struct pl_hook_params { pl_shader sh; struct pl_color_repr repr; struct pl_color_space color; int components; int rect; };
 struct pl_hook_res { bool failed; int output; pl_shader sh; struct pl_color_repr repr; struct pl_color_space color; int components; int rect; };
 #define PL_HOOK_OUTPUT 1
+#define PL_HOOK_RGB_INPUT 2
 #define PL_HOOK_SIG_COLOR 1
 struct pl_hook { int stages, input; struct pl_hook_res (*hook)(void *, const struct pl_hook_params *); void *priv; unsigned signature; };
 struct pl_render_params { const struct pl_color_map_params *color_map_params; const struct pl_peak_detect_params *peak_detect_params;
@@ -820,9 +832,15 @@ int pl_dispatch_compute(pl_dispatch, const struct pl_dispatch_compute_params *);
 #pragma once
 #include <libplacebo/shaders/colorspace.h>
 enum { PL_SHADER_SIG_COLOR = 1, PL_DESC_SAMPLED_TEX = 1, PL_TEX_SAMPLE_NEAREST = 0, PL_TEX_SAMPLE_LINEAR = 1 };
+struct pl_var { const char *name; int type, dim_v, dim_m; };
+struct pl_shader_var { struct pl_var var; const void *data; bool dynamic; };
+static inline struct pl_var pl_var_float(const char *n) { return (struct pl_var){ .name = n, .dim_v = 1, .dim_m = 1 }; }
+static inline struct pl_var pl_var_int(const char *n) { return (struct pl_var){ .name = n, .dim_v = 1, .dim_m = 1 }; }
+static inline struct pl_var pl_var_vec3(const char *n) { return (struct pl_var){ .name = n, .dim_v = 3, .dim_m = 1 }; }
+static inline struct pl_var pl_var_mat3(const char *n) { return (struct pl_var){ .name = n, .dim_v = 3, .dim_m = 3 }; }
 struct pl_shader_desc { struct { const char *name; int type; } desc; struct { pl_tex object; int sample_mode; } binding; };
-struct pl_custom_shader { int input, output, output_w, output_h, num_descriptors;
-    const struct pl_shader_desc *descriptors; const char *header, *body; };
+struct pl_custom_shader { int input, output, output_w, output_h, num_descriptors, num_variables;
+    const struct pl_shader_desc *descriptors; const struct pl_shader_var *variables; const char *header, *body; };
 bool pl_shader_custom(pl_shader, const struct pl_custom_shader *);
 """)
             (t / "include/libplacebo/shaders/sampling.h").write_text(r"""
@@ -848,6 +866,7 @@ int pl_shader_sample_direct(pl_shader, const struct pl_sample_src *);
 
 int last_wrap_w, last_wrap_h, last_compute_w, last_compute_h, last_dst_w, last_dst_h;
 unsigned last_wrap_tex;
+const struct pl_tone_map_function pl_tone_map_spline = { .name = "spline" };
 
 pl_log pl_log_create(int a, const void *b) { (void)a; (void)b; return (pl_log)calloc(1, 8); }
 void pl_log_destroy(pl_log *l) { free(*l); *l = NULL; }
@@ -881,7 +900,9 @@ int pl_cache_save_file(pl_cache c, void *f) { (void)c; (void)f; return 0; }
 void pl_gpu_set_cache(pl_gpu g, pl_cache c) { (void)g; (void)c; }
 void pl_shader_obj_destroy(pl_shader_obj *o) { (void)o; }
 void pl_color_space_infer_map(const struct pl_color_space *s, struct pl_color_space *d) { (void)s; d->hdr.max_luma = 100; d->hdr.min_luma = 0.005f; }
-const void *pl_find_tone_map_function(const char *n) { return n; }
+const void *pl_find_tone_map_function(const char *n) { (void)n; return &pl_tone_map_spline; }
+const void *pl_raw_primaries_get(enum pl_color_primaries p) { (void)p; return NULL; }
+pl_matrix3x3 pl_get_color_mapping_matrix(const void *a, const void *b, int i) { (void)a; (void)b; (void)i; return (pl_matrix3x3){ .m = {{1,0,0},{0,1,0},{0,0,1}} }; }
 pl_transform3x3 pl_color_repr_decode_ex(struct pl_color_repr *r, const void *x) { (void)r; (void)x; pl_transform3x3 t = {0}; return t; }
 void pl_hdr_metadata_merge(struct pl_hdr_metadata *a, const struct pl_hdr_metadata *b) { (void)a; (void)b; }
 float pl_hdr_rescale(enum pl_hdr_scaling a, enum pl_hdr_scaling b, float v) { (void)a; (void)b; return v; }
@@ -943,13 +964,15 @@ int main(void) {
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Werror", "-O2",
                  "-I", str(t / "include"), "-I", str(REPO / "src/gpu/placebo"),
-                 str(harness), str(stub_c), str(REPO / "src/gpu/placebo/scene-stats.c"),
-                 "-o", str(bin_path)],
+                 str(harness), str(stub_c),
+                 str(REPO / "src/gpu/placebo/scene-stats.c"),
+                 str(REPO / "src/gpu/placebo/nac_dvcurve.c"),
+                 "-lm", "-o", str(bin_path)],
                 check=True,
             )
             subprocess.run([str(bin_path)], check=True)
 
-        artifacts_dir = Path(os.environ.get("NAC_ARTIFACTS_DIR", "/root/.gemini/antigravity/scratch/nac-recovered/candidate-06-artifacts"))
+        artifacts_dir = Path(os.environ.get("NAC_ARTIFACTS_DIR", "/root/.gemini/antigravity/scratch/nac-recovered/candidate-08-artifacts"))
         arm64_chain = artifacts_dir / "player/chain.so"
         tc = Path("/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain")
         nm = tc / "bin/aarch64-libreelec-linux-gnu-nm"

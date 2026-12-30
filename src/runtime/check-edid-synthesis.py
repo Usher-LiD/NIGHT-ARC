@@ -641,6 +641,79 @@ class RuntimeAndUiTests(unittest.TestCase):
                 self.assertEqual(summary["recommended_player_delay_ms"], 225)
                 self.assertTrue(summary["live"])
 
+    def test_tvled_v2_vsvdb_3tier_and_dvfix_session_override(self):
+        base_4k = _make_sony_4096_3840_projector()
+        # Verify byte-for-byte parity between runtime/dv_edid.py and lan-console/dv_edid.py
+        self.assertEqual(
+            (HERE / "dv_edid.py").read_bytes(),
+            (HERE / "lan-console/dv_edid.py").read_bytes(),
+        )
+        # Exact 12-byte Dolby V2 VSVDB (0xeb = Extended Tag len 11, OUI 00-D0-46, V2 + DM v4.x + Standard & LL 422 12-bit)
+        v2_block = dv_edid.manual_tvled_dolby_block(base_4k)
+        self.assertEqual(len(v2_block), 12)
+        self.assertEqual(v2_block[:8], bytes.fromhex("eb0146d0004919fa"))
+        self.assertEqual(v2_block[5] >> 5, 2)       # VSVDB v2
+        self.assertEqual(v2_block[7] & 0x03, 0x02)  # Interface = 2 (Standard TV-Led + Low-Latency 4:2:2 12-bit)
+
+        tvled_edid = dv_edid.build_upstream_edid(base_4k, inject_dv="tvled")
+        dv_edid.checked(tvled_edid)
+        p_tv = dv_edid.parse_sink_edid(tvled_edid)
+        self.assertTrue(p_tv["hdr"]["dv"] and p_tv["hdr"]["dv_lldv"] and p_tv["hdr"]["dv_422_12bit"])
+        self.assertEqual(dv_edid.dolby_payload(tvled_edid)[2] & 0x03, 0x02)
+
+        ll_edid = dv_edid.build_upstream_edid(base_4k, inject_dv="ll422")
+        dv_edid.checked(ll_edid)
+        self.assertEqual(dv_edid.dolby_payload(ll_edid)[2] & 0x03, 0x00)  # Low-Latency only
+
+        bank0 = dv_edid.build_upstream_edid(base_4k)
+        current_banks = [bank0, bank0]
+        current_sel = [0]
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            journal = td / "journal.json"
+            dvfix = td / "dvfix-override"
+            prefs_dir = td / "screen-prefs"
+            prefs_dir.mkdir(parents=True)
+            with patch.object(dv_edid, "JOURNAL", journal), \
+                 patch.object(dv_edid, "DVFIX_OVERRIDE", dvfix), \
+                 patch.object(dv_edid, "SCREEN_PREFS_DIR", prefs_dir), \
+                 patch.object(backend, "CONFIG_DIR", td / "cfg"), \
+                 patch.object(dv_edid, "selector", side_effect=lambda: current_sel[0]), \
+                 patch.object(dv_edid, "select", side_effect=lambda v: current_sel.__setitem__(0, v)), \
+                 patch.object(dv_edid, "snapshot", side_effect=lambda: current_banks[current_sel[0] & 1]), \
+                 patch.object(dv_edid, "load_banks", side_effect=lambda p: current_banks.__setitem__(slice(None), [bytes(x) for x in p])):
+                # off -> tvled -> ll422 -> tvled direct switching
+                dv_edid.set_profile("tvled", lambda: base_4k)
+                self.assertEqual(dv_edid.test_state()["profile"], "tvled")
+                self.assertEqual(dv_edid.test_state()["effectiveProfile"], "tvled")
+                self.assertEqual(dv_edid.load_screen_prefs(base_4k)["profile"], "tvled")
+                self.assertEqual(dv_edid.dolby_payload(current_banks[0])[2] & 0x03, 0x02)
+
+                dv_edid.set_profile("ll422", lambda: base_4k)
+                self.assertEqual(dv_edid.test_state()["profile"], "ll422")
+                self.assertEqual(dv_edid.dolby_payload(current_banks[0])[2] & 0x03, 0x00)
+
+                dv_edid.set_profile("tvled", lambda: base_4k)
+                self.assertEqual(dv_edid.dolby_payload(current_banks[0])[2] & 0x03, 0x02)
+
+                # Non-destructive DVFIX session wire fallback: rewrites wire to LL-only while stored pref stays tvled
+                dvfix.write_text("ll422\n")
+                dv_edid.update_override("follow", None, lambda: base_4k)
+                ts_fix = dv_edid.test_state()
+                self.assertEqual(ts_fix["profile"], "tvled")
+                self.assertEqual(ts_fix["effectiveProfile"], "ll422")
+                self.assertTrue(ts_fix["dvfixActive"])
+                self.assertEqual(dv_edid.load_screen_prefs(base_4k)["profile"], "tvled")
+                self.assertEqual(dv_edid.dolby_payload(current_banks[0])[2] & 0x03, 0x00)
+
+                # Clearing DVFIX restores V2 Standard + LL on the wire automatically
+                dvfix.unlink()
+                dv_edid.update_override("follow", None, lambda: base_4k)
+                ts_clr = dv_edid.test_state()
+                self.assertEqual(ts_clr["effectiveProfile"], "tvled")
+                self.assertFalse(ts_clr["dvfixActive"])
+                self.assertEqual(dv_edid.dolby_payload(current_banks[0])[2] & 0x03, 0x02)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -234,14 +234,14 @@ def _apply_passthrough_env(env, sink, *, for_waiting=False, rx_hint=None):
                 out_range=effective_vpp_output_range(screen,sink)
                 out_w,out_h=resolve_output_dimensions(parsed,w,h,hz=float(hz))
                 gamut_pref="bt2020" if out_range=="hdr10_peak" else (_read_setting(screen,"sdr_gamut") or "auto")
-                is_lldv_now=input_hdr_text(rx)=="Dolby Vision（LLDV）"
+                is_dv_now=input_hdr_text(rx) in ("Dolby Vision（LLDV）","Dolby Vision（TV-LED）")
                 lldv_depth_pref="10" if (out_w,out_h)!=(w,h) else (_read_setting(screen,"lldv_depth") or "auto")
                 mapped=negotiate_mapped_format(
                     parsed,dc_cap,out_w,out_h,float(hz),
-                    is_lldv=is_lldv_now,lldv_depth_pref=lldv_depth_pref,sdr_gamut_pref=gamut_pref
+                    is_lldv=is_dv_now,lldv_depth_pref=lldv_depth_pref,sdr_gamut_pref=gamut_pref
                 )
                 vpp_depth=mapped.bit_depth
-                if (mapped.color_space=="y422" and not (is_lldv_now and lldv_depth_pref=="10")
+                if (mapped.color_space=="y422" and not (is_dv_now and lldv_depth_pref=="10")
                         and 12 in _supported_depths(
                             parsed,parse_dc_cap(dc_cap),"y422",out_w,out_h,float(hz),
                             mapped.pixel_clock_mhz,mapped.max_tmds_clock_mhz)):
@@ -352,6 +352,9 @@ def wait_for_input(failed_profile=None, released_player=None):
                         no_signal_since = now
                     elif now - no_signal_since >= 8.0:
                         clear_manual_passthrough_override()
+                        if now - no_signal_since >= 20.0:
+                            from backend import clear_dvfix_override_if_idle
+                            clear_dvfix_override_if_idle()
                 else:
                     no_signal_since = None
                 if not profile or profile != previous:
@@ -448,8 +451,12 @@ def run_native(native, env, sink):
             changed = None
             unenc_ticks = 0
             while True:
+                vpp_dyn_live = bool(
+                    MAPPING_REQUEST.is_file()
+                    and last_vpp_sig[1] == "Dolby Vision（TV-LED）"
+                )
                 try:
-                    exit_code = owner.wait(timeout=.75)
+                    exit_code = owner.wait(timeout=(0.08 if vpp_dyn_live else 0.75))
                     break
                 except subprocess.TimeoutExpired:
                     if downstream_tx_disturbed():
@@ -500,6 +507,11 @@ def run_native(native, env, sink):
                     if need_vpp_sync or (rx_live and cur_vpp_sig != last_vpp_sig):
                         sync_vpp_hardware()
                         last_vpp_sig = cur_vpp_sig
+                    elif rx_live and cur_vpp_sig[1] == "Dolby Vision（TV-LED）":
+                        from backend import check_dvfix_watchdog, sync_vpp_rpu_live
+                        if cur_vpp_sig[2]:
+                            sync_vpp_rpu_live(rx=rx_live)
+                        check_dvfix_watchdog(rx_live)
                     if sampled == sink:
                         changed = None
                     elif changed is None:
@@ -538,7 +550,7 @@ def _resolve_mapping_input():
                 w, h, rate100 = int(h_s), int(v_s), int(r_s)
                 if ((w, h) in MAPPING_DIMENSIONS and rx.get("Interlace", "0") == "0"
                         and 2390 <= rate100 <= 3005
-                        and (not rx.get("Color Space") or rx.get("Color Space") == "1-YUV422")):
+                        and (not rx.get("Color Space") or rx.get("Color Space") in ("1-YUV422", "0-RGB", "2-YUV444", "RGB", "YUV444"))):
                     return w, h, rate100
                 if attempt >= attempts - 1:
                     return None
@@ -555,8 +567,9 @@ def _resolve_mapping_input():
 
 def run_film():
     import hashlib
-    from backend import CONFIG_DIR,_read_setting,consume_preserved_mapping,downstream_edid,parse_sink_edid,resolve_output_dimensions,sink_capabilities
+    from backend import CONFIG_DIR,LIVE_RPU_JSON,_read_setting,_safe_unlink,consume_preserved_mapping,downstream_edid,parse_sink_edid,resolve_output_dimensions,sink_capabilities
     from nac_output_format import negotiate_mapped_format,read_dc_cap
+    _safe_unlink(LIVE_RPU_JSON)
     timing=_resolve_mapping_input()
     if timing is None:
         return 1
@@ -622,8 +635,11 @@ def run_film():
                     if active_mapping_engine() == "vpp":
                         if request.is_file():
                             preserve_mapping_across_rehandshake(force=True)
-                        subprocess.run(["systemctl", "stop", "night-arc-model-capture.service"], check=False)
-                        proc.wait()
+                        try:
+                            proc.wait(timeout=1.2)
+                        except subprocess.TimeoutExpired:
+                            subprocess.run(["systemctl", "stop", "night-arc-model-capture.service"], check=False)
+                            proc.wait()
                         return 0
                     sampled_sink = current_sink()
                     if sampled_sink == sink:
@@ -651,8 +667,9 @@ def run_film():
 
 def run_ll422(player):
     import hashlib
-    from backend import CONFIG_DIR,_read_setting,consume_preserved_mapping,downstream_edid,parse_sink_edid,resolve_output_dimensions
+    from backend import CONFIG_DIR,LIVE_RPU_JSON,_read_setting,_safe_unlink,consume_preserved_mapping,downstream_edid,parse_sink_edid,resolve_output_dimensions
     from nac_output_format import negotiate_mapped_format,read_dc_cap
+    _safe_unlink(LIVE_RPU_JSON)
     timing = _resolve_mapping_input()
     if timing is None:
         return 1
@@ -733,8 +750,11 @@ def run_ll422(player):
                             if request.is_file():
                                 preserve_mapping_across_rehandshake(force=True)
                             handed_to_vpp = True
-                            proc.terminate()
-                            proc.wait()
+                            try:
+                                proc.wait(timeout=0.9)
+                            except subprocess.TimeoutExpired:
+                                proc.terminate()
+                                proc.wait()
                             code = 0
                             break
                         sampled_sink = current_sink()
@@ -762,6 +782,7 @@ def run_ll422(player):
                 result.replace("/run/nac-ll422-last-session.json")
             return code
     finally:
+        _safe_unlink(LIVE_RPU_JSON)
         restore_primary_plane_opacity()
         if not PRESERVE_MAPPING_UNTIL.is_file():
             request.unlink(missing_ok=True)

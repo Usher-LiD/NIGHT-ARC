@@ -88,16 +88,18 @@ if ll422:
 #define NAC_LL422_STRIDE 11520
 #define NAC_FRAME_HEIGHT 2160
 #endif
-#define TVIN_YUV422 1
-#define TVIN_SCAN_MODE_PROGRESSIVE 1
-#define VDIN_FORMAT_CONVERT_YUV_YUV444 2
-#define VDIN_COLOR_DEEPS_8BIT 8
+/* Mirror Linux kernel enum declarations (NOT #defines!) so #ifdef on enum names fails */
+enum { TVIN_RGB444 = 0, TVIN_YUV422 = 1, TVIN_YUV444 = 2 };
+enum { TVIN_SCAN_MODE_PROGRESSIVE = 1 };
+enum { VDIN_FORMAT_CONVERT_YUV_YUV444 = 2, VDIN_FORMAT_CONVERT_RGB_RGB = 7 };
+enum { VDIN_COLOR_DEEPS_8BIT = 8 };
 #define VFRAME_FLAG_VIDEO_SECURE 4
 #define VIDTYPE_EXT_VDIN_HDCP 8
 #define VFRAME_SOURCE_TYPE_HDMI 3
 #define VIDTYPE_VIU_444 0x4000
 #define VIDTYPE_VIU_FIELD 0x2000
 #define VIDTYPE_VIU_SINGLE_PLANE 0x1000
+#define VIDTYPE_RGB_444 0x20000000U
 #define BITDEPTH_Y8 0
 #define BITDEPTH_U8 0
 #define BITDEPTH_V8 0
@@ -204,6 +206,29 @@ int main(void){
             vf->canvas0_config[0].width = s; vf->canvas0_config[0].height = h;
             assert(vdin_nac_bridge_borrow_token(vf, &token) == 0);
             assert(nac_core_owner_get_uvm(&token) == &b);
+            /* Verify Standard ("TV-Led") 0-RGB and 2-YUV444 tunnel admission under real C enums */
+            d.dv.low_latency = 0; d.prop.low_latency = 0;
+            d.prop.color_format = TVIN_RGB444;
+            d.format_convert = VDIN_FORMAT_CONVERT_RGB_RGB;
+            vf->type = VIDTYPE_RGB_444 | VIDTYPE_VIU_FIELD | VIDTYPE_VIU_SINGLE_PLANE;
+            assert(nac_ll422_signal(&d) && nac_ll422_carrier(&d) && nac_ll422_frame(&d, vf));
+            assert(vdin_nac_bridge_borrow_token(vf, &token) == 0);
+            /* Mismatched format_convert or vf->type on TV-Led RGB must reject */
+            d.format_convert = VDIN_FORMAT_CONVERT_YUV_YUV444;
+            assert(vdin_nac_bridge_borrow_token(vf, &token) < 0);
+            d.format_convert = VDIN_FORMAT_CONVERT_RGB_RGB;
+            vf->type = VIDTYPE_VIU_444 | VIDTYPE_VIU_FIELD | VIDTYPE_VIU_SINGLE_PLANE;
+            assert(vdin_nac_bridge_borrow_token(vf, &token) < 0);
+            /* TV-Led 2-YUV444 tunnel admission */
+            d.prop.color_format = TVIN_YUV444;
+            d.format_convert = VDIN_FORMAT_CONVERT_YUV_YUV444;
+            assert(nac_ll422_signal(&d) && nac_ll422_carrier(&d) && nac_ll422_frame(&d, vf));
+            assert(vdin_nac_bridge_borrow_token(vf, &token) == 0);
+            /* Restore LLDV state for next iteration */
+            d.dv.low_latency = 1; d.prop.low_latency = 1;
+            d.prop.color_format = TVIN_YUV422;
+            d.format_convert = VDIN_FORMAT_CONVERT_YUV_YUV444;
+            vf->type = 0x7000;
         }
     }
 #endif

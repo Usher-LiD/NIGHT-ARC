@@ -41,11 +41,16 @@ CALIBRATION_STEPS={
     "peak": "25 35 48 60 75 85 100 120 150 200 250 300 400 500 600 800 1000 1500".split(),
     "black": "0 0.001 0.002 0.003 0.005 0.008 0.01 0.02 0.03 0.05 0.1 0.2 0.5".split(),
 }
-EDID_SWITCH="EDID 注入 DV（LLDV）"
+EDID_SWITCH="EDID 注入 DV"
+DV_EDID_OPTIONS=getattr(backend,"DV_EDID_OPTIONS",{"tvled":"TV-LED","ll422":"LLDV","off":"关闭"})
 HDR_SWITCHES={"EDID 注入 HDR10":"hdr10","EDID 注入 HDR10+":"hdr10plus"}
 DEFAULT_MAPPING_SWITCH="默认处理模式"
 DEFAULT_MAPPING_OPTIONS=getattr(backend,"DEFAULT_MAPPING_OPTIONS",{"passthrough":"原生直通","mapped":"自动映射"})
-DEPTH_SWITCH="LLDV 映射输出位深"
+DV_RPU_MODE_SWITCH="杜比 RPU 模式"
+DV_RPU_MODE_OPTIONS=getattr(backend,"DV_RPU_MODES",{"dv_ref":"杜比基准","custom":"自选曲线","hybrid":"混合旗舰"})
+DV_TRIMS_SWITCH="调色师微调（L2/L8）"
+DV_TRIMS_OPTIONS=getattr(backend,"DV_TRIMS_OPTIONS",{"on":"开启","off":"关闭"})
+DEPTH_SWITCH="杜比映射输出位深"
 GAMUT_SWITCH="映射输出色域"
 LUT3D_SWITCH="3D-LUT 校色"
 LUT3D_FILE_SWITCH="3D-LUT 校色表"
@@ -64,9 +69,9 @@ VPP_OUTPUT_RANGE_SWITCH="VPP 输出动态范围"
 VPP_HIGHLIGHT_COLOR_SWITCH="高光色彩倾向"
 VPP_ADAPT_SPEED_SWITCH="动态适应速度"
 VPP_GENLOCK_SWITCH="帧率同步锁相 (Genlock)"
-VPP_LOW_LATENCY_OPTIONS={"auto":"自动（81³ 优先）","auto_allm":"自动（含 ALLM 游戏联动）","force":"强制开启"}
+VPP_LOW_LATENCY_OPTIONS={"auto":"自动（97³ / 81³ 优先）","auto_allm":"自动（含 ALLM 游戏联动）","force":"强制开启"}
 VPP_LOW_LATENCY_HINTS={
-    "auto":"非加密 ≤30p 电影走 Mali 81³ 精算；高帧率 50/60p、HDCP 加密、HLG 等自动切换 VPP 硬件低延迟处理",
+    "auto":"非加密 ≤30p 电影走 Mali 97³ (≤25p) / 81³ 精算；高帧率 50/60p、HDCP 加密、HLG 等自动切换 VPP 硬件低延迟处理",
     "auto_allm":"除自动兜底外，识别主机/PC 游戏 ALLM 信号时自动切入 ~8ms VPP 超低延迟模式",
     "force":"所有格式强制走 VPP 硬件引擎，零 GPU 负载、超低延迟",
 }
@@ -76,7 +81,7 @@ VPP_ADAPT_SPEED_OPTIONS={"normal":"标准","calm":"沉稳防闪烁","fast":"敏�
 _STATUS_META_KEYS=frozenset({"engine","vpp_active","vpp_mode","hdcp","allm","vpp_genlock_status","sink_hdr10_pq"})
 VIDEO_SWITCHES={"映射开关":("逐帧映射","原生直通"),
                 DEFAULT_MAPPING_SWITCH:(DEFAULT_MAPPING_OPTIONS["mapped"],DEFAULT_MAPPING_OPTIONS["passthrough"]),
-                EDID_SWITCH:("开启","关闭"),
+                DV_TRIMS_SWITCH:("开启","关闭"),
                 BD_COMPAT_SWITCH:("开启","关闭"),
                 SYNC_SWITCH:("开启","关闭"),
                 VPP_GENLOCK_SWITCH:("开启","关闭"),
@@ -138,7 +143,7 @@ def vpp_engine_active_value():
             if isinstance(val,bool): return val
         except (OSError,ValueError):
             pass
-    return display_route()=="VPP 映射"
+    return display_route() in ("VPP 映射", "VPP RPU 映射")
 
 def sink_supports_hdr10_pq_value():
     fn=getattr(backend,"sink_supports_hdr10_pq",None)
@@ -318,10 +323,30 @@ def lut3d_detail_rows():
             rows.append((row_title,empty_label,f"lut3d_slot:{s}"))
     return rows
 
+def is_tvled_live_input():
+    try:
+        route_now = display_route()
+        if route_now in ("97³ RPU 映射", "81³ RPU 映射", "VPP RPU 映射"):
+            return True
+        if os.environ.get("NIGHT_ARC_FILM_ENTRY") == "1" or backend._in_unhosted_select_film():
+            return False
+        if backend._in_gpu_film_session():
+            return bool(backend.live_rpu_telemetry().get("active"))
+        if backend.live_rpu_telemetry().get("active"):
+            return True
+        rx = backend.locked_input()
+        if rx and backend.input_hdr_text(rx) == "Dolby Vision（TV-LED）":
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
 def option_text(key,value,slot_info=None):
     if key=="hdr10plus_choice" and value=="source": return CURVE_CHOICES[value]
     if key in ("ordinary_curve","hdr10plus_choice") and value in CURVE_HINTS:
         return f"{TONE_CURVES[value]} · {CURVE_HINTS[value]}"
+    if key=="dv_rpu_mode": return DV_RPU_MODE_OPTIONS.get(value,value)
+    if key=="edid_switch": return DV_EDID_OPTIONS.get(value,value)
     if key=="sdr_gamut": return SDR_GAMUT_OPTIONS.get(value,value)
     if key=="vpp_low_latency_mode": return VPP_LOW_LATENCY_OPTIONS.get(value,value)
     if key=="vpp_output_range": return VPP_OUTPUT_RANGE_OPTIONS.get(value,value)
@@ -366,6 +391,7 @@ def video_rows():
     available=mapping_available()
     vpp_active=vpp_engine_active_value()
     vpp_mode=vpp_low_latency_mode_value()
+    tvled_now=is_tvled_live_input()
     rows=[
         ("映射开关","逐帧映射" if available and mapping_requested() and (vpp_active or not native_mapping_start()) else "原生直通","mapping_request" if available else "bypass_only"),
         (VPP_LOW_LATENCY_SWITCH,VPP_LOW_LATENCY_OPTIONS.get(vpp_mode,VPP_LOW_LATENCY_OPTIONS["auto"]),"vpp_low_latency_mode"),
@@ -374,10 +400,21 @@ def video_rows():
         screen=calibration_path()
         def_map=calibration_value(screen,"default_mapping") or "passthrough"
         rows.insert(1,(DEFAULT_MAPPING_SWITCH,DEFAULT_MAPPING_OPTIONS.get(def_map,DEFAULT_MAPPING_OPTIONS["passthrough"]),("default_mapping",screen)))
+        rpu_mode=calibration_value(screen,"dv_rpu_mode") or "dv_ref"
+        if rpu_mode not in DV_RPU_MODE_OPTIONS:
+            rpu_mode="dv_ref"
+        if tvled_now:
+            trims_on=(calibration_value(screen,"dv_trims") or "on")!="off"
+            rows.append((DV_RPU_MODE_SWITCH,DV_RPU_MODE_OPTIONS[rpu_mode],"dv_rpu_mode"))
+            rows.append((DV_TRIMS_SWITCH,"开启" if trims_on else "关闭",("dv_trims",screen)))
         curve_key=input_curve_key()
         values={curve_key:option_text(curve_key,calibration_value(screen,curve_key)),"gamma":mapping_style(screen)[1]}
         for key,label in VIDEO_OPTIONS:
-            if key=="curve_choice": key=curve_key
+            if key=="curve_choice":
+                if tvled_now and rpu_mode=="dv_ref":
+                    rows.append((label,"由杜比基准接管",None))
+                    continue
+                key=curve_key
             rows.append((label,values[key] if key in values else calibration_value(screen,key) or "未标定",key))
         gamut_locked=False
         if vpp_active:
@@ -386,8 +423,11 @@ def video_rows():
             rows.append((VPP_OUTPUT_RANGE_SWITCH,VPP_OUTPUT_RANGE_OPTIONS.get(eff_range,VPP_OUTPUT_RANGE_OPTIONS["sdr"]),"vpp_output_range" if pq_ok else None))
             hl_color=calibration_value(screen,"vpp_highlight_color") or "natural"
             rows.append((VPP_HIGHLIGHT_COLOR_SWITCH,VPP_HIGHLIGHT_COLOR_OPTIONS.get(hl_color,VPP_HIGHLIGHT_COLOR_OPTIONS["natural"]),"vpp_highlight_color"))
-            adapt=calibration_value(screen,"vpp_adapt_speed") or "normal"
-            rows.append((VPP_ADAPT_SPEED_SWITCH,VPP_ADAPT_SPEED_OPTIONS.get(adapt,VPP_ADAPT_SPEED_OPTIONS["normal"]),"vpp_adapt_speed"))
+            if tvled_now:
+                rows.append((VPP_ADAPT_SPEED_SWITCH,"由 RPU 帧级切镜接管",None))
+            else:
+                adapt=calibration_value(screen,"vpp_adapt_speed") or "normal"
+                rows.append((VPP_ADAPT_SPEED_SWITCH,VPP_ADAPT_SPEED_OPTIONS.get(adapt,VPP_ADAPT_SPEED_OPTIONS["normal"]),"vpp_adapt_speed"))
             rows.append((VPP_GENLOCK_SWITCH,"开启" if vpp_genlock_value() else "关闭","vpp_genlock"))
             gamut_locked=(eff_range=="hdr10_peak")
         else:
@@ -449,14 +489,18 @@ def edid_request(mode=None):
 
 def edid_row(state):
     phase=state.get("phase")
-    if phase=="on" and state.get("profile")=="ll422":
-        return EDID_SWITCH,"开启","edid_switch"
-    if phase in ("recover","on"):
+    prof=state.get("profile")
+    if phase=="on" and prof=="tvled":
+        label_val="TV-LED（已降级 LLDV）" if state.get("dvfixActive") else "TV-LED"
+        return EDID_SWITCH,label_val,"edid_switch"
+    if phase=="on" and prof=="ll422":
+        return EDID_SWITCH,"LLDV","edid_switch"
+    if phase in ("recover","on") and prof!="off":
         return EDID_SWITCH,"恢复原 EDID","edid_restore"
-    capability=state.get("manual422") if phase=="off" else None
-    if capability=="available":
+    capability=state.get("manual422") if phase in ("off","on") else None
+    if capability in ("available","native"):
         return EDID_SWITCH,"关闭","edid_switch"
-    return EDID_SWITCH,"已仅声明 LLDV 4:2:2" if capability=="native" else "等待EDID",None
+    return EDID_SWITCH,"等待EDID",None
 
 def hdr_rows(state):
     for label,key in HDR_SWITCHES.items():
@@ -549,7 +593,7 @@ class Settings:
         summary={k:v for k,v,_ in edid_status()}
         signal={k:v for k,v,_ in rows}
         route=display_route()
-        mapped=route in ("81³ 映射","VPP 映射","逐帧映射")
+        mapped=getattr(backend,"is_mapped_route",lambda r: r in ("81³ 映射","VPP 映射"))(route) or route=="逐帧映射"
         vpp_active=vpp_engine_active_value()
         first=[("HDMI 输入",signal.get("HDMI 输入","—"),None),
                ("HDMI 输出",signal.get("HDMI 输出","—"),None),
@@ -656,7 +700,8 @@ class Settings:
         if not categories: self.index=max(0,min(self.index,max(len(rows)-1,0)))
         if self.picker and (self.picker[1] in ("ordinary_curve","hdr10plus_choice","sdr_gamut",
                                                "vpp_low_latency_mode","vpp_output_range",
-                                               "vpp_highlight_color","vpp_adapt_speed","lut3d_select")
+                                               "vpp_highlight_color","vpp_adapt_speed","lut3d_select",
+                                               "dv_rpu_mode","edid_switch")
                             or self.picker[1] in LUT3D_TRC_KEYS
                             or (isinstance(self.picker[1],str) and self.picker[1].startswith("lut3d_slot:"))):
             if not rows or rows[self.index][2]!=self.picker[1]:
@@ -738,6 +783,11 @@ class Settings:
             elif k in ENTER:
                 if key=="vpp_low_latency_mode":
                     self.start(functools.partial(set_vpp_low_latency_request,options[self.choice]))
+                elif key=="edid_switch":
+                    self.edid_state={}
+                    self.edid_poll=None
+                    self.next_edid_poll=0
+                    self.start(functools.partial(edid_request,options[self.choice]))
                 elif key=="vpp_output_range":
                     self.start(functools.partial(save_vpp_output_range,screen,options[self.choice]))
                 elif key=="lut3d_select" or (isinstance(key,str) and key.startswith("lut3d_slot:")):
@@ -877,10 +927,11 @@ class Settings:
                         self.locale=act[1]
                         self.message=""
                     except OSError as exc: self.message=str(exc)
-                elif isinstance(act,tuple) and act[0] in ("lldv_depth","default_mapping","lut3d_enabled"):
+                elif isinstance(act,tuple) and act[0] in ("lldv_depth","default_mapping","lut3d_enabled","dv_trims"):
                     if self.switch_choice and self.switch_choice!=val:
                         opt_map=(LLDV_DEPTH_OPTIONS if act[0]=="lldv_depth"
                                  else DEFAULT_MAPPING_OPTIONS if act[0]=="default_mapping"
+                                 else DV_TRIMS_OPTIONS if act[0]=="dv_trims"
                                  else LUT3D_ENABLED_OPTIONS)
                         choice=next(k for k,v in opt_map.items() if v==self.switch_choice)
                         self.start(functools.partial(save_calibration,act[1],act[0],choice))
@@ -915,13 +966,20 @@ class Settings:
                         self.start(functools.partial(set_vpp_genlock_value,self.switch_choice=="开启"))
                     self.switch_choice=None
                 elif name==EDID_SWITCH:
-                    choice=self.switch_choice
-                    if act=="edid_restore" or (act=="edid_switch" and choice and choice!=val):
+                    if act=="edid_restore":
                         self.edid_state={}
                         self.edid_poll=None
                         self.next_edid_poll=0
-                        self.start(functools.partial(edid_request,"ll422" if act=="edid_switch" and choice=="开启" else "off"))
-                    self.switch_choice=None
+                        self.start(functools.partial(edid_request,"off"))
+                        self.switch_choice=None
+                    elif act=="edid_switch":
+                        options=list(DV_EDID_OPTIONS)
+                        cur_prof=self.edid_state.get("profile") if self.edid_state.get("phase")=="on" else None
+                        if cur_prof not in options:
+                            cur_prof="tvled" if val.upper().startswith("TV-LED") else ("ll422" if val in ("LLDV","开启") else "off")
+                        self.choice=options.index(cur_prof) if cur_prof in options else 0
+                        self.picker=None,"edid_switch",options
+                        self.switch_choice=None
                 elif name in VIDEO_SWITCHES:
                     enabled=(self.switch_choice or val)==VIDEO_SWITCHES[name][0]
                     if act in ("mapping_request","bypass_only") and (not enabled or (act=="mapping_request" and mapping_available())) and (mapping_requested()!=enabled or (enabled and native_mapping_start())):
@@ -956,10 +1014,14 @@ class Settings:
                         self.picker=screen,act,options
                     except (ValueError,OSError) as exc: self.message=str(exc)
                 elif act in ("peak","black","ordinary_curve","hdr10plus_choice","gamma","sdr_gamut",
-                             "vpp_output_range","vpp_highlight_color","vpp_adapt_speed"):
+                             "vpp_output_range","vpp_highlight_color","vpp_adapt_speed","dv_rpu_mode"):
                     try:
                         screen=calibration_path()
-                        if act in ("ordinary_curve","hdr10plus_choice"):
+                        if act=="dv_rpu_mode":
+                            options=list(DV_RPU_MODE_OPTIONS)
+                            current=calibration_value(screen,"dv_rpu_mode") or "dv_ref"
+                            if current not in options: current="dv_ref"
+                        elif act in ("ordinary_curve","hdr10plus_choice"):
                             options=list(CURVE_CHOICES if act=="hdr10plus_choice" else TONE_CURVES)
                             current=calibration_value(screen,act)
                         elif act=="gamma":

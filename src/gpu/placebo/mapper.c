@@ -8,6 +8,7 @@
 #include <libplacebo/shaders/sampling.h>
 #include <libplacebo/shaders/lut.h>
 #include "scene-stats.h"
+#include "nac_dvcurve.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,10 +42,22 @@ struct mapper {
     struct pl_custom_lut *cal_lut;
     uint64_t cal_lut_hash;
     enum pl_color_transfer target_trc;
+    const struct pl_tone_map_function *user_tone_fn;
+    struct pl_tone_map_function dv_fn_slots[16];
+    int dv_fn_idx;
+    uint32_t dv_generation;
+    struct nac_dv_shot_state dv_state;
+    int rpu_active;
+    int rpu_mode;
+    int rpu_apply_trims;
+    uint8_t rpu_raw[NAC_DVM_MAX_PAYLOAD];
+    size_t rpu_raw_len;
+    int volume_rgba32f;
 };
 
 int nac_set_sdr_gamut(struct mapper *m, const char *gamut_mode, const char *wire_primaries);
 int nac_set_output_bit_depth(struct mapper *m, int depth);
+static int nac_refresh_rpu_mapper_state(struct mapper *m);
 
 void night_arc_destroy(struct mapper *m)
 {
@@ -139,6 +152,7 @@ struct mapper *night_arc_create(pl_voidfunc_t (*resolve)(const char *),
     m->params = pl_render_fast_params;
     m->color_map = pl_color_map_default_params;
     m->color_map.lut_size = 1024;
+    m->user_tone_fn = m->color_map.tone_mapping_function;
     m->params.color_map_params = &m->color_map;
     m->params.peak_detect_params = NULL;
     if (!nac_set_output_bit_depth(m, 10)) goto fail;
@@ -300,6 +314,8 @@ int nac_set_output_bit_depth(struct mapper *m, int depth)
 
 /* Only the approved 4K PQ / YCbCr path uses this adapter. levels describes
  * the pixels downstream of the capture matrix, not the HDMI wire range. */
+static int nac_refresh_rpu_mapper_state(struct mapper *m);
+
 int night_arc_set_source(struct mapper *m, int levels, int avi, int anchors,
                          const float v[25], float rows[12])
 {
@@ -331,6 +347,8 @@ int night_arc_set_source(struct mapper *m, int levels, int avi, int anchors,
     };
     memcpy(hdr.ootf.anchors, v+16, anchors * sizeof(float));
     m->src.color.hdr = m->authored = hdr;
+    if (m->rpu_active)
+        nac_refresh_rpu_mapper_state(m);
     struct pl_color_repr repr = m->src.repr;
     pl_transform3x3 transform = pl_color_repr_decode_ex(&repr, NULL);
     for (int i = 0; i < 3; i++) {
@@ -357,10 +375,14 @@ int night_arc_set_style(struct mapper *m, const char *name, float gamma)
     const struct pl_tone_map_function *curve = pl_find_tone_map_function(name);
     if (!sdr_target(m) || !curve || !(gamma >= 0.8f && gamma <= 1.2f))
         return 0;
-    m->color_map.tone_mapping_function = curve;
+    m->user_tone_fn = curve;
+    if (!m->rpu_active)
+        m->color_map.tone_mapping_function = curve;
     m->adjustment = pl_color_adjustment_neutral;
     m->adjustment.gamma = gamma;
     m->params.color_adjustment = gamma == 1.0f ? NULL : &m->adjustment;
+    if (m->rpu_active)
+        nac_refresh_rpu_mapper_state(m);
     return 1;
 }
 
@@ -370,6 +392,8 @@ int night_arc_set_display(struct mapper *m, float peak, float black)
     m->dst.color.hdr.max_luma=peak;
     /* libplacebo reserves literal zero for missing luminance metadata. */
     m->dst.color.hdr.min_luma=black == 0.0f ? PL_COLOR_HDR_BLACK : black;
+    if (m->rpu_active)
+        nac_refresh_rpu_mapper_state(m);
     return 1;
 }
 
@@ -392,6 +416,83 @@ int night_arc_target_display(struct mapper *m, float peak, float black, unsigned
     m->dst.color=target;
     effective[0]=inferred.hdr.max_luma;
     effective[1]=(missing & 2) ? inferred.hdr.min_luma : black;
+    if (m->rpu_active)
+        nac_refresh_rpu_mapper_state(m);
+    return 1;
+}
+
+static int nac_refresh_rpu_mapper_state(struct mapper *m)
+{
+    if (!m || !m->rpu_active || m->rpu_raw_len < 71)
+        return 0;
+    struct nac_dvm_meta meta;
+    if (nac_dvm_parse(m->rpu_raw, (u32)m->rpu_raw_len, &meta) != 0)
+        return 0;
+    struct pl_color_space src_cs = pl_color_space_hdr10, dst_cs = m->dst.color;
+    pl_color_space_infer_map(&src_cs, &dst_cs);
+    double peak = dst_cs.hdr.max_luma > 0 ? dst_cs.hdr.max_luma : 100.0;
+    double black = dst_cs.hdr.min_luma > 0 ? dst_cs.hdr.min_luma : 0.005;
+    if (!nac_dv_shot_init(&m->dv_state, &meta, m->rpu_mode, m->rpu_apply_trims,
+                          peak, black, m->user_tone_fn))
+        return 0;
+    m->dv_generation++;
+    m->dv_fn_idx = (m->dv_fn_idx + 1) & 15;
+    m->dv_fn_slots[m->dv_fn_idx] = (struct pl_tone_map_function){
+        .name = "nac_dv_rpu",
+        .description = "NIGHT ARC Dolby Vision RPU",
+        .scaling = PL_HDR_PQ,
+        .map = nac_dv_pl_tone_map_lut,
+        .priv = &m->dv_state,
+    };
+    m->color_map.tone_mapping_function = &m->dv_fn_slots[m->dv_fn_idx];
+    m->src.color = pl_color_space_hdr10;
+    m->src.color.hdr.min_luma = (float)fmax(m->dv_state.shot_min_nits, 0.0001);
+    m->src.color.hdr.max_luma = 10000.0f;
+    m->src.color.hdr.max_pq_y = 1.0f;
+    /* Monotonic max_fall (only read by pl_hdr_metadata_equal in libplacebo) +
+     * 16 rotating function slots ensure pl_tone_map_params_equal() always refreshes
+     * its 1D tone-map LUT whenever RPU shot, mode, trims, or display peak change. */
+    m->src.color.hdr.max_fall = (float)((m->dv_generation & 0x7ffffu) + 1u);
+    /* Keep avg_pq_y / scene_avg at 0 on pl_color_space so libplacebo does not
+     * apply a second dt_exposure linear-light divider on top of our already
+     * display-referred Dolby RPU tone-mapped LUT. */
+    m->src.color.hdr.avg_pq_y = 0.0f;
+    m->src.color.hdr.scene_avg = 0.0f;
+    return 1;
+}
+
+int nac_set_rpu_payload(struct mapper *m, const uint8_t *raw_rpu, size_t raw_len,
+                        int rpu_mode, int apply_trims)
+{
+    if (!m)
+        return 0;
+    if (!raw_rpu || raw_len == 0 || rpu_mode <= NAC_RPU_MODE_OFF) {
+        if (m->rpu_active) {
+            m->rpu_active = 0;
+            m->rpu_raw_len = 0;
+            m->color_map.tone_mapping_function = m->user_tone_fn ? m->user_tone_fn : &pl_tone_map_spline;
+            m->src.color.hdr = m->authored;
+        }
+        return 1;
+    }
+    if (raw_len < 71 || raw_len > NAC_DVM_MAX_PAYLOAD)
+        return 0;
+    struct nac_dvm_meta probe;
+    if (nac_dvm_parse(raw_rpu, (u32)raw_len, &probe) != 0)
+        return 0;
+    memcpy(m->rpu_raw, raw_rpu, raw_len);
+    m->rpu_raw_len = raw_len;
+    m->rpu_mode = rpu_mode;
+    m->rpu_apply_trims = apply_trims ? 1 : 0;
+    m->rpu_active = 1;
+    return nac_refresh_rpu_mapper_state(m);
+}
+
+int night_arc_set_volume_rgba32f(struct mapper *m, int enable)
+{
+    if (!m)
+        return 0;
+    m->volume_rgba32f = enable ? 1 : 0;
     return 1;
 }
 
@@ -412,17 +513,120 @@ int night_arc_prepare_atlas(struct mapper *m, unsigned input, unsigned output, i
     return night_arc_prepare_atlas_format(m,input,output,w,h,0x881A);
 }
 
+struct nac_vol_hook_ctx {
+    int calls;
+    int side;
+    int grid_n;
+    int tiles;
+    int rgba32f;
+};
+
+struct nac_rpu_in_hook_ctx {
+    int calls;
+    int out_w;
+    int out_h;
+    float rpu_off[3];
+    float ycc_to_lms_col[9];
+    float lms_to_rgb_col[9];
+    float sat_gain;
+    float chroma_weight;
+    int is_ipt;
+    struct pl_color_space out_color;
+};
+
+static struct pl_hook_res decode_rpu_input_node(void *priv, const struct pl_hook_params *p)
+{
+    struct nac_rpu_in_hook_ctx *ctx = priv;
+    ctx->calls++;
+    int ow = ctx->out_w > 0 ? ctx->out_w : 729;
+    int oh = ctx->out_h > 0 ? ctx->out_h : 729;
+    struct pl_shader_var vars[6] = {
+        { .var = pl_var_vec3("nacRpuOff"),     .data = ctx->rpu_off },
+        { .var = pl_var_mat3("nacYccToLms"),   .data = ctx->ycc_to_lms_col },
+        { .var = pl_var_mat3("nacLmsTo2020"),  .data = ctx->lms_to_rgb_col },
+        { .var = pl_var_float("nacSatGain"),   .data = &ctx->sat_gain },
+        { .var = pl_var_float("nacChromaW"),   .data = &ctx->chroma_weight },
+        { .var = pl_var_int("nacIsIpt"),       .data = &ctx->is_ipt },
+    };
+    bool ok = pl_shader_custom(p->sh, &(struct pl_custom_shader){
+        .input = PL_SHADER_SIG_COLOR,
+        .output = PL_SHADER_SIG_COLOR,
+        .output_w = ow,
+        .output_h = oh,
+        .variables = vars,
+        .num_variables = 6,
+        .body =
+            "vec3 v = color.rgb - nacRpuOff;"
+            "if (nacIsIpt != 0) {"
+            "    float chr = length(v.yz);"
+            "    v.x = clamp(v.x * (1.0 + nacChromaW * chr), 0.0, 1.0);"
+            "    v.yz *= nacSatGain;"
+            "}"
+            "vec3 lms_pq = clamp(nacYccToLms * v, 0.0, 1.0);"
+            "vec3 e = pow(lms_pq, vec3(1.0 / 78.84375));"
+            "vec3 lms_lin = pow(max(e - vec3(0.8359375), 0.0) / "
+            "                   max(vec3(18.8515625) - vec3(18.6875) * e, vec3(1e-6)), "
+            "                   vec3(1.0 / 0.1593017578125));"
+            "vec3 rgb_lin = max(nacLmsTo2020 * lms_lin, 0.0);"
+            "if (nacIsIpt == 0 && nacSatGain != 1.0) {"
+            "    float y2020 = dot(rgb_lin, vec3(0.2627, 0.6780, 0.0593));"
+            "    rgb_lin = max(vec3(y2020) + (rgb_lin - vec3(y2020)) * nacSatGain, 0.0);"
+            "}"
+            "vec3 yp = pow(rgb_lin, vec3(0.1593017578125));"
+            "color.rgb = pow((vec3(0.8359375) + vec3(18.8515625) * yp) / "
+            "                (vec3(1.0) + vec3(18.6875) * yp), vec3(78.84375));",
+    });
+    return (struct pl_hook_res){
+        .failed = !ok,
+        .output = PL_HOOK_SIG_COLOR,
+        .sh = p->sh,
+        .repr = pl_color_repr_rgb,
+        .color = ctx->out_color,
+        .components = 3,
+        .rect = p->rect,
+    };
+}
+
+static void nac_fill_rpu_in_ctx(const struct mapper *m, struct nac_rpu_in_hook_ctx *ctx)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    if (m->atlas_in) {
+        ctx->out_w = m->atlas_in->params.w;
+        ctx->out_h = m->atlas_in->params.h;
+    }
+    memcpy(ctx->rpu_off, m->dv_state.ycc_to_lms_off, sizeof(ctx->rpu_off));
+    /* Transpose C row-major 3x3 into GLSL column-major mat3 */
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            ctx->ycc_to_lms_col[c * 3 + r] = m->dv_state.ycc_to_lms_mat[r * 3 + c];
+            ctx->lms_to_rgb_col[c * 3 + r] = m->dv_state.lms_to_bt2020_mat[r * 3 + c];
+        }
+    }
+    ctx->sat_gain = m->dv_state.sat_gain;
+    ctx->chroma_weight = m->dv_state.chroma_weight;
+    ctx->is_ipt = (m->dv_state.meta.signal_color_space == 2U) ? 1 : 0;
+    ctx->out_color = m->src.color;
+}
+
 static struct pl_hook_res store_volume_node(void *priv, const struct pl_hook_params *p)
 {
-    int *calls = priv;
-    (*calls)++;
+    struct nac_vol_hook_ctx *ctx = priv;
+    ctx->calls++;
+    char hdr[160], body[256];
+    snprintf(hdr, sizeof(hdr),
+             "layout(binding=0,%s) writeonly uniform highp image3D nightArcVolume;",
+             ctx->rgba32f ? "rgba32f" : "rgba16f");
+    snprintf(body, sizeof(body),
+             "ivec2 xy = ivec2(gl_FragCoord.xy);"
+             "ivec3 node = ivec3(xy %% %d, xy.x / %d + %d * (xy.y / %d));"
+             "if (node.z < %d) imageStore(nightArcVolume, node, color);"
+             "discard;",
+             ctx->grid_n, ctx->grid_n, ctx->tiles, ctx->grid_n, ctx->grid_n);
     bool ok = pl_shader_custom(p->sh, &(struct pl_custom_shader){
         .input = PL_SHADER_SIG_COLOR, .output = PL_SHADER_SIG_COLOR,
-        .output_w = 729, .output_h = 729,
-        .header = "layout(binding=0,rgba16f) writeonly uniform highp image3D nightArcVolume;",
-        .body = "ivec2 xy = ivec2(gl_FragCoord.xy);"
-                "ivec3 node = ivec3(xy % 81, xy.x / 81 + 9 * (xy.y / 81));"
-                "imageStore(nightArcVolume, node, color); discard;",
+        .output_w = ctx->side, .output_h = ctx->side,
+        .header = hdr,
+        .body = body,
     });
     return (struct pl_hook_res){.failed=!ok, .output=PL_HOOK_SIG_COLOR, .sh=p->sh,
                                 .repr=p->repr, .color=p->color, .components=p->components,
@@ -440,6 +644,27 @@ static int render_atlas(struct mapper *m, int domain, const struct pl_render_par
     rparams.dither_params = NULL;
     src.planes[0].texture = m->atlas_in;
     dst.planes[0].texture = m->atlas_out;
+
+    struct nac_rpu_in_hook_ctx rpu_ctx;
+    struct pl_hook rpu_hook;
+    const struct pl_hook *merged_hooks[4];
+    if (m->rpu_active && m->dv_state.valid && rparams.num_hooks < 3) {
+        nac_fill_rpu_in_ctx(m, &rpu_ctx);
+        rpu_hook = (struct pl_hook){
+            .stages = PL_HOOK_RGB_INPUT,
+            .input = PL_HOOK_SIG_COLOR,
+            .hook = decode_rpu_input_node,
+            .priv = &rpu_ctx,
+            .signature = 0x4e415250u ^ (uint32_t)m->dv_state.meta.shot_hash ^ m->dv_generation,
+        };
+        int nh = 0;
+        merged_hooks[nh++] = &rpu_hook;
+        for (int i = 0; i < rparams.num_hooks; i++)
+            merged_hooks[nh++] = rparams.hooks[i];
+        rparams.hooks = merged_hooks;
+        rparams.num_hooks = nh;
+    }
+
     return pl_render_image(m->renderer, &src, &dst, &rparams) &&
            !pl_renderer_get_errors(m->renderer).errors;
 }
@@ -449,25 +674,126 @@ int night_arc_render_atlas_domain(struct mapper *m, int domain)
     return render_atlas(m, domain, &m->params);
 }
 
-/* Use the very same RGB atlas render. Only redirect the final node store. */
+/* Use the very same RGB atlas render. Only redirect the final node store.
+ * Supports 81³ (9x9 -> 729x729) and 97³ (10x10 -> 970x970) in RGBA16F or RGBA32F. */
 int night_arc_render_volume(struct mapper *m)
 {
-    if (!m->atlas_in || !m->atlas_out ||
-        m->atlas_in->params.w != 729 || m->atlas_in->params.h != 729 ||
-        m->atlas_out->params.w != 729 || m->atlas_out->params.h != 729 ||
-        m->params.num_hooks != 0)
+    if (!m->atlas_in || !m->atlas_out || m->params.num_hooks != 0)
         return 0;
-    int calls = 0;
+    int w = m->atlas_in->params.w, h = m->atlas_in->params.h;
+    if (w != h || m->atlas_out->params.w != w || m->atlas_out->params.h != h)
+        return 0;
+    struct nac_vol_hook_ctx vctx = {
+        .calls = 0,
+        .side = w,
+        .rgba32f = m->volume_rgba32f,
+    };
+    if (w == 729) {
+        vctx.grid_n = 81;
+        vctx.tiles = 9;
+    } else if (w == 970) {
+        vctx.grid_n = 97;
+        vctx.tiles = 10;
+    } else {
+        return 0;
+    }
+    uint32_t sig = 0x4e413344u ^ ((uint32_t)vctx.grid_n << 8) ^ (uint32_t)vctx.rgba32f;
     const struct pl_hook hook = {.stages=PL_HOOK_OUTPUT, .input=PL_HOOK_SIG_COLOR,
-                                 .hook=store_volume_node, .priv=&calls, .signature=0x4e413344};
+                                 .hook=store_volume_node, .priv=&vctx, .signature=sig};
     const struct pl_hook *hooks[] = {&hook};
     struct pl_render_params params = m->params;
     params.hooks = hooks;
     params.num_hooks = 1;
-    return render_atlas(m, 0, &params) && calls == 1;
+    return render_atlas(m, 0, &params) && vctx.calls == 1;
 }
 
 int night_arc_render_atlas(struct mapper *m) { return night_arc_render_atlas_domain(m, 0); }
+
+int nac_parse_rpu_summary(const uint8_t *payload, size_t payload_len,
+                          uint64_t *out_shot_hash, uint16_t out_info[8],
+                          int16_t out_trims[6])
+{
+    if (!payload || payload_len == 0)
+        return 0;
+    struct nac_dvm_meta meta;
+    if (nac_dvm_parse(payload, payload_len, &meta) != 0)
+        return 0;
+    if (out_shot_hash)
+        *out_shot_hash = meta.shot_hash;
+    if (out_info) {
+        double p_nits = nac_dv_pq_to_nits((double)meta.l1_max / 4095.0);
+        double a_nits = nac_dv_pq_to_nits((double)meta.l1_avg / 4095.0);
+        out_info[0] = meta.cm_version;
+        out_info[1] = meta.signal_color_space;
+        out_info[2] = (uint16_t)fmin(10000.0, fmax(0.0, round(p_nits)));
+        out_info[3] = (uint16_t)fmin(4000.0,  fmax(0.0, round(a_nits)));
+        if (meta.has_l5) {
+            out_info[4] = meta.l5_left;
+            out_info[5] = meta.l5_right;
+            out_info[6] = meta.l5_top;
+            out_info[7] = meta.l5_bottom;
+        } else {
+            out_info[4] = out_info[5] = out_info[6] = out_info[7] = 0;
+        }
+    }
+    if (out_trims) {
+        struct nac_dv_shot_state st;
+        if (nac_dv_shot_init(&st, &meta, NAC_RPU_MODE_DV_REF, 1, 100.0, 0.0, NULL)) {
+            out_trims[0] = (int16_t)lround(st.trim[0] * 1000.0);
+            out_trims[1] = (int16_t)lround(st.trim[1] * 1000.0);
+            out_trims[2] = (int16_t)lround(st.trim[2] * 1000.0);
+            out_trims[3] = (int16_t)lround((double)st.sat_gain * 1000.0);
+            out_trims[4] = (int16_t)lround((double)st.chroma_weight * 1000.0);
+            out_trims[5] = (int16_t)((meta.num_l2 > 0 || meta.num_l8 > 0) ? 1 : 0);
+        } else {
+            memset(out_trims, 0, 6 * sizeof(int16_t));
+        }
+    }
+    return 1;
+}
+
+int nac_extract_rpu_from_top(const uint8_t *top, size_t top_len,
+                             uint32_t stride, uint32_t width,
+                             uint32_t *out_lines,
+                             uint8_t *out_payload, size_t payload_cap,
+                             uint64_t *out_shot_hash, uint16_t out_info[8])
+{
+    if (!top || !out_payload || payload_cap < NAC_DVM_MAX_PAYLOAD || stride == 0 || width < 320)
+        return 0;
+    uint32_t want_lines = nac_dvm_meta_rows(width);
+    uint32_t avail_lines = (uint32_t)(top_len / (size_t)stride);
+    if (avail_lines == 0)
+        return 0;
+    if (avail_lines < want_lines)
+        want_lines = avail_lines;
+    if (out_lines)
+        *out_lines = want_lines;
+    struct nac_dvm_meta meta;
+    uint32_t mpos = 0;
+    int plen = nac_dvm_extract_and_parse(top, stride, width, want_lines,
+                                         &mpos, out_payload, (uint32_t)payload_cap, &meta);
+    if (plen <= 0)
+        return 0;
+    if (out_shot_hash)
+        *out_shot_hash = meta.shot_hash;
+    if (out_info) {
+        double p_nits = nac_dv_pq_to_nits((double)meta.l1_max / 4095.0);
+        double a_nits = nac_dv_pq_to_nits((double)meta.l1_avg / 4095.0);
+        out_info[0] = meta.cm_version;
+        out_info[1] = meta.signal_color_space;
+        out_info[2] = (uint16_t)fmin(10000.0, fmax(0.0, round(p_nits)));
+        out_info[3] = (uint16_t)fmin(4000.0,  fmax(0.0, round(a_nits)));
+        if (meta.has_l5) {
+            out_info[4] = meta.l5_left;
+            out_info[5] = meta.l5_right;
+            out_info[6] = meta.l5_top;
+            out_info[7] = meta.l5_bottom;
+        } else {
+            out_info[4] = out_info[5] = out_info[6] = out_info[7] = 0;
+        }
+    }
+    return plen;
+}
 
 int night_arc_bake_patch(struct mapper *m, unsigned input, unsigned output, int w, int h)
 {
@@ -588,7 +914,10 @@ int night_arc_native_peak(struct mapper *m, float result[6])
 
 void night_arc_reset(struct mapper *m) {
     pl_reset_detected_peak(m->detector_history);
-    if (m->detector) m->src.color.hdr = m->authored;
+    if (m->rpu_active)
+        nac_refresh_rpu_mapper_state(m);
+    else if (m->detector)
+        m->src.color.hdr = m->authored;
     pl_renderer_reset(m->renderer);
 }
 
@@ -1440,6 +1769,243 @@ int nac_vpp_build_direct_lut3d_blob(const char *cube_text, size_t cube_len,
     lb->flags = 1u | (((uint32_t)slot_index & 0x3u) << 2);
     lb->lut_hash = fnv;
     return (int)sizeof(*lb);
+}
+
+#define NAC_VPP_RPU_LIVE_MAGIC   0x5250554cU
+#define NAC_VPP_RPU_LIVE_VERSION 1U
+
+struct nac_vpp_rpu_live {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t flags;
+    uint32_t peak_nits;
+    uint64_t shot_hash;
+    int32_t  ipt_in_q10[9];
+    int32_t  ipt_pre_q10[3];
+    int32_t  tvled_gmut_q8[9];
+    uint16_t l1_peak_nits;
+    uint16_t l1_avg_nits;
+    uint16_t l5_bars[4];
+    uint16_t ogain_lut[NAC_VPP_OE_POINTS];
+    uint16_t oetf_lut[NAC_VPP_OE_POINTS];
+    uint16_t cgain_lut[NAC_VPP_CGAIN_POINTS];
+};
+
+/* Build a per-shot 846-byte `struct nac_vpp_rpu_live` blob for Engine 2 (T7 VPP)
+ * combining RPU IPT/YCbCr->LMS->2020 matrices, gamut reduction, L1/L3/L2/L8
+ * Dolby Reference / Hybrid / Custom tone-mapping OGAIN, and calibrated OETF. */
+int nac_vpp_build_rpu_live_blob(const uint8_t *raw_rpu, size_t raw_len,
+                                int rpu_mode, int apply_trims,
+                                const char *curve_name,
+                                double peak_nits, double black_nits,
+                                double gamma_value, int output_range,
+                                int highlight_color, int gamut_mode,
+                                const char *cube_text, size_t cube_len,
+                                int trc_code,
+                                void *out_rpu_live, size_t out_cap)
+{
+    if (!raw_rpu || raw_len < 71 || raw_len > NAC_DVM_MAX_PAYLOAD ||
+        !out_rpu_live || out_cap < sizeof(struct nac_vpp_rpu_live))
+        return 0;
+
+    struct nac_dvm_meta meta;
+    if (nac_dvm_parse(raw_rpu, (u32)raw_len, &meta) != 0)
+        return 0;
+
+    const char *cname = (curve_name && *curve_name) ? curve_name : "spline";
+    const struct pl_tone_map_function *fn = pl_find_tone_map_function(cname);
+    if (!fn)
+        fn = pl_find_tone_map_function("spline");
+
+    if (!(peak_nits >= 20.0 && peak_nits <= 10000.0))
+        peak_nits = 100.0;
+    if (!(black_nits >= 0.0 && black_nits < peak_nits))
+        black_nits = 0.005;
+    double adj_gamma = gamma_value;
+    if (adj_gamma > 1.6 && adj_gamma <= 3.2)
+        adj_gamma = adj_gamma / 2.2;
+    if (!(adj_gamma >= 0.8 && adj_gamma <= 1.2))
+        adj_gamma = 1.0;
+    if (output_range != 0 && output_range != 1)
+        output_range = 0;
+    if (highlight_color < 0 || highlight_color > 2)
+        highlight_color = 1;
+    if (gamut_mode < 0 || gamut_mode > 2)
+        gamut_mode = 0;
+    if (output_range == 1)
+        gamut_mode = 0;
+
+    struct nac_dv_shot_state st;
+    int eff_mode = (rpu_mode >= 1 && rpu_mode <= 3) ? rpu_mode : NAC_RPU_MODE_DV_REF;
+    if (!nac_dv_shot_init(&st, &meta, eff_mode, apply_trims, peak_nits, black_nits, fn))
+        return 0;
+
+    int32_t gmut_q11[9] = { 2048, 0, 0, 0, 2048, 0, 0, 0, 2048 };
+    enum pl_color_primaries dst_prim = PL_COLOR_PRIM_BT_2020;
+    if (gamut_mode == 1)
+        dst_prim = PL_COLOR_PRIM_BT_709;
+    else if (gamut_mode == 2)
+        dst_prim = PL_COLOR_PRIM_DISPLAY_P3;
+
+    if (dst_prim != PL_COLOR_PRIM_BT_2020) {
+        pl_matrix3x3 mat = pl_get_color_mapping_matrix(
+            pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020),
+            pl_raw_primaries_get(dst_prim),
+            PL_INTENT_RELATIVE_COLORIMETRIC);
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 3; c++) {
+                long v = lround((double)mat.m[r][c] * 2048.0);
+                if (v < -8192) v = -8192;
+                if (v > 8191)  v = 8191;
+                gmut_q11[r * 3 + c] = (int32_t)v;
+            }
+        }
+    }
+
+    struct nac_vpp_rpu_live *rl = (struct nac_vpp_rpu_live *)out_rpu_live;
+    memset(rl, 0, sizeof(*rl));
+    rl->magic = NAC_VPP_RPU_LIVE_MAGIC;
+    rl->version = NAC_VPP_RPU_LIVE_VERSION;
+    rl->flags = 1u
+              | (meta.cm_version >= 40 ? 2u : 0u)
+              | ((meta.has_l5 && (meta.l5_left | meta.l5_right | meta.l5_top | meta.l5_bottom)) ? 4u : 0u);
+    rl->peak_nits = (uint32_t)llround(peak_nits);
+    rl->shot_hash = meta.shot_hash;
+    rl->l1_peak_nits = (uint16_t)fmin(10000.0, fmax(1.0, round(st.shot_max_nits)));
+    rl->l1_avg_nits  = (uint16_t)fmin(4000.0,  fmax(1.0, round(st.shot_avg_nits)));
+    rl->l5_bars[0] = meta.l5_left;
+    rl->l5_bars[1] = meta.l5_right;
+    rl->l5_bars[2] = meta.l5_top;
+    rl->l5_bars[3] = meta.l5_bottom;
+
+    nac_dv_build_vpp_hw_matrices(&st, gmut_q11,
+                                 (output_range == 1 || dst_prim == PL_COLOR_PRIM_BT_2020),
+                                 rl->ipt_in_q10, rl->ipt_pre_q10, rl->tvled_gmut_q8);
+
+    double exposure_k = (peak_nits < 200.0) ? (200.0 / peak_nits) : 1.0;
+    if (exposure_k > 8.0)
+        exposure_k = 8.0;
+
+    uint64_t oe_x[NAC_VPP_OE_POINTS];
+    nac_vpp_gen_oe_x(oe_x);
+
+    /* 149-point per-shot RPU OGAIN LUT */
+    for (int k = 0; k < NAC_VPP_OE_POINTS; k++) {
+        double x_norm = (double)oe_x[k] / 4294967295.0;
+        if (k == 0)
+            x_norm = (double)oe_x[1] / 4294967295.0;
+        double in_nits = fmax(x_norm * 10000.0, 1e-6);
+        double out_nits = nac_dv_eval_nits(&st, in_nits);
+        double y_norm;
+        if (output_range == 1) {
+            y_norm = (peak_nits > 0.0) ? (out_nits / peak_nits) : 0.0;
+        } else {
+            double span = peak_nits - black_nits;
+            y_norm = (span > 1e-6) ? ((out_nits - black_nits) / span) : 0.0;
+        }
+        y_norm = fmin(1.0, fmax(0.0, y_norm));
+        double u = y_norm / exposure_k;
+        double gain = (x_norm > 1e-9) ? (64.0 * (u / x_norm)) : (64.0 / exposure_k);
+        if (gain < 1.0) gain = 1.0;
+        if (gain > 4095.0) gain = 4095.0;
+        rl->ogain_lut[k] = (uint16_t)llround(gain);
+    }
+
+    /* Optional 1D .cube shaper alignment for OETF when SDR calibration LUT is active */
+    struct pl_custom_lut *cal_lut = NULL;
+    if (cube_text && cube_len > 0 && output_range == 0)
+        cal_lut = nac_parse_cube_checked(NULL, cube_text, cube_len, NULL);
+    bool use_lut3d = (cal_lut != NULL && output_range == 0);
+    double f_gray[257];
+    if (use_lut3d) {
+        static const double luma_w[3][3] = {
+            { 0.2627, 0.6780, 0.0593 },
+            { 0.2126, 0.7152, 0.0722 },
+            { 0.2290, 0.6917, 0.0793 },
+        };
+        const double *w = luma_w[(gamut_mode >= 0 && gamut_mode <= 2) ? gamut_mode : 0];
+        double g_raw[257];
+        for (int i = 0; i <= 256; i++) {
+            double x = (double)i / 256.0;
+            double rgb[3];
+            nac_sample_pl_lut_tetra(cal_lut, x, x, x, rgb);
+            g_raw[i] = w[0] * rgb[0] + w[1] * rgb[1] + w[2] * rgb[2];
+        }
+        if ((g_raw[256] - g_raw[0]) < 0.50) {
+            for (int i = 0; i <= 256; i++)
+                f_gray[i] = (double)i / 256.0;
+        } else {
+            double base0 = g_raw[0];
+            double span0 = g_raw[256] - g_raw[0];
+            double prev_norm = 0.0;
+            f_gray[0] = 0.0;
+            for (int i = 1; i <= 256; i++) {
+                double norm = fmin(1.0, fmax(0.0, (g_raw[i] - base0) / span0));
+                double step = norm - prev_norm;
+                prev_norm = norm;
+                if (step < (0.25 / 256.0)) step = 0.25 / 256.0;
+                if (step > (4.0 / 256.0))  step = 4.0 / 256.0;
+                f_gray[i] = f_gray[i - 1] + step;
+            }
+            double top = f_gray[256];
+            for (int i = 1; i < 256; i++)
+                f_gray[i] /= top;
+            f_gray[256] = 1.0;
+        }
+    }
+    nac_free_cube_lut(&cal_lut);
+
+    int eff_trc = use_lut3d ? trc_code : 0;
+    double lw_g = pow(peak_nits, 1.0 / 2.4);
+    double lb_g = black_nits > 0.0 ? pow(black_nits, 1.0 / 2.4) : 0.0;
+    double denom = (lw_g - lb_g) > 1e-9 ? (lw_g - lb_g) : 1.0;
+    double bt1886_a = pow(denom, 2.4);
+    double bt1886_b = lb_g / denom;
+
+    for (int k = 0; k < NAC_VPP_OE_POINTS; k++) {
+        double u = (double)oe_x[k] / 4294967295.0;
+        double y = fmin(1.0, fmax(0.0, u * exposure_k));
+        double code_01;
+        if (output_range == 1) {
+            double y_adj = (adj_gamma != 1.0 && y > 0.0) ? pow(y, 1.0 / adj_gamma) : y;
+            code_01 = pl_hdr_rescale(PL_HDR_NITS, PL_HDR_PQ, (float)(y_adj * peak_nits));
+        } else {
+            double v;
+            if (eff_trc == 1) {
+                v = (y > 0.0) ? pow(y, 1.0 / 2.2) : 0.0;
+            } else if (eff_trc == 2) {
+                v = (y > 0.0) ? pow(y, 1.0 / 2.4) : 0.0;
+            } else {
+                double luma = black_nits + y * (peak_nits - black_nits);
+                v = pow(fmax(luma, black_nits) / bt1886_a, 1.0 / 2.4) - bt1886_b;
+            }
+            v = fmin(1.0, fmax(0.0, v));
+            code_01 = (adj_gamma != 1.0 && v > 0.0) ? pow(v, 1.0 / adj_gamma) : v;
+            if (use_lut3d)
+                code_01 = nac_eval_1d_linear(f_gray, fmin(1.0, fmax(0.0, code_01)));
+        }
+        long cv = lround(fmin(1.0, fmax(0.0, code_01)) * 4095.0);
+        if (cv < 0) cv = 0;
+        if (cv > 4095) cv = 4095;
+        rl->oetf_lut[k] = (uint16_t)cv;
+    }
+
+    static const double film_strengths[3] = { 0.0, 0.3, 0.7 };
+    double fstr = film_strengths[highlight_color];
+    for (int i = 0; i < NAC_VPP_CGAIN_POINTS; i++) {
+        double t = (double)i / (double)(NAC_VPP_CGAIN_POINTS - 1);
+        double cg = 1.0;
+        if (fstr > 0.0 && t > 0.50) {
+            double h = (t - 0.50) / 0.50;
+            cg = 1.0 - 0.52 * fstr * (h * h * (3.0 - 2.0 * h));
+        }
+        long cv = lround(cg * 1024.0);
+        if (cv < 256) cv = 256;
+        if (cv > 2048) cv = 2048;
+        rl->cgain_lut[i] = (uint16_t)cv;
+    }
+
+    return (int)sizeof(*rl);
 }
 #else
 struct pl_custom_lut *nac_parse_cube_checked(pl_log log, const char *cube_text,

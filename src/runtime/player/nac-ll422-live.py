@@ -41,15 +41,21 @@ def chart_signal(width=None, height=None):
     w = W if width is None else int(width)
     h = H if height is None else int(height)
     info = dict(line.split(": ", 1) for line in (RX / "info").read_text().splitlines() if ": " in line)
-    required = {"Color Space": "1-YUV422", "Interlace": "0", "Hactive": str(w), "Vactive": str(h)}
+    required = {"Interlace": "0", "Hactive": str(w), "Vactive": str(h)}
     rate = info.get("Frame Rate", "")
     dv = info.get("Dolby Vision", "")
+    cs = info.get("Color Space", "")
+    hdr = (RX / "hdmi_hdr_status").read_text().strip()
+    valid_dv_mode = (
+        (cs == "1-YUV422" and hdr == "DolbyVision-Lowlatency")
+        or (cs in ("0-RGB", "2-YUV444", "RGB", "YUV444") and hdr == "DolbyVision-Std")
+    )
     return (all(info.get(key) == value for key, value in required.items())
             and dv in ("1", "2")
+            and valid_dv_mode
             and not _hdcp_encrypted_state(info.get("HDCP14 state", "0"))
             and not _hdcp_encrypted_state(info.get("HDCP22 state", "0"))
-            and rate.isdecimal() and 2390 <= int(rate) <= 3005
-            and (RX / "hdmi_hdr_status").read_text().strip() == "DolbyVision-Lowlatency")
+            and rate.isdecimal() and 2390 <= int(rate) <= 3005)
 
 
 def tvin_api():
@@ -64,11 +70,11 @@ def tvin_api():
     return call
 
 
-def stable_format(call, fd):
+def stable_format(call, fd, width=None, height=None):
     previous, first = 0, 0
     until = time.monotonic() + 12
     while time.monotonic() < until:
-        fmt = call("format", fd) if chart_signal() else 0
+        fmt = call("format", fd) if chart_signal(width, height) else 0
         if fmt and fmt == previous and time.monotonic() - first >= .18:
             return fmt
         if fmt != previous:
@@ -94,7 +100,7 @@ def writer(epoch, prestart=None, width=None, height=None):
             raise RuntimeError("unexpected bound pool: " + state[:180])
         call("open", fd)
         stack.callback(call, "close", fd)
-        fmt = stable_format(call, fd)
+        fmt = stable_format(call, fd, w, h)
         if prestart is not None:
             stack.enter_context(prestart(ctl, fd))
             if not chart_signal(w, h) or call("format", fd) != fmt:

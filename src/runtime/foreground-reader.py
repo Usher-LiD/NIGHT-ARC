@@ -598,10 +598,21 @@ void main(){
         i,u,p=C.c_int,C.c_uint,C.c_void_p
         lib=self.lib
         self.live_volume=os.environ.get('NIGHT_ARC_LIVE_VOLUME')=='1'
-        tiles=9 if self.live_volume else int(os.environ.get('NIGHT_ARC_ATLAS_TILES','7'))
-        if tiles not in (7,8,9,10,11,12,13):
-            raise ValueError('Unsupported atlas grid')
-        n=tiles*tiles
+        self.tvled_rpu_session=os.environ.get('NAC_TVLED_RPU')=='1'
+        self.volume_rgba32f=bool(self.live_volume and os.environ.get('NAC_VOLUME_RGBA32F')=='1')
+        self.rpu_frame_active=False
+        self.rpu_scene_key=None
+        if self.live_volume and self.volume_rgba32f:
+            tiles=10
+            n=97
+        elif self.live_volume:
+            tiles=9
+            n=81
+        else:
+            tiles=int(os.environ.get('NIGHT_ARC_ATLAS_TILES','7'))
+            if tiles not in (7,8,9,10,11,12,13):
+                raise ValueError('Unsupported atlas grid')
+            n=tiles*tiles
         self.atlas_size=n
         side=n*tiles
         variant='rgb-direct' if self.live_volume else os.environ.get('NIGHT_ARC_ATLAS_TRIAL','rgb-linear')
@@ -627,17 +638,19 @@ void main(){
         self.matrix_uniforms=[]
         self.depth_uniforms=[]
         self.tetra_uniforms=[]
+        self.tvled_uniforms=[]
+        self.tvled_state=(0,0,(0,0,FRAME_W,H))
         rate_env=os.environ.get('NAC_FRAME_RATE100','2400') or '2400'
         rate100=int(rate_env) if rate_env.isdecimal() else 2400
         tetra_pref=os.environ.get('NAC_GPU_TETRA','auto').strip().lower()
-        self.tetra_auto=tetra_pref not in ('0','1','false','true','off','on')
-        if tetra_pref in ('1','true','on'):
+        self.tetra_auto=(not self.volume_rgba32f) and (tetra_pref not in ('0','1','false','true','off','on'))
+        if self.volume_rgba32f or tetra_pref in ('1','true','on'):
             self.base_use_tetra=1
         elif tetra_pref in ('0','false','off'):
             self.base_use_tetra=0
         else:
-            # 1080p/2K <=30p and 4K23.976/24/25 use FP32 Tetrahedral; 4K29.97/30 stays single-fetch GL_LINEAR.
-            self.base_use_tetra=1 if (FRAME_W<3840 or rate100<=2550) else 0
+            # 1080p/2K <=30p, 4K23.976/24/25, and TV-Led 4K30 (no detect_peak) use FP32 Tetrahedral.
+            self.base_use_tetra=1 if (FRAME_W<3840 or rate100<=2550 or self.tvled_rpu_session) else 0
         self.active_use_tetra=self.base_use_tetra
         period_ms=100000.0/max(rate100,2390)
         self.tetra_budget_ms=period_ms-1.5
@@ -647,8 +660,9 @@ void main(){
         self.tetra_fast_streak=0
         self.tetra_budget_backoff=False
         set_u1i=fun(lib,'glUniform1i',None,[i,i])
+        set_u4i=fun(lib,'glUniform4i',None,[i,i,i,i,i])
         def set_tetra_gear(flag):
-            gear=1 if flag else 0
+            gear=1 if (self.volume_rgba32f or flag) else 0
             if gear==self.active_use_tetra:
                 return
             self.active_use_tetra=gear
@@ -656,6 +670,21 @@ void main(){
                 self.program(prog_id)
                 set_u1i(loc_id,gear)
             self.restore()
+        def set_tvled_frame_state(mode_on, meta_rows=0, l5_rect=None):
+            m_val=1 if mode_on else 0
+            r_val=max(0, int(meta_rows)) if m_val else 0
+            rect=tuple(l5_rect) if l5_rect is not None else (0,0,FRAME_W,H)
+            st=(m_val,r_val,rect)
+            if st==self.tvled_state:
+                return
+            self.tvled_state=st
+            for prog_id,lm,lr,ll in self.tvled_uniforms:
+                self.program(prog_id)
+                if lm>=0: set_u1i(lm,m_val)
+                if lr>=0: set_u1i(lr,r_val)
+                if ll>=0: set_u4i(ll,*rect)
+            self.restore()
+        self.set_tvled_frame_state=set_tvled_frame_state
         def note_frame_gpu_ms(gpu_ms,panel_open=False,rebuilt=None):
             if not self.tetra_auto or self.base_use_tetra==0 or FRAME_W<3840:
                 return
@@ -710,6 +739,15 @@ void main(){
                 self.program(prog)
                 set_u1i(tetra_loc,self.active_use_tetra)
                 self.tetra_uniforms.append((prog,tetra_loc))
+            tv_m=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(prog,b'u_tvledMode')
+            tv_r=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(prog,b'u_tvledMetaRows')
+            tv_l=fun(lib,'glGetUniformLocation',i,[u,C.c_char_p])(prog,b'u_l5Rect')
+            if tv_m>=0 or tv_r>=0 or tv_l>=0:
+                self.program(prog)
+                if tv_m>=0: set_u1i(tv_m,self.tvled_state[0])
+                if tv_r>=0: set_u1i(tv_r,self.tvled_state[1])
+                if tv_l>=0: set_u4i(tv_l,*self.tvled_state[2])
+                self.tvled_uniforms.append((prog,tv_m,tv_r,tv_l))
             return prog
         identity=compile_pass(('#define LOCAL_FACE\n' if local else '') + ATLAS_NODES)
         self.program(identity)
@@ -754,9 +792,14 @@ void main(){
             self.bind(target,volume.value)
             volume_side=int(os.environ.get('NIGHT_ARC_VOLUME_SIDE',n))
             if volume_side<n: raise ValueError('Volume smaller than LUT')
-            fun(lib,'glTexStorage3D',None,[u,i,u,i,i,i])(target,1,0x881A,volume_side,volume_side,volume_side)
+            vol_fmt=0x8814 if self.volume_rgba32f else 0x881A
+            vol_filter=GL_NEAREST if self.volume_rgba32f else 0x2601
+            if self.volume_rgba32f and hasattr(self.api,'night_arc_set_volume_rgba32f'):
+                if not fun(self.api,'night_arc_set_volume_rgba32f',i,[p,i])(self.ctx,1):
+                    raise RuntimeError('Cannot enable RGBA32F volume baking')
+            fun(lib,'glTexStorage3D',None,[u,i,u,i,i,i])(target,1,vol_fmt,volume_side,volume_side,volume_side)
             for key in (GL_TEXTURE_MIN_FILTER,GL_TEXTURE_MAG_FILTER):
-                param(target,key,0x2601)
+                param(target,key,vol_filter)
             volume_header=f'#define DIRECT_PAIRS\n#define VOLUME\n#define VOLUME_SIDE {volume_side}\n'
             if self.live_volume and os.environ.get("NIGHT_ARC_OUTPUT_PROFILE") == "sdr-bt2020":
                 volume_header+='#define SOURCE_MATRIX\n'
@@ -918,9 +961,9 @@ void main(){
             copy_mode=os.environ.get('NIGHT_ARC_VOLUME_COPY','slices')
             direct_store=(copy_mode=='direct-queued' or os.environ.get('NIGHT_ARC_PROBE_DIRECT_VOLUME')=='1')
             if direct_store:
-                if (copy_mode not in ('compute','compute-queued','direct-queued') or axes!='xyz' or n!=81 or patch or
-                        not self.live_volume or volume_side!=81):
-                    raise ValueError('Direct volume probe requires the standard 81³ layout')
+                if (copy_mode not in ('compute','compute-queued','direct-queued') or axes!='xyz' or n not in (81,97) or patch or
+                        not self.live_volume or volume_side!=n):
+                    raise ValueError('Direct volume probe requires the standard 81³/97³ layout')
                 entry='night_arc_render_volume' if hasattr(self.api,'night_arc_render_volume') else 'night_arc_probe_render_volume'
                 bake=fun(self.api,entry,i,[p])
             flat_lookup=copy_mode=='flat-lookup'
@@ -961,7 +1004,7 @@ void main(){
                 if profile_copy: started=time.monotonic_ns()
                 self.stage_mark('bake_start')
                 if direct_store:
-                    bind_image(0,volume.value,0,1,0,0x88b9,0x881A)
+                    bind_image(0,volume.value,0,1,0,0x88b9,vol_fmt)
                 if not bake(self.ctx): raise RuntimeError('Fixed atlas bake failed')
                 self.stage_mark('bake_return')
                 if profile_copy:
@@ -1066,9 +1109,12 @@ void main(){
             hybrid=fun(self.api,'night_arc_hybrid',i,[p,i,i])
         def accelerated():
             if self.live_volume:
-                peak,mean=C.c_float(),C.c_float()
-                self.peak(self.ctx,C.byref(peak),C.byref(mean))
-                key=tuple(self.native_metadata) if self.native_metadata is not None else (peak.value,mean.value)
+                if getattr(self,'rpu_frame_active',False):
+                    key=self.rpu_scene_key
+                else:
+                    peak,mean=C.c_float(),C.c_float()
+                    self.peak(self.ctx,C.byref(peak),C.byref(mean))
+                    key=tuple(self.native_metadata) if self.native_metadata is not None else (peak.value,mean.value)
                 self.table_rebuilt=key!=self.scene_key
                 if self.table_rebuilt:
                     if flat_lookup:
@@ -1422,11 +1468,19 @@ out vec4 c; void main(){
         self.peak_pending=True
 
     def finish_frame_stats(self):
+        if not self.peak_pending:
+            return
         if not self.read_peak(self.ctx,self.native_metadata):
             raise RuntimeError('Could not read queued libplacebo frame statistics')
         self.peak_pending=False
 
     def analyze(self,direct=False):
+        if getattr(self,'rpu_frame_active',False):
+            if self.peak_pending:
+                self.finish_frame_stats()
+            if self.frame_policy is not None:
+                self.policy_stats()
+            return
         if self.native_metadata is not None:
             if not direct or getattr(self,'fused_input',False):
                 raise RuntimeError('Native HDR detection requires the decoded 4:2:2 pair texture')
@@ -1721,6 +1775,8 @@ void main(){
 ATLAS_SHADER = """
 #ifdef SOURCE_MATRIX
 uniform highp vec4 sourceRows[3];
+uniform int u_tvledMode;
+uniform ivec4 u_l5Rect;
 #endif
 #ifdef DIRECT_PAIRS
 """ + PAIR_READER + """
@@ -1832,16 +1888,32 @@ void main(){
         return;
     }
 #endif
-    vec3 v=readPair(xy)*1023.;
+    vec3 rawNorm=readPair(xy);
+#ifdef SOURCE_MATRIX
+#ifdef VOLUME
+    if (u_tvledMode != 0 && (xy.x < u_l5Rect.x || xy.x >= u_l5Rect.z || xy.y < u_l5Rect.y || xy.y >= u_l5Rect.w)) {
+        vec3 l5Blk = texelFetch(volumeLut, ivec3(0, (VOLUME_SIDE - 1) / 2, (VOLUME_SIDE - 1) / 2), 0).rgb;
+        result = finishOutput(vec4(l5Blk, 1.0), xy);
+        return;
+    }
+#endif
+#endif
+    vec3 v=rawNorm*1023.;
 #else
-    vec3 v=texelFetch(frame,ivec2(gl_FragCoord.xy),0).rgb*1023.0;
+    vec3 rawNorm=texelFetch(frame,ivec2(gl_FragCoord.xy),0).rgb;
+    vec3 v=rawNorm*1023.0;
 #endif
 #ifdef YUV_GRID
-    vec3 pos=clamp(v/1023.,0.,1.)*float(N-1);
+    vec3 pos=clamp(rawNorm,0.,1.)*float(N-1);
 #elif defined(SOURCE_MATRIX)
-    vec4 sampleYUV=vec4(v/1023.,1.);
-    vec3 pos=clamp(vec3(dot(sourceRows[0],sampleYUV),dot(sourceRows[1],sampleYUV),
-                        dot(sourceRows[2],sampleYUV)),0.,1.)*float(N-1);
+    vec3 pos;
+    if (u_tvledMode != 0) {
+        pos = clamp(rawNorm, 0., 1.) * float(N - 1);
+    } else {
+        vec4 sampleYUV=vec4(rawNorm,1.);
+        pos=clamp(vec3(dot(sourceRows[0],sampleYUV),dot(sourceRows[1],sampleYUV),
+                       dot(sourceRows[2],sampleYUV)),0.,1.)*float(N-1);
+    }
 #else
     float y=(v.x-64.0)/876.0, cb=(v.y-512.0)/896.0, cr=(v.z-512.0)/896.0;
     float r=y+1.4746*cr, b=y+1.8814*cb;
@@ -1974,7 +2046,7 @@ def log_notices():
 
 def queue_notices(ctl,timing,display_socket=None,source_callback=None):
     import errno
-    extended=source_callback is not None
+    extended = source_callback is not None
     if extended:
         from hdmi_source import FramePackets, legacy_avi
         packets=FramePackets()
@@ -2127,7 +2199,8 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
                         _backend.preserve_mapping_across_rehandshake()
                         if hdcp_triggered:
                             _backend.latch_hdcp_session()
-                        print(f"NAC_GPU_HANDOFF_VPP reason={'hdcp' if hdcp_triggered else 'vpp_policy'} epoch={EPOCH} count={count}", flush=True)
+                        reason = 'hdcp' if hdcp_triggered else 'vpp_policy'
+                        print(f"NAC_GPU_HANDOFF_VPP reason={reason} epoch={EPOCH} count={count}", flush=True)
                         handoff_to_vpp = True
                         break
                 acquired_start = clock()
@@ -2157,7 +2230,7 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
                         grant_start = clock()
                         grant=output[0]()
                         if manual and not request_path.is_file():
-                            if prepare:
+                            if prepare and mapping.peak_pending:
                                 mapping.finish_frame_stats()
                             # The input fence has already returned this slot.
                             # Nothing was rendered to the granted scanout FB.

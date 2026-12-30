@@ -38,8 +38,8 @@ fi
 for entry in mapper native-pass-probe ll422-chain-probe; do
     out_name="$entry.so"
     if [[ $entry == ll422-chain-probe ]]; then out_name="chain.so"; fi
-    "${cc[@]}" -std=c11 -O2 -Wall -Werror -fPIC -shared "$here/$entry.c" "$here/scene-stats.c" \
-        -I"$src/src/include" -I"$out/src/include" -L"$out/src" -lplacebo \
+    "${cc[@]}" -std=c11 -O2 -Wall -Werror -fPIC -shared "$here/$entry.c" "$here/scene-stats.c" "$here/nac_dvcurve.c" \
+        -I"$src/src/include" -I"$out/src/include" -L"$out/src" -lplacebo -lm \
         -Wl,-rpath,'$ORIGIN' -o "$out/$out_name"
 done
 echo "$out"
