@@ -38,6 +38,25 @@ import foreground
 import nac_ll422_transport
 
 
+def _resolve_uapi_dir() -> Path:
+    cands: list[Path] = []
+    if os.environ.get("NAC_UAPI"):
+        cands.append(Path(os.environ["NAC_UAPI"]))
+    cands.append(
+        REPO.parent
+        / "nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22"
+        / "build/linux-968a93c28223f72ff94e706eabb0277292bac878/common_drivers/include/uapi"
+    )
+    cands.append(REPO / "tests/stubs/uapi")
+    for p in cands:
+        try:
+            if p.is_dir() and os.access(p, os.R_OK | os.X_OK):
+                return p
+        except OSError:
+            continue
+    return REPO / "tests/stubs/uapi"
+
+
 def _load_module(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, str(path))
     mod = importlib.util.module_from_spec(spec)
@@ -401,8 +420,7 @@ int main(void) {
     return 0;
 }
 '''
-        b = Path("/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22")
-        uapi = b / "build/linux-968a93c28223f72ff94e706eabb0277292bac878/common_drivers/include/uapi"
+        uapi = _resolve_uapi_dir()
         with tempfile.TemporaryDirectory() as td:
             wp = Path(td)
             (wp / "cand").mkdir()
@@ -912,8 +930,7 @@ int main(void) {
         if shutil.which("cc") is None or not (REPO / "src/ce/appliance/candidate-03/prepare-hdr10plus.py").is_file():
             return
 
-        b = Path("/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22")
-        uapi = b / "build/linux-968a93c28223f72ff94e706eabb0277292bac878/common_drivers/include/uapi"
+        uapi = _resolve_uapi_dir()
         ce = REPO / "src/ce"
         here = ce / "appliance"
         ctrl_src = REPO / "src/controller-base"

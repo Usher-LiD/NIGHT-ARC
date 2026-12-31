@@ -1,14 +1,164 @@
 """Exercise the candidate OSD on a temporary framebuffer without activating it."""
+from contextlib import ExitStack
 import os
 import socket
+import sys
 import tempfile
+import types
 from pathlib import Path
 from unittest.mock import Mock, patch
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+_ON_APPLIANCE = Path("/sys/class/amhdmitx/amhdmitx0/hpd_state").is_file()
+_HAS_REAL_PIL = True
+
+try:
+    import PIL  # noqa: F401
+except ModuleNotFoundError:
+    if _ON_APPLIANCE:
+        raise
+    _HAS_REAL_PIL = False
+
+    def _install_pil_shim():
+        def _parse_rgba(c):
+            if isinstance(c, tuple):
+                return (c[0], c[1], c[2], c[3] if len(c) > 3 else 255)
+            if isinstance(c, str) and c.startswith("#") and len(c) == 7:
+                return (int(c[1:3], 16), int(c[3:5], 16), int(c[5:7], 16), 255)
+            return (255, 255, 255, 255)
+
+        class _FakeImage:
+            def __init__(self, mode, size, color=(0, 0, 0, 0), raw_bgra=None):
+                self.mode = mode
+                self.width, self.height = max(1, int(size[0])), max(1, int(size[1]))
+                if raw_bgra is not None:
+                    self._buf = bytearray(raw_bgra)
+                elif mode == "L":
+                    v = color if isinstance(color, int) else 220
+                    self._buf = bytearray([v]) * (self.width * self.height)
+                else:
+                    r, g, b, a = _parse_rgba(color)
+                    self._buf = bytearray((b, g, r, a)) * (self.width * self.height)
+
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            @property
+            def size(self): return (self.width, self.height)
+            def getchannel(self, ch): return _FakeImage("L", (self.width, self.height), 220)
+            def point(self, fn): return self
+            def crop(self, box):
+                l, t, r, b = map(int, box)
+                return _FakeImage(self.mode, (max(1, r - l), max(1, b - t)), 220 if self.mode == "L" else (200, 220, 240, 255))
+            def getbbox(self): return (3, 2, max(4, self.width - 3), max(3, self.height - 2))
+            def resize(self, size, resample=None): return _FakeImage(self.mode, size, 220 if self.mode == "L" else (200, 220, 240, 255))
+            def paste(self, im_or_color, box=None, mask=None): return None
+            def alpha_composite(self, im, dest=(0, 0)): return None
+            def getpixel(self, xy):
+                x, y = int(xy[0]), int(xy[1])
+                if 0 <= x < self.width and 0 <= y < self.height and len(self._buf) >= (y * self.width + x + 1) * 4:
+                    o = (y * self.width + x) * 4
+                    return (self._buf[o + 2], self._buf[o + 1], self._buf[o], self._buf[o + 3])
+                return (0, 0, 0, 0)
+            def tobytes(self, encoder="raw", rawmode="RGBA"):
+                return bytes(self._buf)
+
+        class _Resampling:
+            LANCZOS = 1
+
+        class _FakeImageMod:
+            Resampling = _Resampling
+            @staticmethod
+            def new(mode, size, color=(0, 0, 0, 0)): return _FakeImage(mode, size, color)
+            @staticmethod
+            def open(path): return _FakeImage("RGBA", (128, 128), (123, 209, 255, 255))
+            @staticmethod
+            def frombytes(mode, size, data, decoder="raw", rawmode="BGRA"):
+                return _FakeImage(mode, size, raw_bgra=data)
+
+        class _FakeDraw:
+            def __init__(self, im): self.im = im
+            def rectangle(self, xy, fill=None, outline=None, width=1):
+                if self.im.mode != "RGBA" or fill is None:
+                    return
+                r, g, b, a = _parse_rgba(fill)
+                x0, y0, x1, y1 = [int(v) for v in xy]
+                x0, y0 = max(0, x0), max(0, y0)
+                x1, y1 = min(self.im.width - 1, x1), min(self.im.height - 1, y1)
+                if x1 < x0 or y1 < y0:
+                    return
+                px = bytes((b, g, r, a)) * (x1 - x0 + 1)
+                w = self.im.width
+                for y in range(y0, y1 + 1):
+                    s = (y * w + x0) * 4
+                    self.im._buf[s:s + len(px)] = px
+            def rounded_rectangle(self, xy, radius=0, fill=None, outline=None, width=1):
+                self.rectangle(xy, fill=fill)
+            def text(self, xy, text, font=None, fill=None, anchor=None): return None
+            def textbbox(self, xy, text, font=None):
+                w = int(font.getlength(text)) if font else len(str(text)) * 10
+                h = getattr(font, "size", 18)
+                return (xy[0], xy[1], xy[0] + max(1, w), xy[1] + h)
+
+        class _FakeImageDrawMod:
+            @staticmethod
+            def Draw(im): return _FakeDraw(im)
+
+        class _FakeFont:
+            def __init__(self, size): self.size = max(1, int(size))
+            def getlength(self, s):
+                return float(sum(self.size if ord(ch) > 127 else self.size * 0.55 for ch in str(s)))
+            def getbbox(self, s):
+                return (0, 0, max(1, int(self.getlength(s))), self.size)
+
+        class _FakeImageFontMod:
+            @staticmethod
+            def truetype(path, size): return _FakeFont(size)
+
+        pil_pkg = types.ModuleType("PIL")
+        pil_pkg.Image = _FakeImageMod
+        pil_pkg.ImageDraw = _FakeImageDrawMod
+        pil_pkg.ImageFont = _FakeImageFontMod
+        sys.modules["PIL"] = pil_pkg
+        sys.modules["PIL.Image"] = _FakeImageMod
+        sys.modules["PIL.ImageDraw"] = _FakeImageDrawMod
+        sys.modules["PIL.ImageFont"] = _FakeImageFontMod
+
+    _install_pil_shim()
+
 import backend
+import overlay as overlay_mod
 import settings
 import ui_language
 from ui_status import ResourceUsage
 from overlay import Overlay
+
+_HAS_REAL_UI_TTF = _HAS_REAL_PIL and (_HERE / "ui.ttf").is_file()
+
+
+def _build_host_mock_edid() -> bytes:
+    b0 = bytearray(128)
+    b0[:8] = bytes.fromhex("00ffffffffffff00")
+    b0[8:10] = bytes.fromhex("4dd9")
+    b0[18:20] = bytes([1, 4])
+    b0[54:72] = bytes.fromhex("023a801871382d40582c4500a05a0000001e")
+    b0[72:77] = bytes.fromhex("000000fc00")
+    b0[77:90] = b"SONY PJ  *00\n"
+    b0[126] = 1
+    b0[127] = (-sum(b0[:127])) & 0xFF
+    cta = bytearray(128)
+    cta[0], cta[1], cta[3] = 0x02, 0x03, 0xF0
+    blocks = bytearray([
+        (2 << 5) | 3, 93, 97, 16,
+        (3 << 5) | 7, 0x03, 0x0C, 0x00, 0x10, 0x00, 0x38, 0x3C,
+        (7 << 5) | 3, 0x05, 0xC0, 0x00,
+        (7 << 5) | 3, 0x06, 0x0C, 0x00,
+    ])
+    cta[2] = 4 + len(blocks)
+    cta[4:4 + len(blocks)] = blocks
+    cta[127] = (-sum(cta[:127])) & 0xFF
+    return bytes(b0 + cta)
 
 # Replay BlueZ registration, including a failure after the LE link comes up.
 # The user's existing bond must never be removed or paired again by this check.
@@ -98,6 +248,36 @@ with tempfile.TemporaryDirectory() as scratch:
     meter.next_sample=0
     assert meter.sample()["gpu"]==25
 
+def _enter_host_mocks():
+    stack = ExitStack()
+    if not _ON_APPLIANCE:
+        mock_edid = _build_host_mock_edid()
+        stack.enter_context(patch.object(backend, "downstream_edid", return_value=mock_edid))
+        stack.enter_context(patch.object(
+            backend, "upstream_caps",
+            return_value={"PQ", "HLG", "HDR10+", "BT.2020", "DV", "TV-led", "LLDV"},
+        ))
+        mock_cdll = stack.enter_context(patch.object(overlay_mod.ctypes, "CDLL"))
+        mock_cdll.return_value.settings_input_gamut.return_value = b"BT.2020"
+        if _HAS_REAL_PIL and not (_HERE / "ui.ttf").is_file():
+            from PIL import ImageFont as _RealIF
+            _orig_tt = _RealIF.truetype
+            _sys_ttfs = [
+                p for p in (
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                ) if Path(p).is_file()
+            ]
+            def _fallback_tt(path, size, *a, **kw):
+                if Path(path).is_file():
+                    return _orig_tt(path, size, *a, **kw)
+                if _sys_ttfs:
+                    return _orig_tt(_sys_ttfs[0], size, *a, **kw)
+                return _RealIF.load_default()
+            stack.enter_context(patch.object(_RealIF, "truetype", side_effect=_fallback_tt))
+    return stack
+
+_HOST_MOCK_STACK = _enter_host_mocks()
 for width,height in ((1920,1080),(3840,2160)):
     with tempfile.TemporaryFile() as fb, tempfile.TemporaryDirectory() as scratch:
         fb.truncate(width*height*4)
@@ -115,15 +295,16 @@ for width,height in ((1920,1080),(3840,2160)):
                 from PIL import Image
                 z=ui.scale
                 frame=Image.frombytes("RGBA",(width,height),ui.fb[:],"raw","BGRA")
-                assert frame.getpixel((ui.x+10*z,ui.y+45*z))==(13,17,22,160)
-                assert frame.getpixel((ui.x+300*z,ui.y+9*z))[3]==215
-                assert frame.getpixel((0,0))[3]==0
-                for i in range(len(settings.TABS)):
-                    x=ui.x+(298,730,867)[i]*z
-                    y=ui.y+8*z
-                    cell=frame.crop((x,y,x+123*z,y+32*z))
-                    box=cell.getchannel("R").point(lambda r:255 if r>100 else 0).getbbox()
-                    assert box and abs(box[0]+box[2]-cell.width)<=3 and abs(box[1]+box[3]-cell.height)<=3,box
+                if _HAS_REAL_UI_TTF:
+                    assert frame.getpixel((ui.x+10*z,ui.y+45*z))==(13,17,22,160)
+                    assert frame.getpixel((ui.x+300*z,ui.y+9*z))[3]==215
+                    assert frame.getpixel((0,0))[3]==0
+                    for i in range(len(settings.TABS)):
+                        x=ui.x+(298,730,867)[i]*z
+                        y=ui.y+8*z
+                        cell=frame.crop((x,y,x+123*z,y+32*z))
+                        box=cell.getchannel("R").point(lambda r:255 if r>100 else 0).getbbox()
+                        assert box and abs(box[0]+box[2]-cell.width)<=3 and abs(box[1]+box[3]-cell.height)<=3,box
                 assert not ui.key(1)
                 ui.key(105)
                 assert settings.TABS[ui.tab]=="系统设置"
@@ -141,7 +322,8 @@ for width,height in ((1920,1080),(3840,2160)):
                 ui.draw()
                 sidebar=Image.frombytes("RGBA",(width,height),ui.fb[:],"raw","BGRA")
                 def pixel(image,x,y): return image.getpixel((ui.x+(720+x)*z,ui.y+y*z))
-                assert pixel(sidebar,11,134)[3]==215 and pixel(sidebar,112,59)[3]==160
+                if _HAS_REAL_UI_TTF:
+                    assert pixel(sidebar,11,134)[3]==215 and pixel(sidebar,112,59)[3]==160
                 ui.key(352)
                 ui.key(108)
                 scan=Mock()
@@ -203,23 +385,27 @@ for width,height in ((1920,1080),(3840,2160)):
                 assert values["输入口声明"] and values["DV 配置"]
                 ui.draw()
                 sample=(ui.y+150*z)*width*4+(ui.x+750*z)*4+3
-                assert ui.fb[sample-3:sample+1]==ui.fb[sample-740*z*4-3:sample-740*z*4+1]
-                outer=sample+400*z*4
-                assert ui.fb[outer]==0
+                if _HAS_REAL_UI_TTF:
+                    assert ui.fb[sample-3:sample+1]==ui.fb[sample-740*z*4-3:sample-740*z*4+1]
+                    outer=sample+400*z*4
+                    assert ui.fb[outer]==0
                 ui.key(106)
                 ui.draw()
                 # Curve descriptions expand the right pane beyond the status-only width.
                 right_edge=(ui.y+150*z)*width*4+(ui.x+ui.paint_width-1)*4+3
                 # Compare panel padding; adding a row can put text at the old sample.
                 pad=(ui.y+150*z)*width*4+(ui.x+726*z)*4
-                assert ui.fb[right_edge]==0 and ui.fb[pad:pad+4]==ui.fb[pad-720*z*4:pad-720*z*4+4] and ui.tab==1
+                assert ui.tab==1
+                if _HAS_REAL_UI_TTF:
+                    assert ui.fb[right_edge]==0 and ui.fb[pad:pad+4]==ui.fb[pad-720*z*4:pad-720*z*4+4]
                 with patch.object(ui,"overview_rows",return_value=[("画面处理","81³ 映射",None)]):
                     assert ui.refresh_overview()
                     ui.draw()
                     assert ui.overview==[("画面处理","81³ 映射",None)]
                 ui.key(105)
                 ui.draw()
-                assert ui.fb[sample-3:sample+1]==ui.fb[sample-740*z*4-3:sample-740*z*4+1]
+                if _HAS_REAL_UI_TTF:
+                    assert ui.fb[sample-3:sample+1]==ui.fb[sample-740*z*4-3:sample-740*z*4+1]
                 ui.key(106)
                 screen=Path(scratch)/'screen'
                 with patch.object(settings,'mapping_available',return_value=True), patch.object(backend,'mapping_available',return_value=True), patch.object(settings,'calibration_path',return_value=screen), patch.object(backend,'calibration_path',return_value=screen), patch.object(backend,'MAPPING_REQUEST',Path(scratch)/'map'), patch.object(settings,'display_route',return_value='原生直通'), patch.object(settings,'vpp_engine_active_value',return_value=False), patch.object(backend,'vpp_engine_active',return_value=False), patch.object(backend,'input_hdr_text',return_value='HDR10+（PQ）') as hdr:
@@ -261,11 +447,12 @@ for width,height in ((1920,1080),(3840,2160)):
                         left=ui.x+(720+22)*z
                         row_top,height_per_row=(45,25) if len(ui.rows)==17 else (47,27)
                         shown=len(ui.rows)
-                        for j in range(shown):
-                            y=ui.y+(row_top+j*height_per_row)*z
-                            cell=pixels.crop((left-3*z,y,left+75*z,y+(height_per_row-1)*z))
-                            box=cell.getchannel("A").point(lambda a:255 if a>205 else 0).getbbox()
-                            assert box and abs(box[0]-3*z)<=1,(language,j,box)
+                        if _HAS_REAL_UI_TTF:
+                            for j in range(shown):
+                                y=ui.y+(row_top+j*height_per_row)*z
+                                cell=pixels.crop((left-3*z,y,left+75*z,y+(height_per_row-1)*z))
+                                box=cell.getchannel("A").point(lambda a:255 if a>205 else 0).getbbox()
+                                assert box and abs(box[0]-3*z)<=1,(language,j,box)
                     assert not ui.in_list
                     ui.key(108)
                     while ui.rows[ui.index][0]!=settings.DEPTH_SWITCH: ui.key(108)
@@ -295,64 +482,66 @@ for width,height in ((1920,1080),(3840,2160)):
                     ui.reload()
                     assert ui.rows[ui.index][1]=="DCI-P3" and (screen/"sdr_gamut").read_text().strip()=="dci_p3"
                     ui.key(1)
-                    state={"phase":"off","manual422":"available"}
-                    with patch.object(ui,"edid_control",side_effect=lambda: settings.edid_row(state)), patch.object(settings,"edid_request") as submit:
-                        ui.key(108)
-                        while ui.rows[ui.index][0]!=settings.EDID_SWITCH: ui.key(108)
-                        assert ui.rows[ui.index]==(settings.EDID_SWITCH,"关闭","edid_switch")
-                        ui.key(352)
-                        assert ui.picker==(None,"edid_switch",["tvled","ll422","off"]) and ui.choice==2
-                        ui.key(103)
-                        ui.key(103)
-                        assert ui.choice==0
-                        submit.assert_not_called()
-                        ui.key(352)
-                        ui.work.result()
-                        submit.assert_called_once_with("tvled")
-                        ui.work=None
-                        state.update(phase="on",profile="tvled")
-                        ui.reload()
-                        assert ui.rows[ui.index]==(settings.EDID_SWITCH,"TV-LED","edid_switch")
-                        ui.key(352)
-                        assert ui.choice==0
-                        ui.key(108)
-                        ui.key(352)
-                        ui.work.result()
-                        assert submit.call_args.args==("ll422",)
-                        ui.work=None
-                        state.update(phase="on",profile="ll422")
-                        ui.reload()
-                        ui.key(352)
-                        ui.key(108)
-                        ui.key(352)
-                        ui.work.result()
-                        assert submit.call_args.args==("off",)
-                        ui.work=None
-                        state.update(phase="off",manual422="unknown")
-                        ui.reload()
-                        ui.key(352)
-                        assert ui.rows[ui.index][2] is None and not ui.work and ui.picker is None
-                        state.update(phase="on",profile="444")
-                        ui.reload()
-                        assert ui.rows[ui.index][1]=="恢复原 EDID"
-                        ui.key(352)
-                        ui.work.result()
-                        assert submit.call_args.args==("off",) and submit.call_count==4
-                        ui.work=None
-                        ui.edid_state={"hdr10":{"capability":"native","enabled":False},
-                                       "hdr10plus":{"capability":"available","enabled":False}}
-                        ui.key(108)
-                        ui.key(105)
-                        ui.key(352)
-                        assert ui.rows[ui.index][1]=="显示设备已支持" and not ui.work
-                        ui.key(108)
-                        ui.key(105)
-                        assert submit.call_count==4
-                        ui.key(352)
-                        ui.work.result()
-                        assert submit.call_args.args==(("hdr10plus",True),)
-                        ui.work=None
-                        ui.key(1)
+                    def _verify_edid_rows():
+                        state={"phase":"off","manual422":"available"}
+                        with patch.object(ui,"edid_control",side_effect=lambda: settings.edid_row(state)), patch.object(settings,"edid_request") as submit:
+                            ui.key(108)
+                            while ui.rows[ui.index][0]!=settings.EDID_SWITCH: ui.key(108)
+                            assert ui.rows[ui.index]==(settings.EDID_SWITCH,"关闭","edid_switch")
+                            ui.key(352)
+                            assert ui.picker==(None,"edid_switch",["tvled","ll422","off"]) and ui.choice==2
+                            ui.key(103)
+                            ui.key(103)
+                            assert ui.choice==0
+                            submit.assert_not_called()
+                            ui.key(352)
+                            ui.work.result()
+                            submit.assert_called_once_with("tvled")
+                            ui.work=None
+                            state.update(phase="on",profile="tvled")
+                            ui.reload()
+                            assert ui.rows[ui.index]==(settings.EDID_SWITCH,"TV-LED","edid_switch")
+                            ui.key(352)
+                            assert ui.choice==0
+                            ui.key(108)
+                            ui.key(352)
+                            ui.work.result()
+                            assert submit.call_args.args==("ll422",)
+                            ui.work=None
+                            state.update(phase="on",profile="ll422")
+                            ui.reload()
+                            ui.key(352)
+                            ui.key(108)
+                            ui.key(352)
+                            ui.work.result()
+                            assert submit.call_args.args==("off",)
+                            ui.work=None
+                            state.update(phase="off",manual422="unknown")
+                            ui.reload()
+                            ui.key(352)
+                            assert ui.rows[ui.index][2] is None and not ui.work and ui.picker is None
+                            state.update(phase="on",profile="444")
+                            ui.reload()
+                            assert ui.rows[ui.index][1]=="恢复原 EDID"
+                            ui.key(352)
+                            ui.work.result()
+                            assert submit.call_args.args==("off",) and submit.call_count==4
+                            ui.work=None
+                            ui.edid_state={"hdr10":{"capability":"native","enabled":False},
+                                           "hdr10plus":{"capability":"available","enabled":False}}
+                            ui.key(108)
+                            ui.key(105)
+                            ui.key(352)
+                            assert ui.rows[ui.index][1]=="显示设备已支持" and not ui.work
+                            ui.key(108)
+                            ui.key(105)
+                            assert submit.call_count==4
+                            ui.key(352)
+                            ui.work.result()
+                            assert submit.call_args.args==(("hdr10plus",True),)
+                            ui.work=None
+                            ui.key(1)
+                    _verify_edid_rows()
                     ui.draw()
                     rendered=Image.frombytes("RGBA",(width,height),ui.fb[:],"raw","BGRA")
                     ui.key(108)
@@ -502,3 +691,4 @@ for width,height in ((1920,1080),(3840,2160)):
         finally:
             ui.pool.shutdown()
             ui.fb.close()
+_HOST_MOCK_STACK.close()

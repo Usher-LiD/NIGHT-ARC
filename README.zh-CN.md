@@ -41,7 +41,7 @@ NIGHT ARC 将第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入改造为�
   - **4 倍 `libplacebo` 内部色调曲线采样密度（`lut_size = 1024`）+ `GL_RGBA32F` 实时 3D LUT 上传**，配合 `10-bit HDR10/10+` 与 `12-bit LLDV` 双路径 **`4:2:2 → 4:4:4` 共址水平色度线性插值** 及严密 4 通道 `reuse_equal` 复用判定，消除高对比红/蓝边缘锯齿与微弱渐变断层。
 - **新增「默认处理模式」（`原生直通` / `自动映射`，按末端显示设备 EDID 独立记忆）**：
   - 支持在 TV OSD 与网页控制台按每台显示设备独立设定入片默认走 `原生直通` 还是 `自动映射`（例如投影仪设为默认自动映射，电视保持默认原生直通）。
-  - 开启 `自动映射` 后，所有可映射的 `HDR10 / HDR10+ / LLDV / HLG / HDR Vivid`（含 GPU `81³` 与 VPP `50/60p`、HDCP 加密流媒体/碟机）入片第 0 帧自动进入映射并一步锁定目标色度与位深；**所有 SDR（`8/10/12-bit`、`RGB/YUV`）与杜比视界 `TV-LED` 100% 保持原生直通**；观影中途手动切回 `原生直通` 自动建立本场防打架闩锁，退回 SDR 菜单自动复位。
+  - 开启 `自动映射` 后，所有可映射的 `HDR10 / HDR10+ / LLDV / HLG / HDR Vivid`（含 GPU `81³` 与 VPP `50/60p`、HDCP 加密流媒体/碟机）入片第 0 帧自动进入映射并一步锁定目标色度与位深；**所有 SDR（`8/10/12-bit`、`RGB/YUV`）100% 保持原生直通**（注：`08.2` 时杜比视界 `TV-LED` 保持直通，自 **`Candidate-09.2-beta` 起 `TV-LED` 已全面纳入 RPU 自动映射**）；观影中途手动切回 `原生直通` 自动建立本场防打架闩锁，退回 SDR 菜单自动复位。
 - **包含 Candidate-08.1 全平台播放器与老旧显示设备兼容性加固**：修复 `25p LLDV` 流媒体黑屏循环与 `25→50Hz` 倍频回退，新增 `HDR Vivid (CUVA)` 与 `1080i` 硬件去隔行，支持 `720p/WXGA/2K/1080p/VESA/DVI` 4 级逐行兜底、同分辨率 `RGB ↔ YUV` 切换防绿屏、直通 1:1 位深跟随及按显示设备记忆 EDID 注入。详情见 [docs/CANDIDATE-08.2.md](docs/CANDIDATE-08.2.md)。
 
 ## Candidate-08 架构大更新要点
@@ -55,26 +55,26 @@ NIGHT ARC 将第三代 Amazon Fire TV Cube（gazelle）的 HDMI 输入改造为�
 - **投影开关机 / 长时待机 HPD 脉冲恢复与 OSD 防假死自愈**：在 C 控制器、`settings-display` 与 Python 交接层加入 DRM Primary Plane `alpha=65535` 与残留叠加层双层幂等自愈；下游 HPD 脉冲/断连期间优雅退出（零 `skip_initial` 锁死）；无缝跨索尼短脉冲与爱普生数小时 `HPD=0` 关机保持 `81³` / `VPP` 映射状态，退回 SDR 菜单自动防误映射。
 - **完整继承 Candidate-03 → Candidate-07 全部基础能力**：`1080p / 2K（2560×1440）/ 4K` 多分辨率末端适配、原生直通格式自适应、`音画同步（CEC+EDID）`（自动按 VPP `15 ms` / GPU `175 ms` 合成静态延迟）、高速切模与细粒度 Web 控制台锁。完整技术审计与哈希清单见 [docs/CANDIDATE-08.md](docs/CANDIDATE-08.md)。
 
-## 当前信号路由表（`Candidate-08`）
+## 当前信号路由表（`Candidate-09.2-beta` / `Candidate-08.3`）
 
 | Cube 的 HDMI IN 实际收到 | 生效引擎与可用路径（`自动` 模式） |
 |---|---|
-| SDR 菜单、SDR 电影 | 原生直通路径，按末端 EDID 自动协商匹配的 RGB / YUV 格式与位深（严格关闭映射）。 |
-| 非加密 `24–30 fps` `YUV422` HDR10 / HDR10+（`4K / 2K / 1080p`） | 原生直通，或 **GPU `81³`** 逐帧动态映射到 SDR（`BT.2020 / DCI-P3 / BT.709`，`10-bit` 或 `8-bit` 抖动）；HDR10+ 支持片源自带曲线或手选 `libplacebo` 曲线。 |
-| 非加密 `24–30 fps` LLDV 4:2:2 12-bit（`4K / 2K / 1080p`） | `dv_vdin` 原生 12-bit 直通，或 **GPU `81³`** 逐帧动态映射到 SDR（等分辨率 `12-bit` 满精度载体，或 `10-bit / 8-bit` 兼容输出）。 |
-| **HDCP 1.4 / 2.2 加密** HDR10 / HDR10+ / HLG / LLDV（`24–60 fps`） | 合规 HDCP 中继直通，或 **VPP `VD1_HDR2` 12-bit** 硬件实时动态映射（`~8–15 ms`，下游合规重加密输出）。 |
-| **`4K50/59.94/60` 高帧率**、**`HLG`**、**`RGB / YUV444 / YUV420`** HDR 或 **ALLM** | 原生直通，或 **VPP `VD1_HDR2` 12-bit** 硬件实时动态映射（`4K50/60` 与 `4K24 LLDV` 输出 `YUV 4:2:2 12-bit`，`4K24 HDR10` 输出 `YUV 4:4:4 10-bit`）。 |
-| TV-led Dolby Vision | 原生 RGB 8-bit 杜比隧道直通（保留杜比信令与 HDCP 中继，禁止开启映射）。 |
+| SDR 菜单、SDR 电影 | 原生直通路径，按末端 EDID 自动协商匹配的 RGB / YUV 格式与位深（严格关闭色调映射；在 `09.x-beta` 下导入对应色域 `.cube` 后，自动经内核 VPP `17³` 直通引擎激活 `BT.709` / `SDR2020` 物理校色）。 |
+| 非加密 `24–30 fps` `YUV422` HDR10 / HDR10+（`4K / 2K / 1080p`） | 原生直通，或 **GPU `81³`** 逐帧动态映射到 SDR（`BT.2020 / DCI-P3 / BT.709`，`10-bit` 或 `8-bit` 抖动，`09.x-beta` 单遍融合 `.cube` 3D-LUT）；HDR10+ 支持片源自带曲线或手选 `libplacebo` 曲线。 |
+| 非加密 `24–30 fps` LLDV 4:2:2 12-bit（`4K / 2K / 1080p`） | `dv_vdin` 原生 12-bit 直通，或 **GPU `81³`** 逐帧动态映射到 SDR（等分辨率 `12-bit` 满精度载体，或 `10-bit / 8-bit` 兼容输出，`09.x-beta` 单遍融合 `.cube` 3D-LUT）。 |
+| **TV-LED Dolby Vision**（标准 `RGB 8-bit` 隧道或 `10/12-bit 4:4:4` 容器） | 原生杜比隧道直通，或 **全链路内嵌 RPU 动态映射（`Candidate-09.2-beta`）**：非加密 `≤25p` 走 **GPU `97³` `FP32` 四面体 RPU 映射**（`29.97/30p` 为 `81³ RPU 映射`）；`50/60p`、HDCP 1.4/2.2 加密或强制 VPP 走切镜即时同步的 **VPP `RPUL` 12-bit 硬件 RPU 映射**（支持 `杜比基准 / 混合旗舰 / 自选曲线` 与 `L2/L8` 调色师微调）。*（`Candidate-08.3` 稳定版中保持原生直通。）* |
+| **HDCP 1.4 / 2.2 加密** HDR10 / HDR10+ / HLG / LLDV / TV-LED DV（`24–60 fps`） | 合规 HDCP 中继直通，或 **VPP `VD1_HDR2` 12-bit** 硬件实时动态映射（`~8–15 ms`，下游合规重加密输出，`09.x-beta` 支持 `149 点 + 17³` 硬件 3D-LUT 校色）。 |
+| **`4K50/59.94/60` 高帧率**、**`HLG`**、**`RGB / YUV444 / YUV420`** HDR 或 **ALLM** | 原生直通，或 **VPP `VD1_HDR2` 12-bit** 硬件实时动态映射（`4K50/60` 与 `4K24 LLDV/TV-LED` 输出 `YUV 4:2:2 12-bit`，`4K24 HDR10` 输出 `YUV 4:4:4 10-bit`）。 |
 
 ![按 HDMI 实际输入选择原生直通或动态映射路径，中英对照。](docs/routes.png)
 
 ## 推荐使用方式
 
 1. 使用已满足 USB 启动条件的第三代 Fire TV Cube（gazelle），前置条件参考 [XDA 刷机原帖](https://xdaforums.com/t/usb-emmc-bootable-os-coreelec-22-beta2-for-firetv-3nd-gen-cube-gazelle.4800618/) 与 [CoreELEC 硬件帖](https://discourse.coreelec.org/t/firetv-3rd-gen-cube-soc-t7-pop1-g-a311d2-variant/59617)。
-2. 从 [Candidate-08.3 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.3) 下载 `NIGHT-ARC-Candidate-08.3-full.zip`，核对解压后 `NAC-20261225-Candidate-08.3.img` 的 [SHA-256](checksums/NAC-20261225-Candidate-08.3.img.sha256)，用 [Rufus](https://rufus.ie/zh/) 写入备用 U 盘（写入会清空所选 U 盘，请仔细核对盘符）。
+2. 如需 **TV-LED 杜比视界内嵌 RPU 动态映射 + 三色域 `.cube` 3D-LUT 校色**，从 [Candidate-09.2-beta 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-09.2-beta) 下载 `NIGHT-ARC-Candidate-09.2-beta-full.zip`；如仅需无校色稳定基线，从 [Candidate-08.3 发行页](https://github.com/Usher-LiD/NIGHT-ARC/releases/tag/candidate-08.3) 下载 `NIGHT-ARC-Candidate-08.3-full.zip`。核对 `checksums/` 下的 SHA-256 后，用 [Rufus](https://rufus.ie/zh/) 写入备用 U 盘（写入会清空所选 U 盘，请仔细核对盘符）。
 3. 推荐接线：**播放器 → AV 功放 → Cube HDMI IN；Cube HDMI OUT → 投影或电视**。开机后在同一局域网浏览器直接访问 OSD 显示的 IPv4 地址（HTTP 默认 80 端口，无访问码）。
-4. 播放 HDR10、HDR10+、HLG 或 LLDV 影片，在「画面处理」开启「动态映射」，按实际幕面填入峰值亮度、黑位亮度并选择映射曲线与目标色域；「VPP 低延迟模式」默认保持「自动（81³ 优先）」即可自动兼顾影院精算与高帧率 / HDCP 加密片源。
-5. 初次使用建议保持手动 EDID 注入关闭；仅在前端播放器需要强制声明 LLDV / HDR10 / HDR10+ 时再按需开启。
+4. 播放 HDR10、HDR10+、HLG 或杜比视界（`TV-LED` / `LLDV`）影片，在「画面处理」开启「逐帧映射」（投影用户可将「默认处理模式」设为 `自动映射`），按实际幕面填入峰值亮度、黑位亮度并选择目标色域（有校色表时可在 `3D-LUT 校色表` 按色域槽位导入 `.cube`）；「VPP 低延迟模式」默认保持「自动（`97³ / 81³` 优先）」即可自动兼顾影院精算与高帧率 / HDCP 加密片源。
+5. 若后端为不支持杜比视界的投影仪且希望让前端播放器输出杜比视界交由 NIGHT ARC 映射，可在 `EDID 注入 DV` 中优先选择 **`TV-LED`**（`09.2-beta` 推荐，传输完整内嵌 RPU 元数据）或 **`LLDV`**（老旧分配器兼容回退），并按需开启 `HDR10 / HDR10+` 注入。
 
 ## 邀请实测与反馈
 

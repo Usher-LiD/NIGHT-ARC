@@ -237,13 +237,70 @@ def _build_test_edid(*, supports_4k: bool = True, pq: bool = False, bt2020: bool
     return b0 + b1
 
 
+def _accessible_dir(p: Path) -> bool:
+    try:
+        return p.is_dir() and os.access(p, os.R_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def _resolve_uapi_dir() -> Path:
+    cands: list[Path] = []
+    if os.environ.get("NAC_UAPI"):
+        cands.append(Path(os.environ["NAC_UAPI"]))
+    cands.append(
+        REPO_ROOT.parent
+        / "nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22"
+        / "build/linux-968a93c28223f72ff94e706eabb0277292bac878/common_drivers/include/uapi"
+    )
+    cands.append(REPO_ROOT / "tests/stubs/uapi")
+    for p in cands:
+        if _accessible_dir(p):
+            return p
+    return REPO_ROOT / "tests/stubs/uapi"
+
+
+def _resolve_dtc_bin() -> str | None:
+    if os.environ.get("NAC_DTC"):
+        return os.environ["NAC_DTC"]
+    found = shutil.which("dtc")
+    if found:
+        return found
+    for tc_cand in (
+        Path(os.environ["NIGHT_ARC_CE_TOOLCHAIN"]) if os.environ.get("NIGHT_ARC_CE_TOOLCHAIN") else None,
+        REPO_ROOT.parent / "nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain",
+    ):
+        if tc_cand is not None:
+            cand = tc_cand / "bin/dtc"
+            try:
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand)
+            except OSError:
+                pass
+    return None
+
+
 def _compile_host_vpp_libplacebo_so(out_dir: Path) -> Path:
-    pl_root = Path("/root/.gemini/antigravity/scratch/nac-recovered/night-arc-placebo")
-    pl_src = pl_root / "v7.387.0/src"
-    pl_builds = sorted(pl_root.glob("native-peak-*/build/src"))
-    if not pl_src.is_dir() or not pl_builds:
-        raise RuntimeError("Real upstream libplacebo v7.387.0 sources not found for host verification")
-    pl_bld = pl_builds[0]
+    pl_roots: list[Path] = []
+    if os.environ.get("NIGHT_ARC_PL_BUILD"):
+        pl_roots.append(Path(os.environ["NIGHT_ARC_PL_BUILD"]))
+    pl_roots.append(REPO_ROOT.parent / "nac-recovered/night-arc-placebo")
+    pl_src = None
+    pl_bld = None
+    for cand_root in pl_roots:
+        if not _accessible_dir(cand_root):
+            continue
+        s = cand_root / "v7.387.0/src"
+        try:
+            blds = [b for b in sorted(cand_root.glob("native-peak-*/build/src")) if _accessible_dir(b)]
+        except OSError:
+            blds = []
+        if _accessible_dir(s) and blds:
+            pl_src = s
+            pl_bld = blds[0]
+            break
+    if pl_src is None or pl_bld is None:
+        raise unittest.SkipTest("Upstream libplacebo v7.387.0 sources not present (set NIGHT_ARC_PL_BUILD)")
     mapper_text = (REPO_ROOT / "src/gpu/placebo/mapper.c").read_text(encoding="utf-8")
     vpp_sec = mapper_text[mapper_text.index("#ifdef PL_TONE_MAP_CONSTANTS"):]
     cfile = out_dir / "host_mapper_vpp.c"
@@ -1178,11 +1235,8 @@ class Candidate08VerificationSuite(unittest.TestCase):
         self.assertEqual(dtb_raw[:4], bytes.fromhex("d00dfeed"))
         for prop_name in (b"repeater_tx\x00", b"repeat\x00", b"rpt_only_mode\x00"):
             self.assertIn(prop_name, dtb_raw)
-        dtc_bin = shutil.which("dtc") or (
-            "/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/CoreELEC/"
-            "build.CoreELEC-Amlogic-no.aarch64-22/toolchain/bin/dtc"
-        )
-        if Path(dtc_bin).is_file():
+        dtc_bin = _resolve_dtc_bin()
+        if dtc_bin:
             dts = subprocess.run(
                 [dtc_bin, "-I", "dtb", "-O", "dts", "-q", str(dtb_path)],
                 capture_output=True, text=True, check=True,
@@ -1303,11 +1357,7 @@ class Candidate08VerificationSuite(unittest.TestCase):
         ce = REPO_ROOT / "src/ce"
         app = ce / "appliance"
         base = REPO_ROOT / "src/controller-base"
-        uapi = Path(
-            "/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/"
-            "CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/build/"
-            "linux-968a93c28223f72ff94e706eabb0277292bac878/common_drivers/include/uapi"
-        )
+        uapi = _resolve_uapi_dir()
         self.assertTrue(uapi.is_dir(), "Kernel UAPI headers required for host C controller simulation")
 
         with tempfile.TemporaryDirectory() as td_raw:
@@ -1803,11 +1853,7 @@ int main(void) {
         from nac_ll422_transport import connector_signal
 
         # 1. Host C mock DRM ioctl verification of settings-display.c primary alpha=0 -> 65535 & stale overlay clear
-        uapi = Path(
-            "/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/CoreELEC/"
-            "build.CoreELEC-Amlogic-no.aarch64-22/build/"
-            "linux-968a93c28223f72ff94e706eabb0277292bac878/common_drivers/include/uapi"
-        )
+        uapi = _resolve_uapi_dir()
         if shutil.which("cc") and uapi.is_dir():
             c_src = r'''
 #include <assert.h>
@@ -2380,11 +2426,7 @@ int main(void) {
 
         # 11. Compiled host C verification of select_controller_mode (4K25->4K50, 1080i50->1080p50, 4K24->WXGA),
         #     v13c1_profile (1080i / CUVA_HDR), and nac_vpp_blocks_film_owner (GPU fallback latch)
-        uapi = Path(
-            "/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/"
-            "CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/build/"
-            "linux-968a93c28223f72ff94e706eabb0277292bac878/common_drivers/include/uapi"
-        )
+        uapi = _resolve_uapi_dir()
         self.assertTrue(uapi.is_dir())
         with tempfile.TemporaryDirectory() as td:
             t = Path(td)

@@ -390,11 +390,22 @@ class DefaultMappingSuite(unittest.TestCase):
         ce = repo / "src/ce"
         app = ce / "appliance"
         base = repo / "src/controller-base"
-        uapi = Path(os.environ.get(
-            "NAC_UAPI",
-            "/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/build/linux-968a93c28223f72ff94e706eabb0277292bac878/common_drivers/include/uapi",
-        ))
-        if not uapi.is_dir():
+        uapi = None
+        for cand in (
+            Path(os.environ["NAC_UAPI"]) if os.environ.get("NAC_UAPI") else None,
+            repo.parent
+            / "nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22"
+            / "build/linux-968a93c28223f72ff94e706eabb0277292bac878/common_drivers/include/uapi",
+            repo / "tests/stubs/uapi",
+        ):
+            if cand is not None:
+                try:
+                    if cand.is_dir() and os.access(cand, os.R_OK | os.X_OK):
+                        uapi = cand
+                        break
+                except OSError:
+                    continue
+        if uapi is None:
             self.skipTest("Kernel UAPI headers not present")
 
         with tempfile.TemporaryDirectory() as td_s:

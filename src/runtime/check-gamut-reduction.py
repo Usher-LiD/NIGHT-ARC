@@ -181,8 +181,18 @@ class GamutReductionTests(unittest.TestCase):
                     )
 
     def test_libplacebo_display_p3_d65_and_mapper_c(self):
-        pl_root = Path("/root/.gemini/antigravity/scratch/nac-recovered/night-arc-placebo")
-        pl_work = next(iter(sorted(pl_root.glob("native-peak-*-60ce738d6a4f4550"))), None)
+        pl_root = Path(
+            os.environ.get("NIGHT_ARC_PL_BUILD")
+            or (REPO.parent / "nac-recovered/night-arc-placebo")
+        )
+        try:
+            pl_work = (
+                next(iter(sorted(pl_root.glob("native-peak-*-60ce738d6a4f4550"))), None)
+                if pl_root.is_dir() and os.access(pl_root, os.R_OK | os.X_OK)
+                else None
+            )
+        except OSError:
+            pl_work = None
         if pl_work is None or not shutil.which("cc"):
             self.skipTest("host compiler or libplacebo v7.387.0 tree unavailable")
 
@@ -480,11 +490,21 @@ void check_p3_colorspace_math(double out[12]) {
                 self.assertFalse(lib.night_arc_create(None, 1, 2, 3840, 2160, 100.0))
 
     def test_arm64_compiled_libraries(self):
-        tc = Path("/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain")
+        tc = Path(
+            os.environ.get("NIGHT_ARC_CE_TOOLCHAIN")
+            or (REPO.parent / "nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain")
+        )
         nm = tc / "bin/aarch64-libreelec-linux-gnu-nm"
-        out_dir = Path(os.environ.get("NAC_ARTIFACTS_DIR", "/root/.gemini/antigravity/scratch/nac-recovered/candidate-06-artifacts"))
+        out_dir = Path(
+            os.environ.get("NAC_ARTIFACTS_DIR")
+            or (REPO.parent / "nac-recovered/candidate-06-artifacts")
+        )
         libs = [out_dir / "mapper.so", out_dir / "player/chain.so"]
-        if not (nm.exists() and all(p.exists() for p in libs)):
+        try:
+            ready = nm.exists() and all(p.exists() for p in libs)
+        except OSError:
+            ready = False
+        if not ready:
             self.skipTest("ARM64 outputs or toolchain nm unavailable")
         nm_env = {**os.environ, "LD_LIBRARY_PATH": f"{tc}/x86_64-linux-gnu/aarch64-libreelec-linux-gnu/lib:{tc}/lib"}
         for libpath in libs:

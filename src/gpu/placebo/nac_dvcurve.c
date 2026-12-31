@@ -135,11 +135,25 @@ static double nac_cw_per_chroma(double display_pq)
 
 static double nac_l8_target_pq12(unsigned int index)
 {
+    /* Official Dolby Vision Target & Mastering Display ID database (PQ12 = round(PQ(nits)*4095)):
+     *  - 48 nits   (1785): IDs 16, 18, 21 (Cinema P3 D60 / DCI-white / D65, Gamma 2.6)
+     *  - 100 nits  (2081): ID 1           (Home BT.709, BT.1886)
+     *  - 108 nits  (2112): ID 42          (Dolby Cinema P3 D65, ST.2084)
+     *  - 300 nits  (2540): IDs 24, 25     (Home HDR P3 / BT.2020, ST.2084)
+     *  - 600 nits  (2851): IDs 27, 28     (Home HDR P3 / BT.2020, ST.2084)
+     *  - 1000 nits (3079): IDs 20, 48, 49 (Home / Mastering P3 / BT.2020, ST.2084)
+     *  - 2000 nits (3388): IDs 30, 31, 37, 38 (Home / Mastering P3 / BT.2020, ST.2084)
+     *  - 4000 nits (3696): IDs 7, 8       (Mastering P3 / BT.2020, ST.2084)
+     */
     switch (index) {
-    case 1: return 2081.0;          /* 100 nits */
-    case 27: case 28: return 2851.0;/* 600 nits */
-    case 48: case 49: return 3079.0;/* 1000 nits */
-    case 37: case 38: return 3388.0;/* 2000 nits */
+    case 16: case 18: case 21: return 1785.0;          /* 48 nits */
+    case 1: return 2081.0;                             /* 100 nits */
+    case 42: return 2112.0;                            /* 108 nits */
+    case 24: case 25: return 2540.0;                   /* 300 nits */
+    case 27: case 28: return 2851.0;                   /* 600 nits */
+    case 20: case 48: case 49: return 3079.0;          /* 1000 nits */
+    case 30: case 31: case 37: case 38: return 3388.0; /* 2000 nits */
+    case 7: case 8: return 3696.0;                     /* 4000 nits */
     default: return 0.0;
     }
 }

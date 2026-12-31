@@ -242,8 +242,20 @@ class MultiresPipelineTests(unittest.TestCase):
         ce = REPO / "src/ce"
         app = ce / "appliance"
         base = REPO / "src/controller-base"
-        uapi = Path("/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/common_drivers_rc1/include/uapi")
-        if not uapi.is_dir():
+        uapi = None
+        for cand in (
+            Path(os.environ["NAC_UAPI"]) if os.environ.get("NAC_UAPI") else None,
+            REPO.parent / "nac-recovered/cube3-v6d-build/common_drivers_rc1/include/uapi",
+            REPO / "tests/stubs/uapi",
+        ):
+            if cand is not None:
+                try:
+                    if cand.is_dir() and os.access(cand, os.R_OK | os.X_OK):
+                        uapi = cand
+                        break
+                except OSError:
+                    continue
+        if uapi is None:
             self.skipTest("CoreELEC UAPI headers not present")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -972,11 +984,21 @@ int main(void) {
             )
             subprocess.run([str(bin_path)], check=True)
 
-        artifacts_dir = Path(os.environ.get("NAC_ARTIFACTS_DIR", "/root/.gemini/antigravity/scratch/nac-recovered/candidate-08-artifacts"))
+        artifacts_dir = Path(
+            os.environ.get("NAC_ARTIFACTS_DIR")
+            or (REPO.parent / "nac-recovered/candidate-08-artifacts")
+        )
         arm64_chain = artifacts_dir / "player/chain.so"
-        tc = Path("/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain")
+        tc = Path(
+            os.environ.get("NIGHT_ARC_CE_TOOLCHAIN")
+            or (REPO.parent / "nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain")
+        )
         nm = tc / "bin/aarch64-libreelec-linux-gnu-nm"
-        if arm64_chain.is_file() and nm.exists():
+        try:
+            has_arm64 = arm64_chain.is_file() and nm.exists()
+        except OSError:
+            has_arm64 = False
+        if has_arm64:
             info = subprocess.check_output(["file", str(arm64_chain)], text=True)
             self.assertIn("ARM aarch64", info)
             nm_env = {**os.environ, "LD_LIBRARY_PATH": f"{tc}/x86_64-linux-gnu/aarch64-libreelec-linux-gnu/lib:{tc}/lib"}

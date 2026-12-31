@@ -31,6 +31,6 @@ cd "$work"
 sha256sum -c <<'SUMS'
 b0632fb006723c383d3760ad92c0f627717ab4ef63d5c9ae2969ef8f9d266f08  display.so
 ce426eed00d94faafdec7b9b973efd2fd8b26fca13b7f2d83a60edd9bcc6b419  nac-ll422-queue-tvin.so
-a389c61beaa85fec26c65fc205e6ffdf2563435d27003e70555e5ea754945e71  chain.so
+9dff5c8c7eb3330f63d74e73dcbb3f878c99f085bde527a6599a0a9fd4cb4ec7  chain.so
 SUMS
 install -m 755 display.so nac-ll422-queue-tvin.so chain.so "$dest/"

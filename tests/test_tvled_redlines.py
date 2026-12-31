@@ -448,6 +448,15 @@ class TestTvLedRedLines(unittest.TestCase):
         self.assertIn("if prepare and mapping.peak_pending:", fr)
         self.assertIn("mapping.finish_frame_stats()", fr)
 
+        # 5) Zero hardcoded root-home developer paths anywhere in tracked repository sources/tests
+        forbidden_prefix = "/" + "root" + "/"
+        for sub in ("src", "tests", "tools"):
+            for path in (REPO_ROOT / sub).rglob("*"):
+                if "__pycache__" in path.parts or not path.is_file() or path.suffix not in (".py", ".sh", ".c", ".h", ".inc"):
+                    continue
+                txt = path.read_text(encoding="utf-8", errors="ignore")
+                self.assertNotIn(forbidden_prefix, txt, f"Hardcoded root-home path in {path.relative_to(REPO_ROOT)}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

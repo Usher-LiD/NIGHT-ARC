@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Deterministically enable T7 HDCP 1.4/2.2 Repeater properties in gazelle DTB."""
 import argparse
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -81,11 +83,36 @@ def build_dtb(base_dtb: Path, out_dtb: Path, dtc_bin: Path, out_patch: Path | No
             out_patch.write_text(diff.stdout, encoding="utf-8")
 
 
-def main() -> None:
-    default_dtc = Path(
-        "/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/"
-        "CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain/bin/dtc"
+def _default_dtc_path() -> Path:
+    env_dtc = os.environ.get("NAC_DTC", "").strip()
+    if env_dtc:
+        return Path(env_dtc)
+    env_tc = os.environ.get("NIGHT_ARC_CE_TOOLCHAIN", "").strip()
+    if env_tc:
+        cand = Path(env_tc) / "bin" / "dtc"
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            pass
+    sys_dtc = shutil.which("dtc")
+    if sys_dtc:
+        return Path(sys_dtc)
+    repo_root = Path(__file__).resolve().parents[2]
+    sib = (
+        repo_root.parent
+        / "nac-recovered/cube3-v6d-build/CoreELEC/build.CoreELEC-Amlogic-no.aarch64-22/toolchain/bin/dtc"
     )
+    try:
+        if sib.is_file():
+            return sib
+    except OSError:
+        pass
+    return Path("dtc")
+
+
+def main() -> None:
+    default_dtc = _default_dtc_path()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base_dtb", type=Path)
     parser.add_argument("out_dtb", type=Path)

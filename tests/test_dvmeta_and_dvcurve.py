@@ -16,6 +16,7 @@ Verifies:
 from __future__ import annotations
 
 import ctypes as C
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -25,14 +26,35 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 CE_DIR = REPO / "src" / "ce"
 PL_DIR = REPO / "src" / "gpu" / "placebo"
-PL_INC = Path(
-    "/root/.gemini/antigravity/scratch/nac-recovered/night-arc-placebo/"
-    "native-peak-275f7dea27924cdd34ab2e6c20e448b6bc4fab65-e2e5c7eef6a5f61e/source/src/include"
-)
-PL_BLD_INC = Path(
-    "/root/.gemini/antigravity/scratch/nac-recovered/night-arc-placebo/"
-    "native-peak-275f7dea27924cdd34ab2e6c20e448b6bc4fab65-e2e5c7eef6a5f61e/build/src/include"
-)
+STUB_INC = REPO / "tests" / "stubs"
+
+
+def _accessible_dir(p: Path) -> bool:
+    try:
+        return p.is_dir() and os.access(p, os.R_OK | os.X_OK)
+    except OSError:
+        return False
+
+
+def _resolve_placebo_includes() -> list[str]:
+    roots: list[Path] = []
+    env_pl = os.environ.get("NIGHT_ARC_PL_BUILD", "").strip()
+    if env_pl:
+        roots.append(Path(env_pl))
+    roots.append(REPO.parent / "nac-recovered" / "night-arc-placebo")
+    for root in roots:
+        if not _accessible_dir(root):
+            continue
+        try:
+            works = sorted(root.glob("native-peak-*"))
+        except OSError:
+            works = []
+        for w in reversed(works):
+            src_inc = w / "source" / "src" / "include"
+            bld_inc = w / "build" / "src" / "include"
+            if _accessible_dir(src_inc) and _accessible_dir(bld_inc):
+                return ["-I", str(src_inc), "-I", str(bld_inc)]
+    return ["-I", str(STUB_INC)]
 
 
 def mpeg2_crc32(data: bytes) -> int:
@@ -51,6 +73,7 @@ def build_synthetic_payload(
     l1: tuple[int, int, int] = (12, 3317, 1067),
     l5_bars: tuple[int, int, int, int] = (0, 0, 280, 280),
     pos_trim_offset: bool = False,
+    l8_index: int = 1,
 ) -> bytes:
     hdr = bytearray(70)
     if ycbcr:
@@ -89,8 +112,8 @@ def build_synthetic_payload(
         # Level 3 + Level 8 (100-nit & 600-nit) + Level 254
         blocks.append(struct.pack(">IBHHH", 6, 3, 2048, 2048, 1800))
         blocks.append(struct.pack(">IBBHHHHHHH", 15, 8, 1, 1900, off_val, 1950, 2180, 2240, 2100, 2048)[:20])
-        # Exact 17-byte L8 block: 1B idx + 7 * 2B = 15B or 8 * 2B + 1B = 17B
-        blocks[-1] = struct.pack(">IBBHHHHHHHH", 17, 8, 1, 1900, off_val, 1950, 2180, 2240, 0, 2100, 2020)
+        # Exact 17-byte L8 block: 1B idx + 8 * 2B = 17B
+        blocks[-1] = struct.pack(">IBBHHHHHHHH", 17, 8, l8_index, 1900, off_val, 1950, 2180, 2240, 0, 2100, 2020)
         blocks.append(struct.pack(">IBBB", 2, 254, 0, 2))
 
     return bytes(hdr) + bytes([len(blocks)]) + b"".join(blocks)
@@ -259,7 +282,7 @@ class TestDvMetaAndCurve(unittest.TestCase):
                 "-shared", "-fPIC",
                 str(src), str(PL_DIR / "nac_dvcurve.c"),
                 "-I", str(PL_DIR), "-I", str(CE_DIR),
-                "-I", str(PL_INC), "-I", str(PL_BLD_INC),
+                *_resolve_placebo_includes(),
                 "-lm", "-o", str(so),
             ],
             check=True,
@@ -309,6 +332,26 @@ class TestDvMetaAndCurve(unittest.TestCase):
         self.assertEqual(self.lib.run_curve_check(payload, len(payload), 0, 3840, 2160, 1, 1, 50.0, 0.005, C.byref(out_50)), 0)
         self.assertEqual(self.lib.run_curve_check(payload, len(payload), 0, 3840, 2160, 1, 1, 100.0, 0.005, C.byref(out_100)), 0)
         self.assertAlmostEqual(out_50.trim_slope, out_100.trim_slope, places=6)
+
+    def test_cm40_l8_official_target_display_indices(self):
+        # All official Dolby Vision Target & Mastering Display IDs must activate L8 trims cleanly
+        official_ids = (1, 7, 8, 16, 18, 20, 21, 24, 25, 27, 28, 30, 31, 37, 38, 42, 48, 49)
+        for tid in official_ids:
+            payload = build_synthetic_payload(cm40=True, l8_index=tid)
+            out = TestSummary()
+            rc = self.lib.run_curve_check(payload, len(payload), 0, 3840, 2160, 1, 1, 100.0, 0.005, C.byref(out))
+            self.assertEqual(rc, 0, f"Failed L8 index {tid}")
+            self.assertEqual(out.finite_ok, 1, f"Non-finite L8 index {tid}")
+            self.assertEqual(out.monotonic_ok, 1, f"Non-monotonic L8 index {tid}")
+            # L8 slope in build_synthetic_payload is 1900 (< 2048 neutral), so active L8 trim yields trim_slope < 1.0
+            self.assertLess(out.trim_slope, 0.98, f"L8 index {tid} was unexpectedly skipped!")
+
+        # Unrecognized L8 index (e.g. 99) must safely skip L8 and fall back cleanly without NaN/non-monotonicity
+        p_unk = build_synthetic_payload(cm40=True, l8_index=99)
+        out_unk = TestSummary()
+        self.assertEqual(self.lib.run_curve_check(p_unk, len(p_unk), 0, 3840, 2160, 1, 1, 100.0, 0.005, C.byref(out_unk)), 0)
+        self.assertEqual(out_unk.finite_ok, 1)
+        self.assertEqual(out_unk.monotonic_ok, 1)
 
     def test_monotonicity_and_bounds_matrix(self):
         for cm40 in (False, True):

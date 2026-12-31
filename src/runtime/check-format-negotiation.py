@@ -461,8 +461,20 @@ class FormatNegotiationTests(unittest.TestCase):
         ce = REPO / "src/ce"
         app = ce / "appliance"
         base = REPO / "src/controller-base"
-        uapi = Path("/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/common_drivers_rc1/include/uapi")
-        if not uapi.is_dir():
+        uapi = None
+        for cand in (
+            Path(os.environ["NAC_UAPI"]) if os.environ.get("NAC_UAPI") else None,
+            REPO.parent / "nac-recovered/cube3-v6d-build/common_drivers_rc1/include/uapi",
+            REPO / "tests/stubs/uapi",
+        ):
+            if cand is not None:
+                try:
+                    if cand.is_dir() and os.access(cand, os.R_OK | os.X_OK):
+                        uapi = cand
+                        break
+                except OSError:
+                    continue
+        if uapi is None:
             self.skipTest("CoreELEC UAPI headers not present")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -700,8 +712,15 @@ int main(void) {{
 
     def test_kernel_patch_dry_run(self):
         patch_file = REPO / "src/ce/nac-meson-hdmi-format.patch"
-        common = Path("/root/.gemini/antigravity/scratch/nac-recovered/cube3-v6d-build/common_drivers_rc1")
-        if not common.is_dir():
+        common = Path(
+            os.environ.get("NAC_COMMON_DRIVERS")
+            or (REPO.parent / "nac-recovered/cube3-v6d-build/common_drivers_rc1")
+        )
+        try:
+            has_common = common.is_dir() and os.access(common, os.R_OK | os.X_OK)
+        except OSError:
+            has_common = False
+        if not has_common:
             self.skipTest("Kernel common_drivers_rc1 not present")
         res = subprocess.run(
             ["patch", "--fuzz=0", "--dry-run", "-p2", "-d", str(common)],
