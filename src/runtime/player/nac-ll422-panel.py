@@ -8,6 +8,10 @@ import sys
 
 
 if __name__=="__main__":
+    try:
+        os.sched_setaffinity(0, {0, 1, 2, 3})
+    except (AttributeError, OSError):
+        pass
     release,parent,drm,vdin,ready,width,height,pitch,offset=sys.argv[1:]
     if ctypes.CDLL(None).prctl(1,signal.SIGTERM,0,0,0) or os.getppid()!=int(parent):
         sys.exit(1)
@@ -28,7 +32,10 @@ if __name__=="__main__":
                 shadow=resources.enter_context(mmap.mmap(damage.fileno(),SIZE))
             WaitingOverlay=track_paint(WaitingOverlay,damage.fileno(),shadow)
         ui=WaitingOverlay(*map(int,(drm,width,height,pitch,offset)))
-        ui.view="menu" if ui.resume_panel() else "hidden"
+        if not ui.resume_panel():
+            ui.view="hidden"
+        elif getattr(ui,"view","status") not in ("menu","mini_hud"):
+            ui.view="menu"
         ui.draw()
         os.write(int(ready),b"1")
         os.close(int(ready))

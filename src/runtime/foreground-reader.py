@@ -2162,14 +2162,25 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
         indexes = [(x//2)*4 for x in ref['x']]
         reference = {signature(samples):n for n,samples in enumerate(ref['frames'])}
     images = {}
+    slot_ro_maps = {}
     count = 0
     handoff_to_vpp = False
     _backend = None
+    scope_sampler = None
     if PLAYBACK:
         try:
             import backend as _backend
         except ImportError:
             _backend = None
+        if output and mapping is not None:
+            try:
+                import mmap as _mmap_mod
+                from ui_status import GpuScopeSampler
+                rate_env_s = os.environ.get('NAC_FRAME_RATE100', '2400') or '2400'
+                nom_fps = (int(rate_env_s) / 100.0) if (rate_env_s.isdecimal() and int(rate_env_s) > 0) else 24.0
+                scope_sampler = GpuScopeSampler(mapping.api, FRAME_W, H, PITCH, nominal_fps=nom_fps, is_tvled=False)
+            except Exception:
+                scope_sampler = None
     try:
         # A bounded trial fits in this buffer. Flush on close, including on error,
         # so normal telemetry writes do not wait on USB between HDMI frames.
@@ -2212,6 +2223,38 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
                         img = image_create(dpy,None,EGL_LINUX_DMA_BUF_EXT,None,attrs)
                         if not img: raise RuntimeError('EGLImage import failed')
                         images[slot] = img
+                        if scope_sampler is not None:
+                            try:
+                                slot_ro_maps[slot] = _mmap_mod.mmap(fd, PITCH * H, access=_mmap_mod.ACCESS_READ)
+                            except OSError:
+                                pass
+                    if scope_sampler is not None and (count % 6) == 0 and slot in slot_ro_maps:
+                        pol = getattr(mapping, 'frame_policy', None)
+                        st_pair = getattr(mapping, 'style', None) or ('spline', '1.00')
+                        dr_pair = getattr(mapping, 'display_range', None) or (100.0, 0.005)
+                        p_pq = C.c_float(0.0)
+                        a_pq = C.c_float(0.0)
+                        if hasattr(mapping, 'peak'):
+                            try:
+                                mapping.peak(mapping.ctx, C.byref(p_pq), C.byref(a_pq))
+                            except Exception:
+                                pass
+                        is_mapped_now = (not manual or request_path.is_file())
+                        scope_sampler.maybe_capture(
+                            count, fd, slot_ro_maps[slot],
+                            grid=int(getattr(mapping, 'atlas_size', 81)),
+                            route_label='81³ 映射' if is_mapped_now else '原生直通',
+                            curve_name=str(st_pair[0]),
+                            gamma=float(st_pair[1]),
+                            dst_peak=float(dr_pair[0] or 100.0),
+                            dst_black=float(dr_pair[1] if dr_pair[1] is not None else 0.005),
+                            src_peak_pq=float(p_pq.value),
+                            src_avg_pq=float(a_pq.value),
+                            hdr10plus_active=bool(getattr(mapping, 'source_is_hdr10plus', False)),
+                            container=getattr(pol, 'wire_primaries', 'bt2020'),
+                            lut_slot=getattr(pol, 'gamut_mode', 'bt2020'),
+                            lut_active=bool(pol and pol.lut3d_spec[0]),
+                        )
                     attach(GL_TEXTURE_2D,images[slot])
                     submit = clock()
                     if PLAYBACK and mapping and getattr(mapping,"decode_source",None):
@@ -2244,8 +2287,12 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
                     mapping.map_pairs(4,0,3)
                     mapping.stage_mark('draw_return')
                     with completed_draw() as (_,map_signal,map_observed):
-                        if PLAYBACK and output and count>=4 and hasattr(mapping,'note_frame_gpu_ms'):
-                            mapping.note_frame_gpu_ms(((observed-submit)+(map_observed-map_start))/1e6)
+                        if PLAYBACK and output and count>=4:
+                            frame_gpu_ms = ((observed-submit)+(map_observed-map_start))/1e6
+                            if hasattr(mapping,'note_frame_gpu_ms'):
+                                mapping.note_frame_gpu_ms(frame_gpu_ms)
+                            if scope_sampler is not None:
+                                scope_sampler.note_gpu_ms(frame_gpu_ms)
                         map_timing = dict(map_start_ns=map_start,map_fence_ns=map_signal,
                                           map_observed_ns=map_observed)
                         if output:
@@ -2286,6 +2333,13 @@ def resident_loop(lib, dpy, draw, error, mapping=None, output=None):
         print(f"capture_peer_ended epoch={EPOCH} completed={count} error={type(exc).__name__}", flush=True)
         raise SystemExit(76) from exc
     finally:
+        if scope_sampler is not None:
+            scope_sampler.close()
+        for ro_m in slot_ro_maps.values():
+            try:
+                ro_m.close()
+            except Exception:
+                pass
         for img in images.values(): image_destroy(dpy,img)
 
 def run():

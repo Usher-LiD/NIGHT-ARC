@@ -2007,6 +2007,500 @@ int nac_vpp_build_rpu_live_blob(const uint8_t *raw_rpu, size_t raw_len,
 
     return (int)sizeof(*rl);
 }
+
+static inline uint32_t nac_t7_read_byte(const uint8_t *row_ptr, size_t row_bytes, int offset)
+{
+    if (offset < 0)
+        return 0u;
+    size_t phys = (size_t)offset ^ 7u;
+    return (phys < row_bytes) ? (uint32_t)row_ptr[phys] : 0u;
+}
+
+static inline void nac_t7_unpack_pair(const uint8_t *row_ptr, size_t row_bytes,
+                                      int pair_idx, uint32_t out4[4])
+{
+    int base = pair_idx * 6;
+    uint32_t n0 = nac_t7_read_byte(row_ptr, row_bytes, base + 2);
+    uint32_t n1 = nac_t7_read_byte(row_ptr, row_bytes, base + 5);
+    out4[0] = (nac_t7_read_byte(row_ptr, row_bytes, base + 0) << 4) | (n0 >> 4);
+    out4[1] = (nac_t7_read_byte(row_ptr, row_bytes, base + 1) << 4) | (n0 & 0xfu);
+    out4[2] = (nac_t7_read_byte(row_ptr, row_bytes, base + 3) << 4) | (n1 >> 4);
+    out4[3] = (nac_t7_read_byte(row_ptr, row_bytes, base + 4) << 4) | (n1 & 0xfu);
+}
+
+/* Unpack 10-bit 4:2:2 AMLY 40-bit pair (5 bytes/pair, WORDS_SWAP=1 -> offset^7)
+ * into ITU-R BT.2100 12-bit code scale (val10 << 2: 64->256, 512->2048, 940->3760)
+ * in the same [Cb, Y0, Cr, Y1] order as nac_t7_unpack_pair(). */
+static inline void nac_amly10_unpack_pair(const uint8_t *row_ptr, size_t row_bytes,
+                                          int pair_idx, uint32_t out4[4])
+{
+    int start = pair_idx * 5;
+    uint32_t a = nac_t7_read_byte(row_ptr, row_bytes, start + 0);
+    uint32_t b = nac_t7_read_byte(row_ptr, row_bytes, start + 1);
+    uint32_t c = nac_t7_read_byte(row_ptr, row_bytes, start + 2);
+    uint32_t d = nac_t7_read_byte(row_ptr, row_bytes, start + 3);
+    uint32_t e = nac_t7_read_byte(row_ptr, row_bytes, start + 4);
+    uint32_t y0_10 = (a << 2) | (b >> 6);
+    uint32_t cb_10 = ((b & 63u) << 4) | (c >> 4);
+    uint32_t y1_10 = ((c & 15u) << 6) | (d >> 2);
+    uint32_t cr_10 = ((d & 3u) << 8) | e;
+    out4[0] = cb_10 << 2;
+    out4[1] = y0_10 << 2;
+    out4[2] = cr_10 << 2;
+    out4[3] = y1_10 << 2;
+}
+
+static void nac_sort_u16_small(uint16_t *arr, int n)
+{
+    for (int i = 1; i < n; i++) {
+        uint16_t v = arr[i];
+        int j = i - 1;
+        while (j >= 0 && arr[j] > v) {
+            arr[j + 1] = arr[j];
+            j--;
+        }
+        arr[j + 1] = v;
+    }
+}
+
+static void nac_rgb_lin_to_cie1976_uv(const double rgb_lin[3], int gamut_code,
+                                      double *out_u, double *out_v, double *out_y)
+{
+    /* Standard D65 RGB -> CIE 1931 XYZ matrices: 0=BT.2020, 1=BT.709, 2=DCI-P3(D65) */
+    static const double m_xyz[3][9] = {
+        { 0.6369580, 0.1446169, 0.1688810,
+          0.2627002, 0.6779981, 0.0593017,
+          0.0000000, 0.0280727, 1.0609851 },
+        { 0.4123908, 0.3575843, 0.1804808,
+          0.2126390, 0.7151687, 0.0721923,
+          0.0193308, 0.1191948, 0.9505322 },
+        { 0.4865709, 0.2656677, 0.1982173,
+          0.2289746, 0.6917385, 0.0792869,
+          0.0000000, 0.0451134, 1.0439444 },
+    };
+    const double *m = m_xyz[(gamut_code >= 0 && gamut_code <= 2) ? gamut_code : 0];
+    double r = fmax(0.0, rgb_lin[0]);
+    double g = fmax(0.0, rgb_lin[1]);
+    double b = fmax(0.0, rgb_lin[2]);
+    double X = m[0] * r + m[1] * g + m[2] * b;
+    double Y = m[3] * r + m[4] * g + m[5] * b;
+    double Z = m[6] * r + m[7] * g + m[8] * b;
+    double denom = X + 15.0 * Y + 3.0 * Z;
+    *out_y = Y;
+    if (denom > 1e-9) {
+        *out_u = fmin(0.65, fmax(0.0, (4.0 * X) / denom));
+        *out_v = fmin(0.65, fmax(0.0, (9.0 * Y) / denom));
+    } else {
+        *out_u = 0.19783;
+        *out_v = 0.46833;
+    }
+}
+
+/* Analyze 16 pre-copied active T7 native rows (`rows_buf`, size = `num_rows * pitch`)
+ * on an A53 worker thread with zero OpenGL/DMA-BUF dependency.
+ * Outputs:
+ *   - out_hist128[128]     : 128-bin ST.2084 PQ MaxRGB histogram
+ *   - out_parade[3*64*3]   : [ch=0..2][col=0..63][p=0..2 (P10,P50,P95)] in 0..1000 PQ permille
+ *   - out_uv_samples[256*5]: up to 256 deduplicated CIE 1976 [u*10000, v*10000, r8, g8, b8]
+ *   - out_stats_nits[2]    : [p99_peak_nits, mean_nits]
+ * Returns number of valid CIE u'v' scatter samples written (0..256), or -1 on invalid args.
+ */
+int nac_scope_analyze_t7_rows(const uint8_t *rows_buf, size_t buf_len,
+                              int width, int num_rows, int pitch,
+                              int active_x0, int active_x1,
+                              int is_tvled,
+                              const uint8_t *raw_rpu, size_t raw_rpu_len,
+                              int rpu_mode, int apply_trims,
+                              uint32_t out_hist128[128],
+                              uint16_t out_parade[576],
+                              uint16_t out_uv_samples[1280],
+                              uint32_t out_stats_nits[2])
+{
+    int min_pitch = is_tvled ? (width * 3) : ((width >> 1) * 5);
+    if (!rows_buf || width < 128 || (width & 1) != 0 || num_rows <= 0 || num_rows > 32 ||
+        pitch < min_pitch || buf_len < (size_t)num_rows * (size_t)pitch ||
+        !out_hist128 || !out_parade || !out_uv_samples || !out_stats_nits)
+        return -1;
+    bool is_amly10 = (!is_tvled && pitch < width * 3);
+
+    memset(out_hist128, 0, 128 * sizeof(uint32_t));
+    memset(out_parade, 0, 576 * sizeof(uint16_t));
+    out_stats_nits[0] = 0;
+    out_stats_nits[1] = 0;
+
+    int x0 = (active_x0 >= 0 && active_x0 < width) ? active_x0 : 0;
+    int x1 = (active_x1 > x0 && active_x1 <= width) ? active_x1 : width;
+    if (x1 - x0 < 64) {
+        x0 = 0;
+        x1 = width;
+    }
+    int pair_lo = x0 >> 1;
+    int pair_hi = (x1 >> 1) - 1;
+    if (pair_hi <= pair_lo) {
+        pair_lo = 0;
+        pair_hi = (width >> 1) - 1;
+    }
+    int pair_span = pair_hi - pair_lo + 1;
+
+    struct nac_dv_shot_state dv_st;
+    bool have_dv_st = false;
+    if (is_tvled && raw_rpu && raw_rpu_len >= 71 && raw_rpu_len <= NAC_DVM_MAX_PAYLOAD) {
+        struct nac_dvm_meta meta;
+        if (nac_dvm_parse(raw_rpu, (u32)raw_rpu_len, &meta) == 0) {
+            int eff_m = (rpu_mode >= 1 && rpu_mode <= 3) ? rpu_mode : NAC_RPU_MODE_DV_REF;
+            have_dv_st = nac_dv_shot_init(&dv_st, &meta, eff_m, apply_trims ? 1 : 0,
+                                          100.0, 0.005, NULL) != 0;
+        }
+    }
+
+    /* Default Profile-5 IPT-PQ-C2 fallback matrices if RPU packet wasn't passed */
+    static const float def_ipt_mat[9] = {
+        1.0f,  0.0976f,  0.2052f,
+        1.0f, -0.1139f,  0.1332f,
+        1.0f,  0.0326f, -0.6769f
+    };
+    static const float def_lms2rgb_mat[9] = {
+         3.2383f, -2.3252f,  0.0869f,
+        -0.7192f,  1.8779f, -0.1587f,
+        -0.0029f, -0.0713f,  1.0742f
+    };
+
+    uint8_t uv_seen[1024];
+    memset(uv_seen, 0, sizeof(uv_seen));
+    int uv_cnt = 0;
+    double nits_sum = 0.0;
+    uint32_t total_px = 0;
+
+    for (int col = 0; col < 64; col++) {
+        int px = pair_lo + ((col * pair_span + 32) / 64);
+        if (px < pair_lo) px = pair_lo;
+        if (px > pair_hi) px = pair_hi;
+
+        uint16_t col_vals[3][64];
+        int col_n = 0;
+
+        for (int r = 0; r < num_rows; r++) {
+            const uint8_t *row_ptr = rows_buf + (size_t)r * (size_t)pitch;
+            uint32_t p4[4];
+            if (is_amly10)
+                nac_amly10_unpack_pair(row_ptr, (size_t)pitch, px, p4);
+            else
+                nac_t7_unpack_pair(row_ptr, (size_t)pitch, px, p4);
+
+            for (int sub = 0; sub < 2; sub++) {
+                uint32_t y_12  = (sub == 0) ? p4[1] : p4[3];
+                uint32_t c0_12 = p4[0];
+                uint32_t c1_12 = p4[2];
+                double rgb_lin[3], rgb_pq[3];
+
+                if (is_tvled) {
+                    const float *m_y2l = have_dv_st ? dv_st.ycc_to_lms_mat : def_ipt_mat;
+                    const float *m_l2r = have_dv_st ? dv_st.lms_to_bt2020_mat : def_lms2rgb_mat;
+                    double off0 = have_dv_st ? (double)dv_st.ycc_to_lms_off[0] : 0.0;
+                    double off1 = have_dv_st ? (double)dv_st.ycc_to_lms_off[1] : 0.5;
+                    double off2 = have_dv_st ? (double)dv_st.ycc_to_lms_off[2] : 0.5;
+                    bool is_ipt = !have_dv_st || (dv_st.meta.signal_color_space == 2U);
+                    double sat_g = have_dv_st ? (double)dv_st.sat_gain : 1.0;
+                    double chr_w = have_dv_st ? (double)dv_st.chroma_weight : 0.0;
+
+                    double vx = (double)y_12 / 4095.0 - off0;
+                    double vy = fmin(1.0, fmax(0.0, ((double)c0_12 - 2048.0) / 4096.0 + 0.5)) - off1;
+                    double vz = fmin(1.0, fmax(0.0, ((double)c1_12 - 2048.0) / 4096.0 + 0.5)) - off2;
+                    if (is_ipt) {
+                        double chr = sqrt(vy * vy + vz * vz);
+                        vx = fmin(1.0, fmax(0.0, vx * (1.0 + chr_w * chr)));
+                        vy *= sat_g;
+                        vz *= sat_g;
+                    }
+                    double lms_lin[3];
+                    for (int c = 0; c < 3; c++) {
+                        double lpq = m_y2l[c * 3 + 0] * vx + m_y2l[c * 3 + 1] * vy + m_y2l[c * 3 + 2] * vz;
+                        lpq = fmin(1.0, fmax(0.0, lpq));
+                        lms_lin[c] = nac_dv_pq_to_nits(lpq) * 0.0001;
+                    }
+                    for (int c = 0; c < 3; c++) {
+                        rgb_lin[c] = fmax(0.0, m_l2r[c * 3 + 0] * lms_lin[0] +
+                                               m_l2r[c * 3 + 1] * lms_lin[1] +
+                                               m_l2r[c * 3 + 2] * lms_lin[2]);
+                    }
+                    if (!is_ipt && sat_g != 1.0) {
+                        double y2020 = 0.2627 * rgb_lin[0] + 0.6780 * rgb_lin[1] + 0.0593 * rgb_lin[2];
+                        for (int c = 0; c < 3; c++)
+                            rgb_lin[c] = fmax(0.0, y2020 + (rgb_lin[c] - y2020) * sat_g);
+                    }
+                    for (int c = 0; c < 3; c++)
+                        rgb_pq[c] = nac_dv_nits_to_pq(fmin(10000.0, rgb_lin[c] * 10000.0));
+                } else {
+                    double yn = fmin(1.0, fmax(0.0, ((double)y_12 - 256.0) / 3504.0));
+                    double cb = ((double)c0_12 - 2048.0) / 3584.0;
+                    double cr = ((double)c1_12 - 2048.0) / 3584.0;
+                    rgb_pq[0] = fmin(1.0, fmax(0.0, yn + 1.4746 * cr));
+                    rgb_pq[1] = fmin(1.0, fmax(0.0, yn - 0.16455312684366 * cb - 0.57135312684366 * cr));
+                    rgb_pq[2] = fmin(1.0, fmax(0.0, yn + 1.8814 * cb));
+                    for (int c = 0; c < 3; c++)
+                        rgb_lin[c] = nac_dv_pq_to_nits(rgb_pq[c]) * 0.0001;
+                }
+
+                double max_pq = fmax(rgb_pq[0], fmax(rgb_pq[1], rgb_pq[2]));
+                int hbin = (int)floor(max_pq * 127.999);
+                if (hbin < 0) hbin = 0;
+                if (hbin > 127) hbin = 127;
+                out_hist128[hbin]++;
+
+                double max_lin = fmax(rgb_lin[0], fmax(rgb_lin[1], rgb_lin[2]));
+                nits_sum += fmin(10000.0, max_lin * 10000.0);
+                total_px++;
+
+                if (col_n < 64) {
+                    for (int c = 0; c < 3; c++) {
+                        int pm = (int)lround(fmin(1.0, fmax(0.0, rgb_pq[c])) * 1000.0);
+                        col_vals[c][col_n] = (uint16_t)pm;
+                    }
+                    col_n++;
+                }
+
+                if (uv_cnt < 256 && max_lin > 2e-5) {
+                    double u_val, v_val, y_val;
+                    nac_rgb_lin_to_cie1976_uv(rgb_lin, 0, &u_val, &v_val, &y_val);
+                    if (y_val > 1e-5) {
+                        int gx = (int)floor((u_val / 0.64) * 31.999);
+                        int gy = (int)floor((v_val / 0.64) * 31.999);
+                        if (gx < 0) gx = 0;
+                        if (gx > 31) gx = 31;
+                        if (gy < 0) gy = 0;
+                        if (gy > 31) gy = 31;
+                        int gidx = (gy << 5) | gx;
+                        if (!uv_seen[gidx]) {
+                            uv_seen[gidx] = 1;
+                            /* Normalize RGB for vivid displayable dot color on scope */
+                            double norm_c = 1.0 / fmax(max_lin, 1e-6);
+                            uint16_t *dst = &out_uv_samples[uv_cnt * 5];
+                            dst[0] = (uint16_t)lround(u_val * 10000.0);
+                            dst[1] = (uint16_t)lround(v_val * 10000.0);
+                            dst[2] = (uint16_t)lround(fmin(1.0, pow(fmin(1.0, rgb_lin[0] * norm_c), 0.45)) * 220.0 + 35.0);
+                            dst[3] = (uint16_t)lround(fmin(1.0, pow(fmin(1.0, rgb_lin[1] * norm_c), 0.45)) * 220.0 + 35.0);
+                            dst[4] = (uint16_t)lround(fmin(1.0, pow(fmin(1.0, rgb_lin[2] * norm_c), 0.45)) * 220.0 + 35.0);
+                            uv_cnt++;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (col_n > 0) {
+            int i_p10 = (col_n * 10) / 100;
+            int i_p50 = (col_n * 50) / 100;
+            int i_p95 = (col_n * 95) / 100;
+            if (i_p95 >= col_n) i_p95 = col_n - 1;
+            for (int c = 0; c < 3; c++) {
+                nac_sort_u16_small(col_vals[c], col_n);
+                uint16_t *pdst = &out_parade[(c * 64 + col) * 3];
+                pdst[0] = col_vals[c][i_p10];
+                pdst[1] = col_vals[c][i_p50];
+                pdst[2] = col_vals[c][i_p95];
+            }
+        }
+    }
+
+    if (total_px > 0) {
+        uint32_t thresh = (total_px * 995u) / 1000u;
+        uint32_t acc = 0;
+        int pbin = 127;
+        for (int b = 0; b < 128; b++) {
+            acc += out_hist128[b];
+            if (acc >= thresh) {
+                pbin = b;
+                break;
+            }
+        }
+        double p_pq = ((double)pbin + 0.5) / 128.0;
+        out_stats_nits[0] = (uint32_t)lround(fmin(10000.0, fmax(1.0, nac_dv_pq_to_nits(p_pq))));
+        out_stats_nits[1] = (uint32_t)lround(fmin(4000.0, fmax(1.0, nits_sum / (double)total_px)));
+    }
+    return uv_cnt;
+}
+
+/* Sample 65-point active & reference tone-mapping curves (in 0..4095 normalized
+ * output PQ or display range) + export 12-int RPU/curve telemetry summary for
+ * instant zero-roundtrip Web & OSD curve overlays. */
+int nac_scope_sample_curve_65(const uint8_t *raw_rpu, size_t raw_len,
+                              int rpu_mode, int apply_trims,
+                              const char *curve_name,
+                              double src_peak_nits, double src_avg_nits,
+                              double dst_peak_nits, double dst_black_nits,
+                              double gamma_value, int output_range,
+                              uint16_t out_active_65[65],
+                              uint16_t out_ref_65[65],
+                              int32_t out_rpu_math[12])
+{
+    if (!out_active_65 || !out_ref_65 || !out_rpu_math)
+        return 0;
+    memset(out_rpu_math, 0, 12 * sizeof(int32_t));
+
+    if (!(dst_peak_nits >= 20.0 && dst_peak_nits <= 10000.0))
+        dst_peak_nits = 100.0;
+    if (!(dst_black_nits >= 0.0 && dst_black_nits < dst_peak_nits))
+        dst_black_nits = 0.005;
+    double adj_gamma = gamma_value;
+    if (adj_gamma > 1.6 && adj_gamma <= 3.2)
+        adj_gamma = adj_gamma / 2.2;
+    if (!(adj_gamma >= 0.8 && adj_gamma <= 1.2))
+        adj_gamma = 1.0;
+
+    const char *cname = (curve_name && *curve_name) ? curve_name : "spline";
+    const struct pl_tone_map_function *fn = pl_find_tone_map_function(cname);
+    if (!fn)
+        fn = pl_find_tone_map_function("spline");
+
+    double dst_min_pq = nac_dv_nits_to_pq(fmax(dst_black_nits, 0.0001));
+    double dst_max_pq = nac_dv_nits_to_pq(dst_peak_nits);
+    double pq_span = fmax(1e-6, dst_max_pq - dst_min_pq);
+
+    struct nac_dvm_meta meta;
+    if (raw_rpu && raw_len >= 71 && raw_len <= NAC_DVM_MAX_PAYLOAD &&
+        rpu_mode >= 1 && nac_dvm_parse(raw_rpu, (u32)raw_len, &meta) == 0) {
+        struct nac_dv_shot_state st_act, st_ref;
+        int eff_m = (rpu_mode >= 1 && rpu_mode <= 3) ? rpu_mode : NAC_RPU_MODE_DV_REF;
+        if (nac_dv_shot_init(&st_act, &meta, eff_m, apply_trims ? 1 : 0,
+                             dst_peak_nits, dst_black_nits, fn) &&
+            nac_dv_shot_init(&st_ref, &meta, NAC_RPU_MODE_DV_REF, 1,
+                             dst_peak_nits, dst_black_nits, fn)) {
+            int knee_k = 64;
+            for (int k = 0; k < 65; k++) {
+                double in_pq = (double)k / 64.0;
+                double opq_act = nac_dv_eval_pq(&st_act, in_pq);
+                double opq_ref = nac_dv_eval_pq(&st_ref, in_pq);
+                if (knee_k == 64 && k > 4 && (in_pq - opq_act) > 0.015)
+                    knee_k = k;
+                double y_act, y_ref;
+                if (output_range == 1) {
+                    y_act = opq_act;
+                    y_ref = opq_ref;
+                } else {
+                    y_act = fmin(1.0, fmax(0.0, (opq_act - dst_min_pq) / pq_span));
+                    y_ref = fmin(1.0, fmax(0.0, (opq_ref - dst_min_pq) / pq_span));
+                    if (adj_gamma != 1.0) {
+                        y_act = (y_act > 0.0) ? pow(y_act, 1.0 / adj_gamma) : 0.0;
+                        y_ref = (y_ref > 0.0) ? pow(y_ref, 1.0 / adj_gamma) : 0.0;
+                    }
+                }
+                out_active_65[k] = (uint16_t)lround(fmin(1.0, fmax(0.0, y_act)) * 4095.0);
+                out_ref_65[k]    = (uint16_t)lround(fmin(1.0, fmax(0.0, y_ref)) * 4095.0);
+            }
+            double knee_nits = nac_dv_pq_to_nits((double)knee_k / 64.0);
+            out_rpu_math[0]  = 1;
+            out_rpu_math[1]  = (int32_t)meta.cm_version;
+            out_rpu_math[2]  = (int32_t)meta.eff_min;
+            out_rpu_math[3]  = (int32_t)meta.eff_avg;
+            out_rpu_math[4]  = (int32_t)meta.eff_max;
+            out_rpu_math[5]  = (int32_t)((meta.num_l2 > 0 || meta.num_l8 > 0) ? 1 : 0);
+            out_rpu_math[6]  = (int32_t)lround(st_ref.trim[0] * 10000.0);
+            out_rpu_math[7]  = (int32_t)lround(st_ref.trim[1] * 10000.0);
+            out_rpu_math[8]  = (int32_t)lround(st_ref.trim[2] * 10000.0);
+            out_rpu_math[9]  = (int32_t)lround(st_ref.dvc_x[1] * 4095.0);
+            out_rpu_math[10] = (int32_t)lround(st_ref.dvc_y[1] * 4095.0);
+            out_rpu_math[11] = (int32_t)lround(fmin(10000.0, knee_nits) * 10.0);
+            return 1;
+        }
+    }
+
+    if (!fn)
+        return 0;
+    double spk = (src_peak_nits >= dst_peak_nits && src_peak_nits <= 10000.0) ? src_peak_nits : fmax(1000.0, dst_peak_nits);
+    double sav = (src_avg_nits >= 1.0 && src_avg_nits <= spk * 0.85) ? src_avg_nits : fmin(80.0, spk * 0.5);
+    struct pl_tone_map_params tm = {
+        .function = fn,
+        .constants = { PL_TONE_MAP_CONSTANTS },
+        .input_scaling = PL_HDR_PQ,
+        .output_scaling = PL_HDR_PQ,
+        .input_min = (float)nac_dv_nits_to_pq(0.005),
+        .input_max = (float)nac_dv_nits_to_pq(spk),
+        .input_avg = (float)nac_dv_nits_to_pq(sav),
+        .output_min = (float)dst_min_pq,
+        .output_max = (float)dst_max_pq,
+    };
+    nac_pl_tone_map_infer(&tm);
+
+    int knee_k = 64;
+    for (int k = 0; k < 65; k++) {
+        double in_pq = (double)k / 64.0;
+        double opq = (in_pq >= (double)tm.input_max)
+                     ? (double)dst_max_pq
+                     : (double)nac_pl_tone_map_eval((float)in_pq, &tm);
+        opq = fmin(dst_max_pq, fmax(dst_min_pq, opq));
+        if (knee_k == 64 && k > 4 && (in_pq - opq) > 0.015)
+            knee_k = k;
+        double y_act, y_ref;
+        if (output_range == 1) {
+            y_act = opq;
+            y_ref = fmin(in_pq, dst_max_pq);
+        } else {
+            y_act = fmin(1.0, fmax(0.0, (opq - dst_min_pq) / pq_span));
+            if (adj_gamma != 1.0 && y_act > 0.0)
+                y_act = pow(y_act, 1.0 / adj_gamma);
+            y_ref = fmin(1.0, fmax(0.0, (fmin(in_pq, dst_max_pq) - dst_min_pq) / pq_span));
+        }
+        out_active_65[k] = (uint16_t)lround(fmin(1.0, fmax(0.0, y_act)) * 4095.0);
+        out_ref_65[k]    = (uint16_t)lround(fmin(1.0, fmax(0.0, y_ref)) * 4095.0);
+    }
+    out_rpu_math[2]  = (int32_t)lround(nac_dv_nits_to_pq(0.005) * 4095.0);
+    out_rpu_math[3]  = (int32_t)lround(nac_dv_nits_to_pq(sav) * 4095.0);
+    out_rpu_math[4]  = (int32_t)lround(nac_dv_nits_to_pq(spk) * 4095.0);
+    out_rpu_math[11] = (int32_t)lround(fmin(10000.0, nac_dv_pq_to_nits((double)knee_k / 64.0)) * 10.0);
+    return 1;
+}
+
+/* Compute linearized CIE 1976 (u', v') 6-vertex gamut polygon (R, Y, G, C, B, M)
+ * and 65-point neutral grayscale response for a .cube 3D-LUT file. */
+int nac_scope_cube_gamut_uv6(const char *cube_text, size_t cube_len,
+                             int container_gamut, int trc_code,
+                             uint16_t out_uv6[12],
+                             uint16_t out_gray65[65])
+{
+    if (!cube_text || cube_len == 0 || !out_uv6)
+        return 0;
+    struct pl_custom_lut *lut = nac_parse_cube_checked(NULL, cube_text, cube_len, NULL);
+    if (!lut)
+        return 0;
+
+    double eotf_gamma = (trc_code == 1) ? 2.2 : 2.4;
+    static const double verts[6][3] = {
+        { 1.0, 0.0, 0.0 }, /* Red */
+        { 1.0, 1.0, 0.0 }, /* Yellow */
+        { 0.0, 1.0, 0.0 }, /* Green */
+        { 0.0, 1.0, 1.0 }, /* Cyan */
+        { 0.0, 0.0, 1.0 }, /* Blue */
+        { 1.0, 0.0, 1.0 }, /* Magenta */
+    };
+    for (int i = 0; i < 6; i++) {
+        double code_rgb[3], lin_rgb[3], u_val, v_val, y_val;
+        nac_sample_pl_lut_tetra(lut, verts[i][0], verts[i][1], verts[i][2], code_rgb);
+        for (int c = 0; c < 3; c++)
+            lin_rgb[c] = (code_rgb[c] > 0.0) ? pow(code_rgb[c], eotf_gamma) : 0.0;
+        nac_rgb_lin_to_cie1976_uv(lin_rgb, container_gamut, &u_val, &v_val, &y_val);
+        out_uv6[i * 2 + 0] = (uint16_t)lround(u_val * 10000.0);
+        out_uv6[i * 2 + 1] = (uint16_t)lround(v_val * 10000.0);
+    }
+
+    if (out_gray65) {
+        static const double lw[3][3] = {
+            { 0.2627, 0.6780, 0.0593 },
+            { 0.2126, 0.7152, 0.0722 },
+            { 0.2290, 0.6917, 0.0793 },
+        };
+        const double *w = lw[(container_gamut >= 0 && container_gamut <= 2) ? container_gamut : 0];
+        for (int k = 0; k < 65; k++) {
+            double x = (double)k / 64.0;
+            double rgb[3];
+            nac_sample_pl_lut_tetra(lut, x, x, x, rgb);
+            double y_code = w[0] * rgb[0] + w[1] * rgb[1] + w[2] * rgb[2];
+            out_gray65[k] = (uint16_t)lround(fmin(1.0, fmax(0.0, y_code)) * 4095.0);
+        }
+    }
+
+    nac_free_cube_lut(&lut);
+    return 1;
+}
 #else
 struct pl_custom_lut *nac_parse_cube_checked(pl_log log, const char *cube_text,
                                              size_t cube_len, int *out_err)

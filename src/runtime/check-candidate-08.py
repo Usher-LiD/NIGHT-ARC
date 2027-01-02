@@ -1121,14 +1121,14 @@ class Candidate08VerificationSuite(unittest.TestCase):
                         self.assertEqual((ui.w, ui.h), (3264, 1056))
                         ui.key(106)  # Switch to "画面处理" tab
                         self.assertEqual(settings.TABS[ui.tab], "画面处理")
-                        self.assertEqual(len(ui.rows), 19)
+                        self.assertEqual(len(ui.rows), 20)
                         ui.key(108)  # Enter list at index 0
                         self.assertTrue(ui.in_list and ui.index == 0)
-                        for expected_idx in range(1, 19):
+                        for expected_idx in range(1, 20):
                             ui.key(108)
                             self.assertEqual(ui.index, expected_idx)
                             ui.draw()
-                        self.assertEqual(ui.video_scroll, 0)  # All 19 rows shown simultaneously with zero scrolling!
+                        self.assertEqual(ui.video_scroll, 0)  # All 20 rows shown simultaneously with zero scrolling!
                         from PIL import Image
                         z = ui.scale
                         for lang in ("zh-CN", "en"):
@@ -1137,13 +1137,13 @@ class Candidate08VerificationSuite(unittest.TestCase):
                             if hasattr(Image, "frombytes"):
                                 pixels = Image.frombytes("RGBA", (3840, 2160), ui.fb[:], "raw", "BGRA")
                                 left = ui.x + (720 + 22) * z
-                                for j in range(19):
-                                    y = ui.y + (43 + j * 23) * z
-                                    cell = pixels.crop((left - 3 * z, y, left + 90 * z, y + 22 * z))
+                                for j in range(20):
+                                    y = ui.y + (44 + j * 21) * z
+                                    cell = pixels.crop((left - 3 * z, y, left + 90 * z, y + 20 * z))
                                     box = cell.getchannel("A").point(lambda a: 255 if a > 205 else 0).getbbox()
                                     self.assertIsNotNone(box, f"Row {j} missing in {lang}")
                                     self.assertLessEqual(abs(box[0] - 3 * z), 1, (lang, j, box))
-                        for expected_idx in reversed(range(18)):
+                        for expected_idx in reversed(range(19)):
                             ui.key(103)
                             self.assertEqual(ui.index, expected_idx)
                         ui.draw()

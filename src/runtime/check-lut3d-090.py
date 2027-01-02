@@ -965,7 +965,7 @@ class Candidate083Lut3DSuite(unittest.TestCase):
                  patch.object(backend, "_load_vpp_calibrated_blob_builder", return_value=self.map_lib.nac_vpp_build_calibrated_blobs), \
                  patch.object(backend, "_load_vpp_blob_builder", return_value=self.map_lib.nac_vpp_build_blob), \
                  patch.dict(os.environ, {"NAC_LUT_SEARCH_DIRS": str(nac_lut_dir)}, clear=False):
-                for vpp_on, exp_rows in ((False, 16), (True, 19)):
+                for vpp_on, exp_rows in ((False, 17), (True, 20)):
                     for loc in ("zh-CN", "en"):
                         with patch.object(settings, "mapping_available", return_value=True), \
                              patch.object(settings, "vpp_engine_active_value", return_value=vpp_on), \

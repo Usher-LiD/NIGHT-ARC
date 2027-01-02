@@ -10,6 +10,7 @@ const MAPPED_ROUTES=new Set(['81³ 映射','97³ RPU 映射','81³ RPU 映射','
 let tab='status', section='网络';
 let state=null, system=null, pending=null, busy=false, refreshId=0, systemAt=0;
 let selectedLutSlot=null, userPickedLutSlot=false;
+let scopeSnap=null, frozenHist=null;
 async function api(path,body){
   const options={headers:{},cache:'no-store'};
   if(body){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body)}
@@ -35,7 +36,7 @@ function applyLanguage(next){
   for(const [node,source] of aria)node.setAttribute('aria-label',tr(source));
   for(const b of el('sysnav').children)b.textContent=tr(b.dataset.section);
   label('title',titles[tab]);
-  if(changed){message('');systemAt=0}
+  if(changed){message('');systemAt=0;if(scopeSnap)renderScopes()}
   return changed;
 }
 function message(s){el('notice').textContent=tr(s)}
@@ -77,7 +78,7 @@ async function action(name,value,extra={}){
 }
 function navigate(name){tab=name;message('');for(const k in titles)el(k).hidden=k!==tab;
   document.querySelectorAll('nav button').forEach(b=>{if(b.dataset.tab===tab)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
-  label('title',titles[tab]);if(state)draw();refresh();
+  label('title',titles[tab]);if(state)draw();if(scopeSnap)renderScopes();refresh();
 }
 document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>navigate(b.dataset.tab));
 for(const name of ['网络','连接','蓝牙','服务','语言','重启']){
@@ -229,6 +230,14 @@ function draw(){
     if(vppModeControl.dataset.stamp!==stamp){vppModeControl.replaceChildren(...items.map(([v,n])=>new Option(tr(n),v)));vppModeControl.dataset.stamp=stamp}
   }
   if(document.activeElement!==vppModeControl)vppModeControl.value=vppMode;
+  const osdScopeCtrl=el('osd_scope_mode'),osdScopeChoices=s.options?.osd_scope_mode;
+  if(osdScopeCtrl){
+    if(osdScopeChoices){
+      const items=Object.entries(osdScopeChoices),stamp=locale+JSON.stringify(items);
+      if(osdScopeCtrl.dataset.stamp!==stamp){osdScopeCtrl.replaceChildren(...items.map(([v,n])=>new Option(tr(n),v)));osdScopeCtrl.dataset.stamp=stamp}
+    }
+    if(document.activeElement!==osdScopeCtrl)osdScopeCtrl.value=s.osd_scope_mode||'off';
+  }
   el('vppModeHint').textContent=tr(VPP_MODE_HINTS[vppMode]||'');
   el('lldvDepthRow').hidden=vppActive;
   el('vppPanel').hidden=!vppActive;
@@ -400,6 +409,60 @@ function draw(){
     :selected==='source'
     ?tr('没有有效的 HDR10+ 片源曲线时使用')+' '+s.options.curve[s.values.ordinary_curve]
     :tr(curves[name]?.[1]||'曲线和 Gamma 由支持它们的映射引擎提供。');
+  if(scopeSnap)renderScopes();
+}
+
+function currentPreviewUiParams(){
+  if(!state)return null;
+  const sig=state.signal||{}, route=state.route||'';
+  const inFmtStr=String(sig['输入格式']||'');
+  const isTvled=inFmtStr.includes('TV-LED')||route==='97³ RPU 映射'||route==='81³ RPU 映射'||route==='VPP RPU 映射';
+  const vppActive=state.vpp_active===true;
+  const rawCurve=el('curve')?.value;
+  return {
+    isTvled,
+    rpuMode:el('dv_rpu_mode')?.value||state.values?.dv_rpu_mode||'dv_ref',
+    trimsOn:(el('dv_trims')?.value||state.values?.dv_trims||'on')!=='off',
+    curve:(rawCurve&&rawCurve!=='dv_ref_locked')?rawCurve:(state.values?.[state.curveKey]||state.values?.ordinary_curve||'spline'),
+    gamma:el('gamma')?.value||state.values?.gamma||'1.00',
+    peak:el('peak')?.value||state.values?.peak||'100',
+    black:el('black')?.value!==''?el('black')?.value:(state.values?.black??'0.005'),
+    hdr10Peak:vppActive&&((el('vpp_output_range')?.value||state.effective_vpp_output_range)==='hdr10_peak')
+  };
+}
+
+function renderScopes(){
+  if(typeof NacScopes==='undefined')return;
+  const snap=scopeSnap||{valid:false,route:state?.route||'等待信号',engine:state?.engine||'passthrough',domain:'pq',hist_128:[],parade_64:{avail:false},cie_uv:{avail:false},curve:{}};
+  const cv=snap.curve||{};
+  if(tab==='status'){
+    const rtText=tr(snap.route||'等待信号');
+    el('scopeHistMeta').textContent=snap.valid?`${rtText} · ${Math.round(cv.l1_max_nits||0)}→${Math.round(cv.target_peak_nits||100)} nit`:tr('等待信号');
+    const hasParade=Boolean(snap.parade_64?.avail);
+    label('scopeParadeTitle',hasParade?'RGB 三通道分量示波器':'15s 场景亮度动态轨迹');
+    el('scopeParadeMeta').textContent=hasParade?'Parade (P10–P95)':(snap.hdcp_protected?'HDCP Protected':'Max / Avg nits');
+    label('scopeCieTitle',snap.engine==='gpu'?'色域矢量 & GPU 帧预算':'色域容器 & Genlock 锁相');
+    el('scopeCieMeta').textContent=snap.engine==='gpu'?`${snap.grid||81}³ · ${(snap.fps_nominal||24).toFixed(2)} Hz`:(snap.engine==='vpp'?'VD1_HDR2 · HPLL':'0-Frame Passthrough');
+    NacScopes.drawHistAndCurves(el('scopeHistCanvas'),snap,{});
+    NacScopes.drawParadeOrTimeline(el('scopeParadeCanvas'),snap,tr);
+    NacScopes.drawCieVector(el('scopeCieCanvas'),snap);
+    NacScopes.drawTimingWave(el('scopeTimingCanvas'),snap,tr);
+  }else if(tab==='picture'){
+    const ui=currentPreviewUiParams();
+    const previewPts=NacScopes.evalPreviewCurve65(snap,ui);
+    const dstPk=Number(ui?.peak)||Number(cv.target_peak_nits)||100;
+    NacScopes.drawHistAndCurves(el('curveInspectorCanvas'),snap,{
+      previewPts,
+      histOverride:frozenHist,
+      targetPeakNits:dstPk,
+      showHardClipZone:true
+    });
+    el('kpiSrcLuma').textContent=snap.valid?`${Math.round(cv.l1_max_nits||0)} / ${Math.round(cv.l1_avg_nits||0)} nit`:'—';
+    el('kpiDstKnee').textContent=`${Math.round(dstPk)} nit · ${tr('拐点')} ${Number(cv.knee_nits||(dstPk*0.65)).toFixed(1)} nit`;
+    el('kpiShotSync').textContent=snap.valid?`Cut #${Number(cv.shot_cuts||0)} · ${cv.frame0_sync?tr('0 帧切镜同步'):tr('场景自适应追踪')}`:'—';
+    const l5=Array.isArray(cv.l5_bars)?cv.l5_bars:[0,0,0,0];
+    el('kpiLinkGuard').textContent=snap.dvfix_active?tr('已自愈降级 LLDV'):(l5.some(v=>v>0)?`L5 ${l5.join(',')} ${tr('已净化')}`:(snap.hdcp_protected?tr('HDCP 硬件直通域'):tr('全画幅 · 正常')));
+  }
 }
 for(const k of ['default_mapping','dv_rpu_mode','dv_trims','curve','gamma','peak','black','lldv_depth','sdr_gamut','vpp_output_range','vpp_highlight_color','vpp_adapt_speed','lut3d_enabled','lut3d_trc'])el(k).onchange=()=>{const v=el(k).value;el(k).blur();action(el(k).dataset.action||k,v,{screen:state.screen})};
 el('lut3dSlots').querySelectorAll('button[data-lut-slot]').forEach(btn=>{
@@ -440,6 +503,23 @@ el('lut3dClearBtn').onclick=()=>{
   });
 };
 el('vppLowLatency').onchange=()=>{const v=el('vppLowLatency').value;el('vppLowLatency').blur();action('vpp-low-latency',v)};
+el('osd_scope_mode').onchange=()=>{const v=el('osd_scope_mode').value;el('osd_scope_mode').blur();action('osd_scope_mode',v)};
+el('scopeFreezeBtn').onclick=()=>{
+  if(frozenHist){
+    frozenHist=null;
+    el('scopeFreezeBtn').setAttribute('aria-pressed','false');
+    label('scopeFreezeBtn','冻结镜头直方图');
+  }else if(Array.isArray(scopeSnap?.hist_128)&&scopeSnap.hist_128.length){
+    frozenHist=scopeSnap.hist_128.slice();
+    el('scopeFreezeBtn').setAttribute('aria-pressed','true');
+    label('scopeFreezeBtn','已冻结 · 点击恢复实时');
+  }
+  renderScopes();
+};
+for(const pk of ['dv_rpu_mode','dv_trims','curve','gamma','peak','black','vpp_output_range']){
+  el(pk)?.addEventListener('input',()=>{if(tab==='picture')renderScopes()});
+}
+window.addEventListener('resize',()=>{if(scopeSnap&&(tab==='status'||tab==='picture'))renderScopes()});
 el('vppGenlock').onclick=()=>action('vpp-genlock',el('vppGenlock').getAttribute('aria-checked')!=='true');
 el('map').onclick=()=>action('mapping',true);el('bypass').onclick=()=>action('mapping',false);
 el('cecLipSync').onchange=()=>action('cec-lipsync',el('cecLipSync').checked);
@@ -475,6 +555,15 @@ async function pollUsage(){
   }catch{drawUsage(null)}
   finally{setTimeout(pollUsage,1000)}
 }
+async function pollScope(){
+  try{
+    if(!document.hidden&&(tab==='status'||tab==='picture')){
+      scopeSnap=await api('scope');
+      renderScopes();
+    }
+  }catch{}
+  finally{setTimeout(pollScope,250)}
+}
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
 async function start(){
   try{
@@ -499,6 +588,6 @@ async function start(){
     const escape=s=>Array.from(s,c=>'^$.*+?()[]{}|'.includes(c)||c===String.fromCharCode(92)?String.fromCharCode(92)+c:c).join('');
     phrases=new RegExp(Object.keys(catalog).sort((a,b)=>b.length-a.length).map(escape).join('|'),'g');
   }catch(e){message(e.message);setTimeout(start,5000);return}
-  navigate('status');setTimeout(poll,5000);setTimeout(pollUsage,1000);
+  navigate('status');setTimeout(poll,5000);setTimeout(pollUsage,1000);setTimeout(pollScope,120);
 }
 start();

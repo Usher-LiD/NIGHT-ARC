@@ -98,11 +98,15 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 void nac_vpp_record_hw_rpu(const u8 *data, u32 size, bool crc_ok,
 			   u32 width, u32 height);
 void nac_vpp_reset_hw_rpu(void);
+void nac_vpp_latch_hdr10p_gain(const unsigned int *gain149);
+void nac_vpp_sample_telemetry_vsync(int source_format, bool is_dv_tunnel,
+				    const u16 *vdin_gamma64, u32 vdin_pixel_sum);
 
 ssize_t nac_vpp_cfg_show(struct class *cla, struct class_attribute *attr, char *buf);
 ssize_t nac_vpp_cfg_store(struct class *cla, struct class_attribute *attr,
 			  const char *buf, size_t count);
 ssize_t nac_vpp_status_show(struct class *cla, struct class_attribute *attr, char *buf);
+ssize_t nac_vpp_hist_show(struct class *cla, struct class_attribute *attr, char *buf);
 ssize_t nac_rpu_status_show(struct class *cla, struct class_attribute *attr, char *buf);
 ssize_t nac_rpu_raw_show(struct class *cla, struct class_attribute *attr, char *buf);
 

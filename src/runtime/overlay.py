@@ -6,7 +6,7 @@ import sys
 import ctypes
 import json
 import time
-from ui_status import network_status, ResourceUsage, set_panel_visible
+from ui_status import network_status, ResourceUsage, set_panel_visible, touch_scope_lease
 from ui_language import translate
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
@@ -15,11 +15,13 @@ from settings import (ROOT, TABS, SYSTEM_PAGES, Settings, EDIT_LABELS, ENTER, BA
                       EDID_SWITCH, DV_EDID_OPTIONS, DV_RPU_MODE_SWITCH, DV_RPU_MODE_OPTIONS, DV_TRIMS_SWITCH,
                       LUT3D_SWITCH, LUT3D_FILE_SWITCH, LUT3D_SLOT_ROW_NAMES, LUT3D_SLOT_GAMMA_NAMES,
                       LUT3D_TRC_KEYS, LUT3D_TRC_OPTIONS, lut3d_status_value, lut3d_route_banner,
-                      option_text, CURVE_CHOICES,
+                      option_text, CURVE_CHOICES, TONE_CURVES,
+                      OSD_SCOPE_SWITCH, OSD_SCOPE_OPTIONS, osd_scope_mode_value,
                       VPP_LOW_LATENCY_SWITCH, VPP_OUTPUT_RANGE_SWITCH, VPP_HIGHLIGHT_COLOR_SWITCH,
                       VPP_ADAPT_SPEED_SWITCH, VPP_GENLOCK_SWITCH, VPP_LOW_LATENCY_OPTIONS,
                       VPP_LOW_LATENCY_HINTS, VPP_OUTPUT_RANGE_OPTIONS, VPP_HIGHLIGHT_COLOR_OPTIONS,
                       VPP_ADAPT_SPEED_OPTIONS, vpp_low_latency_mode_value, vpp_engine_active_value)
+import backend as _backend_mod
 from backend import display_route, fields, SDR_GAMUT_OPTIONS, live_rpu_telemetry
 
 _PICKER_OPTIONS={
@@ -30,6 +32,7 @@ _PICKER_OPTIONS={
     "vpp_adapt_speed":VPP_ADAPT_SPEED_OPTIONS,
     "dv_rpu_mode":DV_RPU_MODE_OPTIONS,
     "edid_switch":DV_EDID_OPTIONS,
+    "osd_scope_mode":OSD_SCOPE_OPTIONS,
 }
 
 _ATOMIC_COMPOUND_RE=re.compile(
@@ -82,21 +85,155 @@ def output_ink():
     return {}
 
 
+_MINI_HUD_SENTINEL = getattr(_backend_mod, "MINI_HUD_SENTINEL", "__mini_hud__")
+_CIE_GAMUT_UV = {
+    "bt2020": ((0.5568, 0.5165), (0.0556, 0.5868), (0.1593, 0.1258)),
+    "dci_p3": ((0.4964, 0.5203), (0.0991, 0.5779), (0.1754, 0.1579)),
+    "bt709":  ((0.4507, 0.5229), (0.1250, 0.5625), (0.1754, 0.1579)),
+}
+_D65_UV = (0.1978, 0.4683)
+
+
+def _clamp_hdr_rgba(r, g, b, a, dim=False):
+    if not dim:
+        return (int(r), int(g), int(b), int(a))
+    mx = max(int(r), int(g), int(b), 1)
+    if mx <= 148:
+        return (int(r), int(g), int(b), int(a))
+    k = 148.0 / mx
+    return (min(148, int(round(r * k))), min(148, int(round(g * k))), min(148, int(round(b * k))), int(a))
+
+
+def scope_ink(tx_hdr_dim=None):
+    if tx_hdr_dim is None:
+        fn = getattr(_backend_mod, "tx_hdr_dim_active", None)
+        tx_hdr_dim = bool(fn()) if callable(fn) else bool(output_ink())
+    d = bool(tx_hdr_dim)
+    c = lambda r, g, b, a: _clamp_hdr_rgba(r, g, b, a, d)
+    return {
+        "hdr_dim": d,
+        "card_bg": c(14, 21, 30, 186),
+        "mini_bg": c(13, 20, 28, 162),
+        "plot_bg": c(10, 15, 22, 198),
+        "border": c(62, 92, 114, 175),
+        "grid": c(44, 64, 80, 128),
+        "accent": c(123, 209, 255, 240),
+        "hist_fill": c(58, 164, 224, 112),
+        "hist_edge": c(116, 206, 252, 220),
+        "curve_act": c(134, 226, 255, 248),
+        "curve_ref": c(142, 164, 182, 170),
+        "clip": c(236, 170, 78, 212),
+        "par_r": c(236, 98, 104, 216),
+        "par_r_fill": c(220, 82, 90, 88),
+        "par_g": c(92, 218, 146, 216),
+        "par_g_fill": c(76, 196, 128, 88),
+        "par_b": c(98, 168, 248, 216),
+        "par_b_fill": c(82, 148, 228, 88),
+        "cie_2020": c(88, 128, 156, 158),
+        "cie_p3": c(136, 176, 112, 155),
+        "cie_709": c(132, 180, 210, 176),
+        "cie_lut": c(102, 232, 176, 232),
+        "gpu_ok": c(104, 218, 164, 228),
+        "gpu_warn": c(238, 154, 78, 228),
+        "txt_pri": c(231, 240, 251, 255),
+        "txt_acc": c(151, 219, 255, 255),
+        "txt_dim": c(164, 182, 196, 245),
+        "txt_warn": c(240, 184, 102, 255),
+    }
+
+
+def _allm_active_fast():
+    fn = getattr(_backend_mod, "hdcp_diag", None)
+    if callable(fn):
+        try:
+            return bool(fn().get("allm"))
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def _draw_line(d, pts, fill, width=1):
+    if len(pts) < 2:
+        return
+    if hasattr(d, "line"):
+        d.line(pts, fill=fill, width=max(1, int(width)))
+    else:
+        w = max(1, int(width))
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            d.rectangle((min(x0, x1), min(y0, y1), max(x0, x1) + w, max(y0, y1) + w), fill=fill)
+
+
+def _draw_poly(d, pts, fill=None, outline=None, width=1):
+    if len(pts) < 3:
+        return
+    if hasattr(d, "polygon") and fill is not None:
+        d.polygon(pts, fill=fill)
+    if outline is not None:
+        _draw_line(d, list(pts) + [pts[0]], outline, width=width)
+
+
+def _nits_to_pq_x(nits):
+    fn = getattr(_backend_mod, "_nits_to_pq_py", None)
+    if callable(fn):
+        return fn(nits)
+    v = min(1.0, max(0.0, float(nits) / 10000.0))
+    if v <= 0.0:
+        return 0.0
+    ym = v ** 0.1593017578125
+    return ((0.8359375 + 18.8515625 * ym) / (1.0 + 18.6875 * ym)) ** 78.84375
+
+
 class Overlay(Settings):
     usage_top = 452
     usage_row_height = 22
+    view = "menu"
+
+    def scope_refresh_active(self):
+        if self.web_hidden:
+            return False
+        v_now = getattr(self, "view", "menu")
+        if v_now == "mini_hud":
+            return osd_scope_mode_value() == "mini_hud" and not _allm_active_fast()
+        if v_now == "menu" and self.tab == 0:
+            return osd_scope_mode_value() in ("status", "mini_hud")
+        return False
+
+    def _read_scope_snapshot(self):
+        fn = getattr(_backend_mod, "read_live_scope_snapshot", None)
+        if callable(fn):
+            try:
+                return fn(touch_lease=True)
+            except Exception:
+                pass
+        touch_scope_lease()
+        return {"valid": False, "route": display_route(), "engine": "passthrough", "domain": "pq",
+                "tx_hdr_dim": bool(output_ink()), "hist_128": [0.0] * 128, "parade_64": {"avail": False},
+                "cie_uv": {"avail": False}, "curve": {"pts_active_65": [k / 64.0 for k in range(65)],
+                "pts_ref_65": [k / 64.0 for k in range(65)], "target_peak_nits": 100.0}}
 
     def prepare_refresh(self):
-        if self.panel_path is None: return True
+        if self.panel_path is None:
+            if getattr(self, "view", "menu") == "mini_hud" and (osd_scope_mode_value() != "mini_hud" or _allm_active_fast()):
+                self.clear_panel()
+                self.view = "hidden"
+                return False
+            return True
         hidden=self.panel_path.with_suffix(".hidden").exists()
         changed=hidden!=self.web_hidden
         self.web_hidden=hidden
         if hidden:
             if changed: self.clear_panel()
             return False
+        if getattr(self,"view",None)=="mini_hud":
+            if osd_scope_mode_value()!="mini_hud" or _allm_active_fast() or not self.panel_path.exists():
+                self.clear_panel()
+                self.save_panel(False)
+                self.view="hidden"
+                return False
         if getattr(self,"view",None)=="hidden":
             if not self.resume_panel(): return False
-            self.view="menu"
+            if getattr(self,"view",None) not in ("menu","mini_hud"):
+                self.view="menu"
             changed=True
         if changed: self.draw()
         return True
@@ -116,32 +253,66 @@ class Overlay(Settings):
         if not opened:
             path.unlink(missing_ok=True)
             return
-        # Store navigation only. Credentials, pending actions and drafts are transient.
         tmp=path.with_suffix(".tmp")
-        tmp.write_text(json.dumps([TABS[self.tab],self.index,self.in_list,self.detail]))
+        if getattr(self,"view","menu")=="mini_hud":
+            tmp.write_text(json.dumps([_MINI_HUD_SENTINEL,0,False,None]))
+        else:
+            # Store navigation only. Credentials, pending actions and drafts are transient.
+            tmp.write_text(json.dumps([TABS[self.tab],self.index,self.in_list,self.detail]))
         tmp.replace(path)
 
     def resume_panel(self):
         name=os.environ.get("NIGHT_ARC_PANEL_STATE")
         if not name: return False
+        p=Path(name)
         try:
-            tab,self.index,self.in_list,self.detail=json.loads(Path(name).read_text())
+            tab,idx,in_list,detail=json.loads(p.read_text())
+            if tab==_MINI_HUD_SENTINEL:
+                if osd_scope_mode_value()!="mini_hud" or _allm_active_fast():
+                    p.unlink(missing_ok=True)
+                    return False
+                self.tab,self.index,self.in_list,self.detail=0,0,False,None
+                self.view="mini_hud"
+                self.reload()
+                return True
             if isinstance(tab,int):
                 tab=("当前状态","EDID","画面处理","系统设置")[tab]
                 if tab=="EDID": tab="当前状态"
             self.tab=TABS.index(tab)
+            self.index,self.in_list,self.detail=idx,in_list,detail
             if self.tab==0:
                 self.index,self.in_list,self.detail=0,False,None
         except (OSError,ValueError,IndexError,TypeError):
             return False
         if self.detail: self.detail=tuple(self.detail)
+        self.view="menu"
         self.reload()
         return True
 
     def key(self,k):
         if self.handle_hidden_key(k): return True
+        if getattr(self,"view","menu")=="mini_hud":
+            if k in ENTER:
+                self.tab=self.index=0
+                self.in_list=False
+                self.detail=None
+                self.view="menu"
+                self.reload()
+                self.save_panel(True)
+                return True
+            if k in BACK:
+                self.clear_panel()
+                self.save_panel(False)
+                return False
+            return True
         opened=super().key(k)
-        if not opened: self.clear_panel()
+        if not opened:
+            if osd_scope_mode_value()=="mini_hud" and not _allm_active_fast():
+                self.view="mini_hud"
+                self.clear_panel()
+                self.save_panel(True)
+                return True
+            self.clear_panel()
         self.save_panel(opened)
         return opened
 
@@ -168,7 +339,9 @@ class Overlay(Settings):
         if self.paint_width<=0 or self.paint_height<=0 or self.y<0 or pitch<width*4:
             raise ValueError("Invalid overlay geometry")
         self.fb=mmap.mmap(fd,pitch*height,offset=offset)
-        self.font={size:ImageFont.truetype(str(ROOT/"ui.ttf"),size*self.scale) for size in (16,17,18,19,22)}
+        self.font={size:ImageFont.truetype(str(ROOT/"ui.ttf"),size*self.scale) for size in (13,14,16,17,18,19,22)}
+        self._scope_bg_cache={}
+        self.view=getattr(type(self),"view","menu")
         with Image.open(ROOT/"night-arc-logo.png") as brand:
             arc=brand.getchannel("A").crop((0,0,114,brand.height))
             arc=arc.crop(arc.getbbox())
@@ -293,9 +466,314 @@ class Overlay(Settings):
             start=(self.y+self.paint_height-im.height+y)*self.pitch+self.x*4
             self.fb[start:start+n]=data[y*n:(y+1)*n]
 
+    def _render_hist_curve_plot(self, d, bx, by, bw, bh, snap, pal, *, compact=False):
+        z = self.scale
+        d.rectangle((bx, by, bx + bw - 1, by + bh - 1), fill=pal["plot_bg"], outline=pal["border"], width=max(1, z))
+        pad_x = (8 if compact else 12) * z
+        pad_t = (20 if compact else 24) * z
+        pad_b = (14 if compact else 18) * z
+        px0, py0 = bx + pad_x, by + pad_t
+        pw, ph = max(16, bw - 2 * pad_x), max(16, bh - pad_t - pad_b)
+        for q in (1, 2, 3):
+            gy = py0 + (ph * q) // 4
+            _draw_line(d, [(px0, gy), (px0 + pw - 1, gy)], pal["grid"], 1)
+            gx = px0 + (pw * q) // 4
+            _draw_line(d, [(gx, py0), (gx, py0 + ph - 1)], pal["grid"], 1)
+
+        hist = snap.get("hist_128") or []
+        if len(hist) >= 16:
+            n_bins = len(hist)
+            pts = [(px0, py0 + ph - 1)]
+            top_pts = []
+            for i in range(0, n_bins, 2 if compact else 1):
+                hv = min(1.0, max(0.0, float(hist[i])))
+                # Gentle gamma lift so shadow/highlight populations stay legible
+                hy = (hv ** 0.55) if hv > 0 else 0.0
+                xx = px0 + int(round(i * (pw - 1) / max(1, n_bins - 1)))
+                yy = py0 + ph - 1 - int(round(hy * (ph - 3 * z)))
+                pts.append((xx, yy))
+                top_pts.append((xx, yy))
+            pts.append((px0 + pw - 1, py0 + ph - 1))
+            _draw_poly(d, pts, fill=pal["hist_fill"])
+            _draw_line(d, top_pts, pal["hist_edge"], max(1, z))
+
+        curve = snap.get("curve") or {}
+        domain = snap.get("domain") or "pq"
+        dst_pk = float(curve.get("target_peak_nits") or 100.0)
+        if domain == "pq" and 15.0 <= dst_pk <= 9999.0:
+            cx_pk = px0 + int(round(_nits_to_pq_x(dst_pk) * (pw - 1)))
+            _draw_line(d, [(cx_pk, py0), (cx_pk, py0 + ph - 1)], pal["clip"], max(1, z))
+
+        ref65 = curve.get("pts_ref_65") or []
+        act65 = curve.get("pts_active_65") or []
+        if len(ref65) == 65 and ref65 != act65:
+            r_pts = [
+                (px0 + int(round(k * (pw - 1) / 64.0)),
+                 py0 + ph - 1 - int(round(min(1.0, max(0.0, float(ref65[k]))) * (ph - 2 * z))))
+                for k in range(0, 65, 2 if compact else 1)
+            ]
+            _draw_line(d, r_pts, pal["curve_ref"], max(1, z))
+        if len(act65) == 65:
+            a_pts = [
+                (px0 + int(round(k * (pw - 1) / 64.0)),
+                 py0 + ph - 1 - int(round(min(1.0, max(0.0, float(act65[k]))) * (ph - 2 * z))))
+                for k in range(0, 65, 2 if compact else 1)
+            ]
+            _draw_line(d, a_pts, pal["curve_act"], max(2, 2 * z if not compact else z + 1))
+
+        tr = lambda s: translate(s, self.locale)
+        title = tr("亮度直方图 & 动态曲线") if not compact else tr("实时曲线 & 亮度分布")
+        d.text((bx + 8 * z, by + 4 * z), title, font=self.font[13 if compact else 14], fill=pal["txt_acc"])
+        if domain == "pq":
+            ticks = (("1", 1.0), ("100", 100.0), ("1k", 1000.0), ("10k", 10000.0)) if compact else (
+                ("0.1", 0.1), ("1", 1.0), ("10", 10.0), ("100", 100.0), ("1k", 1000.0), ("4k", 4000.0), ("10k", 10000.0)
+            )
+            for lbl, nit in ticks:
+                tx = px0 + int(round(_nits_to_pq_x(nit) * (pw - 1)))
+                d.text((min(bx + bw - 20 * z, max(px0, tx - 6 * z)), py0 + ph + 1 * z), lbl,
+                       font=self.font[13], fill=pal["txt_dim"])
+        else:
+            for lbl, frac in (("0%", 0.0), ("50%", 0.5), ("100%", 1.0)):
+                tx = px0 + int(round(frac * (pw - 1)))
+                d.text((min(bx + bw - 28 * z, max(px0, tx - 8 * z)), py0 + ph + 1 * z), lbl,
+                       font=self.font[13], fill=pal["txt_dim"])
+
+    def _render_cie_plot(self, d, bx, by, bw, bh, snap, pal):
+        z = self.scale
+        tr = lambda s: translate(s, self.locale)
+        d.rectangle((bx, by, bx + bw - 1, by + bh - 1), fill=pal["plot_bg"], outline=pal["border"], width=max(1, z))
+        d.text((bx + 8 * z, by + 4 * z), tr("CIE 1976 u'v' 色域矢量"), font=self.font[14], fill=pal["txt_acc"])
+        pad = 14 * z
+        px0, py0 = bx + pad, by + 24 * z
+        side = max(24, min(bw - 2 * pad, bh - 36 * z))
+        px0 = bx + (bw - side) // 2
+        uv_pt = lambda u, v: (
+            px0 + int(round(min(1.0, max(0.0, u / 0.62)) * (side - 1))),
+            py0 + side - 1 - int(round(min(1.0, max(0.0, v / 0.62)) * (side - 1))),
+        )
+        _draw_poly(d, [uv_pt(*p) for p in _CIE_GAMUT_UV["bt2020"]], outline=pal["cie_2020"], width=max(1, z))
+        _draw_poly(d, [uv_pt(*p) for p in _CIE_GAMUT_UV["dci_p3"]], outline=pal["cie_p3"], width=max(1, z))
+        _draw_poly(d, [uv_pt(*p) for p in _CIE_GAMUT_UV["bt709"]], outline=pal["cie_709"], width=max(1, z))
+        wx, wy = uv_pt(*_D65_UV)
+        _draw_line(d, [(wx - 4 * z, wy), (wx + 4 * z, wy)], pal["txt_dim"], 1)
+        _draw_line(d, [(wx, wy - 4 * z), (wx, wy + 4 * z)], pal["txt_dim"], 1)
+
+        cie = snap.get("cie_uv") or {}
+        poly = cie.get("lut_polygon_uv")
+        if isinstance(poly, list) and len(poly) >= 3:
+            _draw_poly(d, [uv_pt(p[0], p[1]) for p in poly], outline=pal["cie_lut"], width=max(2, 2 * z))
+        hdr_dim = pal["hdr_dim"]
+        for pt in (cie.get("samples") or []):
+            if len(pt) >= 5:
+                sx, sy = uv_pt(float(pt[0]), float(pt[1]))
+                sc = _clamp_hdr_rgba(pt[2], pt[3], pt[4], 220, hdr_dim)
+                d.rectangle((sx - z, sy - z, sx + z, sy + z), fill=sc)
+        cont = (cie.get("container") or "bt2020").upper().replace("BT", "BT.")
+        l_tag = f" · 3D-LUT {(cie.get('lut_slot') or '').upper()}" if cie.get("lut_active") else ""
+        foot = f"{cont}{l_tag}" if cie.get("avail") else f"{cont}{l_tag} · {tr('硬件域锁定')}"
+        d.text((bx + 8 * z, by + bh - 16 * z), foot, font=self.font[13], fill=pal["txt_dim"])
+
+    def _render_parade_or_luma(self, d, bx, by, bw, bh, snap, pal):
+        z = self.scale
+        tr = lambda s: translate(s, self.locale)
+        d.rectangle((bx, by, bx + bw - 1, by + bh - 1), fill=pal["plot_bg"], outline=pal["border"], width=max(1, z))
+        par = snap.get("parade_64") or {}
+        px0, py0 = bx + 10 * z, by + 24 * z
+        pw, ph = max(24, bw - 20 * z), max(24, bh - 36 * z)
+        if par.get("avail") and all(isinstance(par.get(k), list) and len(par[k]) >= 8 for k in ("r", "g", "b")):
+            d.text((bx + 8 * z, by + 4 * z), tr("RGB 三通道分量示波器 (Parade)"), font=self.font[14], fill=pal["txt_acc"])
+            col_w = max(8, (pw - 12 * z) // 3)
+            for ci, (ck, c_line, c_fill) in enumerate((("r", pal["par_r"], pal["par_r_fill"]),
+                                                       ("g", pal["par_g"], pal["par_g_fill"]),
+                                                       ("b", pal["par_b"], pal["par_b_fill"]))):
+                cx0 = px0 + ci * (col_w + 6 * z)
+                d.rectangle((cx0, py0, cx0 + col_w - 1, py0 + ph - 1), outline=pal["grid"], width=1)
+                cols = par[ck]
+                nc = len(cols)
+                upper, lower, mid = [], [], []
+                for idx, triplet in enumerate(cols):
+                    xx = cx0 + int(round(idx * (col_w - 1) / max(1, nc - 1)))
+                    p10, p50, p95 = [min(1.0, max(0.0, float(v) / 1000.0)) for v in triplet[:3]]
+                    upper.append((xx, py0 + ph - 1 - int(round(p95 * (ph - 2)))))
+                    mid.append((xx, py0 + ph - 1 - int(round(p50 * (ph - 2)))))
+                    lower.append((xx, py0 + ph - 1 - int(round(p10 * (ph - 2)))))
+                _draw_poly(d, upper + list(reversed(lower)), fill=c_fill)
+                _draw_line(d, mid, c_line, max(1, z))
+            return
+
+        ttl = tr("HDCP 加密保护 · 15s 场景亮度轨迹") if snap.get("hdcp_protected") else tr("15s 场景峰值与平均亮度轨迹")
+        d.text((bx + 8 * z, by + 4 * z), ttl, font=self.font[14], fill=pal["txt_warn"] if snap.get("hdcp_protected") else pal["txt_acc"])
+        for q in (1, 2, 3):
+            gy = py0 + (ph * q) // 4
+            _draw_line(d, [(px0, gy), (px0 + pw - 1, gy)], pal["grid"], 1)
+        lring = snap.get("luma_timeline_ring") or []
+        if len(lring) >= 2:
+            pk_pts, av_pts = [], []
+            for idx, item in enumerate(lring):
+                xx = px0 + int(round(idx * (pw - 1) / max(1, len(lring) - 1)))
+                pk_y = _nits_to_pq_x(item[0]) if len(item) >= 1 else 0.0
+                av_y = _nits_to_pq_x(item[1]) if len(item) >= 2 else 0.0
+                pk_pts.append((xx, py0 + ph - 1 - int(round(pk_y * (ph - 2)))))
+                av_pts.append((xx, py0 + ph - 1 - int(round(av_y * (ph - 2)))))
+            _draw_line(d, av_pts, pal["curve_ref"], max(1, z))
+            _draw_line(d, pk_pts, pal["curve_act"], max(2, 2 * z))
+        cv = snap.get("curve") or {}
+        d.text((bx + 8 * z, by + bh - 16 * z),
+               f"Max {int(round(float(cv.get('l1_max_nits') or 0)))} nit  ·  Avg {int(round(float(cv.get('l1_avg_nits') or 0)))} nit",
+               font=self.font[13], fill=pal["txt_dim"])
+
+    def _render_timing_plot(self, d, bx, by, bw, bh, snap, pal):
+        z = self.scale
+        tr = lambda s: translate(s, self.locale)
+        d.rectangle((bx, by, bx + bw - 1, by + bh - 1), fill=pal["plot_bg"], outline=pal["border"], width=max(1, z))
+        px0, py0 = bx + 10 * z, by + 24 * z
+        pw, ph = max(24, bw - 20 * z), max(24, bh - 38 * z)
+        eng = snap.get("engine") or "passthrough"
+        if eng == "gpu":
+            d.text((bx + 8 * z, by + 4 * z), tr("GPU 帧预算示波器 (60 帧)"), font=self.font[14], fill=pal["txt_acc"])
+            bgt = max(8.0, float(snap.get("budget_ms") or 40.2))
+            max_ms = max(bgt * 1.18, 25.0)
+            by_line = py0 + ph - 1 - int(round(min(1.0, bgt / max_ms) * (ph - 2)))
+            _draw_line(d, [(px0, by_line), (px0 + pw - 1, by_line)], pal["clip"], max(1, z))
+            gring = snap.get("gpu_ms_ring") or []
+            if gring:
+                pts = [
+                    (px0 + int(round(i * (pw - 1) / max(1, len(gring) - 1))),
+                     py0 + ph - 1 - int(round(min(1.0, max(0.0, float(v) / max_ms)) * (ph - 2))))
+                    for i, v in enumerate(gring)
+                ]
+                if len(pts) == 1:
+                    pts.append((px0 + pw - 1, pts[0][1]))
+                _draw_line(d, pts, pal["gpu_warn"] if gring[-1] > bgt else pal["gpu_ok"], max(2, 2 * z))
+                foot = f"{gring[-1]:.1f} ms / {bgt:.1f} ms ({snap.get('grid', 81)}³)"
+            else:
+                foot = f"— / {bgt:.1f} ms ({snap.get('grid', 81)}³)"
+            d.text((bx + 8 * z, by + bh - 16 * z), foot, font=self.font[13], fill=pal["txt_dim"])
+            return
+
+        d.text((bx + 8 * z, by + 4 * z), tr("HPLL 帧同步锁相误差 (Genlock)"), font=self.font[14], fill=pal["txt_acc"])
+        mid_y = py0 + ph // 2
+        _draw_line(d, [(px0, mid_y), (px0 + pw - 1, mid_y)], pal["grid"], 1)
+        glring = snap.get("genlock_lines_ring") or []
+        if glring:
+            pts = [
+                (px0 + int(round(i * (pw - 1) / max(1, len(glring) - 1))),
+                 mid_y - int(round(max(-1.0, min(1.0, float(v) / 8.0)) * (ph // 2 - 2))))
+                for i, v in enumerate(glring)
+            ]
+            if len(pts) == 1:
+                pts.append((px0 + pw - 1, pts[0][1]))
+            _draw_line(d, pts, pal["gpu_ok"], max(2, 2 * z))
+            last_ln = int(glring[-1])
+            ppm = int(snap.get("genlock_ppm") or 0)
+            foot = f"{last_ln:+d} ln  ·  {ppm:+d} ppm"
+        else:
+            foot = tr("直通零帧缓冲延迟")
+        d.text((bx + 8 * z, by + bh - 16 * z), foot, font=self.font[13], fill=pal["txt_dim"])
+
+    def _build_status_scope_image(self, snap):
+        z = self.scale
+        tr = lambda s: translate(s, self.locale)
+        w, h = 864 * z, 466 * z
+        pal = scope_ink(snap.get("tx_hdr_dim"))
+        im = Image.new("RGBA", (w, h), (20, 27, 35, 160))
+        d = ImageDraw.Draw(im)
+        cv = snap.get("curve") or {}
+        rt_txt = tr(str(snap.get("route") or "等待信号"))
+        m_key = str(cv.get("mode") or "")
+        m_lbl = DV_RPU_MODE_OPTIONS.get(m_key) or TONE_CURVES.get(m_key) or tr(m_key or "—")
+        if m_key in DV_RPU_MODE_OPTIONS:
+            m_lbl = tr(m_lbl) + (" + L2/L8" if cv.get("trims_enabled") else "")
+        head_l = f"{rt_txt}  ·  {m_lbl}"
+        head_r = (
+            f"Peak {int(round(float(cv.get('l1_max_nits') or 0)))} / "
+            f"Avg {int(round(float(cv.get('l1_avg_nits') or 0)))} -> "
+            f"{int(round(float(cv.get('target_peak_nits') or 100)))} nit  ·  "
+            f"Cut #{int(cv.get('shot_cuts') or 0)}"
+        )
+        d.text((6 * z, 2 * z), head_l, font=self.font[16], fill=pal["txt_pri"])
+        rw = int(self.font[14].getlength(head_r))
+        d.text((max(6 * z, w - rw - 8 * z), 4 * z), head_r, font=self.font[14], fill=pal["txt_acc"])
+
+        self._render_hist_curve_plot(d, 4 * z, 26 * z, 468 * z, 214 * z, snap, pal)
+        self._render_cie_plot(d, 482 * z, 26 * z, 376 * z, 214 * z, snap, pal)
+        self._render_parade_or_luma(d, 4 * z, 250 * z, 468 * z, 212 * z, snap, pal)
+        self._render_timing_plot(d, 482 * z, 250 * z, 376 * z, 212 * z, snap, pal)
+        return im
+
+    def _build_mini_hud_image(self, snap):
+        z = self.scale
+        tr = lambda s: translate(s, self.locale)
+        mw, mh = 576 * z, 192 * z
+        pal = scope_ink(snap.get("tx_hdr_dim"))
+        im = Image.new("RGBA", (mw, mh), pal["mini_bg"])
+        d = ImageDraw.Draw(im)
+        d.rectangle((0, 0, 3 * z - 1, mh - 1), fill=pal["accent"])
+        self._render_hist_curve_plot(d, 10 * z, 10 * z, 344 * z, 172 * z, snap, pal, compact=True)
+
+        cv = snap.get("curve") or {}
+        rt_txt = tr(str(snap.get("route") or "等待信号"))
+        m_key = str(cv.get("mode") or "")
+        m_lbl = DV_RPU_MODE_OPTIONS.get(m_key) or TONE_CURVES.get(m_key) or tr(m_key or "—")
+        if m_key in DV_RPU_MODE_OPTIONS:
+            m_lbl = tr(m_lbl) + (" + L2/L8" if cv.get("trims_enabled") else "")
+        elif cv.get("gamma"):
+            m_lbl = f"{m_lbl} · γ{float(cv['gamma']):.2f}"
+        tx = 364 * z
+        d.text((tx, 14 * z), "NIGHT ARC SCOPE", font=self.font[13], fill=pal["txt_acc"])
+        d.text((tx, 38 * z), rt_txt, font=self.font[17], fill=pal["txt_pri"])
+        d.text((tx, 66 * z), str(m_lbl)[:24], font=self.font[14], fill=pal["txt_acc"])
+        d.text((tx, 94 * z),
+               f"Src {int(round(float(cv.get('l1_max_nits') or 0)))} / {int(round(float(cv.get('l1_avg_nits') or 0)))} nit",
+               font=self.font[14], fill=pal["txt_pri"])
+        d.text((tx, 118 * z),
+               f"Dst {int(round(float(cv.get('target_peak_nits') or 100)))} nit · Cut #{int(cv.get('shot_cuts') or 0)}",
+               font=self.font[14], fill=pal["txt_dim"])
+        gring = snap.get("gpu_ms_ring") or []
+        glring = snap.get("genlock_lines_ring") or []
+        if snap.get("engine") == "gpu" and gring:
+            perf = f"GPU {gring[-1]:.1f}/{float(snap.get('budget_ms') or 40.2):.1f} ms"
+        elif glring:
+            perf = f"Genlock {int(glring[-1]):+d} ln"
+        else:
+            perf = tr("按返回键隐藏浮窗")
+        d.text((tx, 144 * z), perf, font=self.font[13], fill=pal["txt_acc"])
+        d.text((tx, 166 * z), tr("确定: 菜单 · 返回: 隐藏"), font=self.font[13], fill=pal["txt_dim"])
+        return im
+
+    def draw_scope(self):
+        if self.web_hidden or not self.scope_refresh_active():
+            return
+        if self.paint_width != self.w or self.paint_height != self.h:
+            self.draw()
+            return
+        z = self.scale
+        snap = self._read_scope_snapshot()
+        if getattr(self, "view", "menu") == "mini_hud":
+            sub = self._build_mini_hud_image(snap)
+            x_off, y_off = 0, 336 * z
+        elif self.tab == 0:
+            sub = self._build_status_scope_image(snap)
+            x_off, y_off = 724 * z, 48 * z
+        else:
+            return
+        pixels = memoryview(sub.tobytes("raw", "BGRa"))
+        stride = sub.width * 4
+        left_b = (self.x + x_off) * 4
+        top_y = self.y + y_off
+        for r in range(sub.height):
+            start = (top_y + r) * self.pitch + left_b
+            self.fb[start:start + stride] = pixels[r * stride:(r + 1) * stride]
+
     def draw(self):
         if self.web_hidden: return
         z=self.scale
+        if getattr(self,"view","menu")=="mini_hud":
+            im=Image.new("RGBA",(self.w,self.h))
+            snap=self._read_scope_snapshot()
+            im.paste(self._build_mini_hud_image(snap),(0,336*z))
+            self.paint(im)
+            return
         tr=lambda s:translate(s,self.locale)
         ink=output_ink()
         im=Image.new("RGBA",(self.w,self.h))
@@ -379,7 +857,8 @@ class Overlay(Settings):
             glyph=glyph.crop(bounds)
             offset=0 if left else max(0,(w*z-glyph.width)//2)
             im.alpha_composite(glyph,((origin_x+x)*z+offset,y*z+(h*z-glyph.height)//2))
-        pane=286
+        status_scope_on=(self.tab==0 and osd_scope_mode_value() in ("status","mini_hud"))
+        pane=880 if status_scope_on else 286
         if self.tab:
             system=TABS[self.tab]=="系统设置"
             content_x=30+max(map(measure,SYSTEM_PAGES))+16 if system else 0
@@ -569,6 +1048,9 @@ class Overlay(Settings):
         usage=self.usage_rows()
         for i,values_in_row in enumerate(usage):
             im.paste(self.usage_row(*values_in_row,ink),(0,(self.usage_top+i*self.usage_row_height)*z))
+        if status_scope_on:
+            snap=self._read_scope_snapshot()
+            im.alpha_composite(self._build_status_scope_image(snap),(724*z,48*z))
         origin_x=720
         if TABS[self.tab]=="画面处理":
             in_lut_detail=bool(self.detail and self.detail[0]=="lut3d")
@@ -609,6 +1091,11 @@ class Overlay(Settings):
                     cell_text(controls,y-1,val_width-18,row_height-1,value+(" cd/m²" if action in ("peak","black") and value!="未标定" else ""),row_font,"#b7d3e4" if action else "#66727d")
                     if action and action!="edid_restore":
                         cell_text(controls+val_width-18,y-1,18,row_height-1,"▸" if is_sub else "▾",row_font)
+            if not in_lut_detail and len(self.rows)>visible and visible>0:
+                track=row_height*visible
+                thumb_h=max(24,track*visible//len(self.rows))
+                thumb_y=row_top+first*(track-thumb_h)//max(1,len(self.rows)-visible)
+                rect(pane-7,thumb_y,2,thumb_h,ink.get("#7bd1ff","#7bd1ff"))
             hint=self.message
             if self.picker and self.picker[1]=="vpp_low_latency_mode" and hint in ("","操作完成"):
                 hint=VPP_LOW_LATENCY_HINTS.get(self.picker[2][self.choice],"")
@@ -656,6 +1143,8 @@ class Overlay(Settings):
                 elif row_act=="cec-lipsync":
                     from backend import cec_lipsync_status, suggested_audio_delay_text
                     hint=f"{cec_lipsync_status()} · 建议前端音频延迟 {suggested_audio_delay_text()}"
+                elif row_name==OSD_SCOPE_SWITCH:
+                    hint="网页控制台始终常驻显示；电视端可展开状态栏或退出菜单后保留左下迷你浮窗"
                 elif row_act=="bluray-1080p-hdr-compat":
                     hint="非 4K 设备开启 HDR/DV 时追加 2160p24"
                 elif row_name in ("EDID 注入 HDR10","EDID 注入 HDR10+"):
@@ -718,7 +1207,7 @@ class WaitingOverlay(Overlay):
     view="status"
 
     def key(self,k):
-        if self.view=="menu":
+        if self.view in ("menu","mini_hud"):
             if not super().key(k): self.view="hidden"
         elif self.handle_hidden_key(k):
             return True
@@ -734,8 +1223,11 @@ class WaitingOverlay(Overlay):
 
     def draw(self):
         if self.web_hidden: return
-        if self.view=="menu":
+        if self.view in ("menu","mini_hud"):
             return super().draw()
+        if self.view=="hidden":
+            self.clear_panel()
+            return
         im=Image.new("RGBA",(self.w,self.h))
         if self.view=="status":
             z=self.scale
@@ -755,7 +1247,9 @@ def waiting_display():
                   ("pitch",ctypes.c_uint32),("offset",ctypes.c_uint64)]
     b=Buffer.from_buffer(surface)
     ui=WaitingOverlay(b.fd,b.width,b.height,b.pitch,b.offset)
-    if ui.resume_panel(): ui.view="menu"
+    if ui.resume_panel():
+        if getattr(ui,"view","status") not in ("menu","mini_hud"):
+            ui.view="menu"
     elif os.environ.get("NIGHT_ARC_PANEL_STATE"): ui.view="hidden"
     ui.draw()
     if drm.present_display(surface): return 1
@@ -764,9 +1258,14 @@ def waiting_display():
     return 0
 
 if __name__=="__main__":
+    try:
+        os.sched_setaffinity(0, {0, 1, 2, 3})
+    except (AttributeError, OSError):
+        pass
     if sys.argv[1:]==["--waiting"]: sys.exit(waiting_display())
     ui=Overlay(*map(int,sys.argv[1:]))
-    ui.resume_panel()
+    if not ui.resume_panel():
+        ui.view="menu"
     ui.save_panel(True)
     ui.draw()
     print("NIGHT_ARC_OVERLAY_READY",flush=True)

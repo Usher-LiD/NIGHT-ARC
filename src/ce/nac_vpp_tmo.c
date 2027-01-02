@@ -171,11 +171,193 @@ static struct {
 	u64 frames;
 	unsigned long last_vsync_jiffies;
 	unsigned long last_lut3d_jiffies;
+	s32 hw_hdr10p_ogain[NAC_VPP_OE_POINTS];
+	int have_hdr10p_ogain;
+	int last_hist_kind; /* 0=none, 1=hdr2_lin128, 2=vdin_code64 */
+	int last_hist_sm;
+	int last_hist_out_range;
+	u32 last_hist_peak_nits;
+	u32 last_hist_avg_nits;
+	u32 last_hist_cut_count;
+	u32 last_hist[128];
+	u16 last_curve_65[65];
+	u64 last_hist_seq;
+	u64 telemetry_ticks;
+	unsigned long last_hist_jiffies;
 } nac_rt = {
 	.lut3d_sram_slot = -1,
 	.lut3d_desired_slot = -1,
 	.lut3d_active_slot = -1,
 };
+
+static DEFINE_SPINLOCK(nac_hist_lock);
+static u32 nac_oe_x32[NAC_VPP_OE_POINTS];
+static bool nac_oe_x32_ready;
+
+static const u32 nac_pq65_to_x32[65] = {
+	0x00000000u, 0x000008fcu, 0x0000241fu, 0x00005707u, 0x0000a8d0u, 0x000121e3u,
+	0x0001cc22u, 0x0002b320u, 0x0003e462u, 0x00056fa5u, 0x0007673bu, 0x0009e062u,
+	0x000cf3bbu, 0x0010bdc3u, 0x00155f65u, 0x001afea2u, 0x0021c746u, 0x0029ebc7u,
+	0x0033a63au, 0x003f396bu, 0x004cf223u, 0x005d289au, 0x00704223u, 0x0086b30fu,
+	0x00a100ddu, 0x00bfc4c0u, 0x00e3ae80u, 0x010d87c8u, 0x013e37f9u, 0x0176c88du,
+	0x01b86a26u, 0x02047a64u, 0x025c8a9eu, 0x02c267aeu, 0x033822e5u, 0x03c01c79u,
+	0x045d0f8cu, 0x05122020u, 0x05e2eb51u, 0x06d39a1eu, 0x07e8f754u, 0x09288904u,
+	0x0a98ae36u, 0x0c40c194u, 0x0e2941eau, 0x105c0184u, 0x12e45db4u, 0x15cf7fedu,
+	0x192caa45u, 0x1d0d9170u, 0x2186c6d1u, 0x26b03599u, 0x2ca5b6b1u, 0x3387bfdcu,
+	0x3b7c3366u, 0x44af56e2u, 0x4f54f8d8u, 0x5ba9ceffu, 0x69f518a3u, 0x7a8a9394u,
+	0x8dccd511u, 0xa4301c39u, 0xbe3db87du, 0xdc9824ceu, 0xffffffffu,
+};
+
+static const u32 nac_hlg65_to_x32[65] = {
+	0x00000000u, 0x00055555u, 0x00155555u, 0x00300000u, 0x00555555u, 0x00855555u,
+	0x00c00000u, 0x01055555u, 0x01555555u, 0x01b00000u, 0x02155555u, 0x02855555u,
+	0x03000000u, 0x03855555u, 0x04155555u, 0x04b00000u, 0x05555555u, 0x06055555u,
+	0x06c00000u, 0x07855555u, 0x08555555u, 0x09300000u, 0x0a155555u, 0x0b055555u,
+	0x0c000000u, 0x0d055555u, 0x0e155555u, 0x0f300000u, 0x10555555u, 0x11855555u,
+	0x12c00000u, 0x14055555u, 0x15555555u, 0x16ba05a9u, 0x183f470du, 0x19e812b4u,
+	0x1bb7a74fu, 0x1db18f69u, 0x1fd9a851u, 0x223429abu, 0x24c5adacu, 0x27933a1du,
+	0x2aa24a2cu, 0x2df8d924u, 0x319d6e21u, 0x359728d2u, 0x39edcf65u, 0x3ea9ddc2u,
+	0x43d4961bu, 0x4978130cu, 0x4f9f5b58u, 0x5656777fu, 0x5daa8942u, 0x65a9e550u,
+	0x6e642f50u, 0x77ea7875u, 0x824f60dbu, 0x8da73bf8u, 0x9a083857u, 0xa78a8afbu,
+	0xb6489eb6u, 0xc65f47ceu, 0xd7edfc64u, 0xeb1711f1u, 0xffffffffu,
+};
+
+static void nac_ensure_oe_x32(void)
+{
+	int bin_num = 0, i, j;
+
+	if (READ_ONCE(nac_oe_x32_ready))
+		return;
+	nac_oe_x32[0] = 0u;
+	for (i = 1; i < 8; i++) {
+		bin_num++;
+		nac_oe_x32[i] = 1u << ((i - 1) + 4);
+	}
+	for (j = 11; j < 20; j++) {
+		for (i = 0; i < 4; i++) {
+			bin_num++;
+			nac_oe_x32[bin_num] = (1u << (j - 2)) * (u32)i + (1u << j);
+		}
+	}
+	for (j = 20; j < 31; j++) {
+		for (i = 0; i < 8; i++) {
+			bin_num++;
+			nac_oe_x32[bin_num] = (1u << (j - 3)) * (u32)i + (1u << j);
+		}
+	}
+	for (i = 0; i < 16; i++) {
+		bin_num++;
+		nac_oe_x32[bin_num] = (1u << 27) * (u32)i + (1u << 31);
+	}
+	nac_oe_x32[NAC_VPP_OE_POINTS - 1] = 0xffffffffu;
+	smp_wmb();
+	WRITE_ONCE(nac_oe_x32_ready, true);
+}
+
+static u16 nac_interp_oe149_u16(const u16 lut[NAC_VPP_OE_POINTS], u32 x)
+{
+	int lo = 0, hi = NAC_VPP_OE_POINTS - 1;
+	u32 x0, x1, span, dx;
+
+	while (hi - lo > 1) {
+		int mid = (lo + hi) >> 1;
+
+		if (nac_oe_x32[mid] <= x)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	x0 = nac_oe_x32[lo];
+	x1 = nac_oe_x32[hi];
+	if (x1 <= x0 || x <= x0)
+		return lut[lo];
+	if (x >= x1)
+		return lut[hi];
+	span = x1 - x0;
+	dx = x - x0;
+	if (lut[hi] >= lut[lo])
+		return (u16)(lut[lo] + (u32)div64_u64((u64)(lut[hi] - lut[lo]) * (u64)dx + (span >> 1), span));
+	return (u16)(lut[lo] - (u32)div64_u64((u64)(lut[lo] - lut[hi]) * (u64)dx + (span >> 1), span));
+}
+
+static u16 nac_interp_oe149_s32(const s32 lut[NAC_VPP_OE_POINTS], u32 x)
+{
+	int lo = 0, hi = NAC_VPP_OE_POINTS - 1;
+	u32 x0, x1, span, dx, v0, v1;
+
+	while (hi - lo > 1) {
+		int mid = (lo + hi) >> 1;
+
+		if (nac_oe_x32[mid] <= x)
+			lo = mid;
+		else
+			hi = mid;
+	}
+	v0 = (u32)clamp_t(s32, lut[lo], 0, 4095);
+	v1 = (u32)clamp_t(s32, lut[hi], 0, 4095);
+	x0 = nac_oe_x32[lo];
+	x1 = nac_oe_x32[hi];
+	if (x1 <= x0 || x <= x0)
+		return (u16)v0;
+	if (x >= x1)
+		return (u16)v1;
+	span = x1 - x0;
+	dx = x - x0;
+	if (v1 >= v0)
+		return (u16)(v0 + (u32)div64_u64((u64)(v1 - v0) * (u64)dx + (span >> 1), span));
+	return (u16)(v0 - (u32)div64_u64((u64)(v0 - v1) * (u64)dx + (span >> 1), span));
+}
+
+static void nac_record_active_vpp_scope(const u32 hist128[128],
+					const s32 ogain[NAC_VPP_OE_POINTS],
+					const u16 oetf[NAC_VPP_OE_POINTS],
+					bool is_hlg, int sm, int out_range,
+					u32 peak_nits, u32 avg_nits, u32 cut_cnt)
+{
+	u16 curve_tmp[65];
+	u32 unity = is_hlg ? 512u : 64u;
+	unsigned long flags;
+	int k;
+
+	nac_ensure_oe_x32();
+	for (k = 0; k < 65; k++) {
+		u32 x = is_hlg ? nac_hlg65_to_x32[k] : nac_pq65_to_x32[k];
+		u16 g = nac_interp_oe149_s32(ogain, x);
+		u64 u64_val = div64_u64((u64)x * (u64)g + (unity >> 1), unity);
+		u32 u_x = (u64_val > 0xffffffffULL) ? 0xffffffffu : (u32)u64_val;
+		u16 out12 = nac_interp_oe149_u16(oetf, u_x);
+
+		curve_tmp[k] = (out12 > 4095u) ? 4095u : out12;
+	}
+
+	spin_lock_irqsave(&nac_hist_lock, flags);
+	memcpy(nac_rt.last_hist, hist128, sizeof(nac_rt.last_hist));
+	memcpy(nac_rt.last_curve_65, curve_tmp, sizeof(nac_rt.last_curve_65));
+	nac_rt.last_hist_kind = 1;
+	nac_rt.last_hist_sm = sm;
+	nac_rt.last_hist_out_range = out_range;
+	nac_rt.last_hist_peak_nits = peak_nits;
+	nac_rt.last_hist_avg_nits = avg_nits;
+	nac_rt.last_hist_cut_count = cut_cnt;
+	nac_rt.last_hist_jiffies = jiffies;
+	nac_rt.last_hist_seq++;
+	spin_unlock_irqrestore(&nac_hist_lock, flags);
+}
+
+void nac_vpp_latch_hdr10p_gain(const unsigned int *gain149)
+{
+	int i;
+
+	if (!gain149)
+		return;
+	for (i = 0; i < NAC_VPP_OE_POINTS; i++) {
+		unsigned int g = gain149[i];
+
+		nac_rt.hw_hdr10p_ogain[i] = (s32)((g > 4095u) ? 4095u : g);
+	}
+	WRITE_ONCE(nac_rt.have_hdr10p_ogain, 1);
+}
+EXPORT_SYMBOL(nac_vpp_latch_hdr10p_gain);
 
 static DEFINE_MUTEX(nac_lut3d_hw_mtx);
 static struct work_struct nac_lut3d_sram_work;
@@ -422,6 +604,7 @@ EXPORT_SYMBOL(nac_vpp_on_vdin0_vsync);
 
 void nac_vpp_tmo_init(void)
 {
+	nac_ensure_oe_x32();
 	nac_rt.smooth_peak_q8 = 1000u << 8;
 	nac_rt.smooth_avg_q8 = 80u << 8;
 	nac_rt.lut3d_sram_slot = -1;
@@ -1320,6 +1503,15 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 		}
 		WRITE_ONCE(nac_rt.hdr10p_active, 0);
 		WRITE_ONCE(nac_rt.signal_mode, 7);
+		if ((nac_rt.frames % 6ULL) == 0ULL ||
+		    nac_rt.cut_count != nac_rt.last_hist_cut_count ||
+		    nac_rt.last_hist_seq == 0ULL)
+			nac_record_active_vpp_scope(hdr_hist[NUM_HDR_HIST - 1],
+						    lut_param.ogain_lut,
+						    use_live ? rl->oetf_lut : b->oetf_lut,
+						    false, 7, out_range,
+						    peak_nits, avg_nits,
+						    nac_rt.cut_count);
 		nac_rt.frames++;
 		nac_rt.last_vsync_jiffies = jiffies;
 		WRITE_ONCE(nac_rt.active, 1);
@@ -1455,11 +1647,76 @@ void nac_vpp_on_vsync_frame(struct vframe_s *vf, int source_format,
 	else
 		WRITE_ONCE(nac_rt.signal_mode, 2);
 
+	if ((nac_rt.frames % 6ULL) == 0ULL || scene_cut ||
+	    nac_rt.last_hist_seq == 0ULL || nac_rt.last_hist_kind != 1) {
+		const s32 *eff_ogain = (is_hdr10p && hdr10p_manual == 0 &&
+					READ_ONCE(nac_rt.have_hdr10p_ogain))
+				       ? nac_rt.hw_hdr10p_ogain
+				       : lut_param.ogain_lut;
+
+		nac_record_active_vpp_scope(hdr_hist[NUM_HDR_HIST - 1],
+					    eff_ogain, b->oetf_lut,
+					    is_hlg, READ_ONCE(nac_rt.signal_mode),
+					    out_range, peak_nits, avg_nits,
+					    nac_rt.cut_count);
+	}
+
 	nac_rt.frames++;
 	nac_rt.last_vsync_jiffies = jiffies;
 	WRITE_ONCE(nac_rt.active, 1);
 }
 EXPORT_SYMBOL(nac_vpp_on_vsync_frame);
+
+void nac_vpp_sample_telemetry_vsync(int source_format, bool is_dv_tunnel,
+				    const u16 *vdin_gamma64, u32 vdin_pixel_sum)
+{
+	unsigned long flags;
+	int sm, i;
+
+	if (READ_ONCE(nac_rt.active) &&
+	    !time_after(jiffies, nac_rt.last_vsync_jiffies + HZ / 4))
+		return;
+
+	nac_rt.telemetry_ticks++;
+	if ((nac_rt.telemetry_ticks % 6ULL) != 1ULL &&
+	    READ_ONCE(nac_rt.last_hist_kind) == 2)
+		return;
+
+	if (is_dv_tunnel)
+		sm = 7;
+	else if (source_format == HDRTYPE_SDR2020)
+		sm = 6;
+	else if (source_format == HDRTYPE_SDR)
+		sm = 1;
+	else if (source_format == HDRTYPE_HDR10PLUS)
+		sm = 3;
+	else if (source_format == HDRTYPE_HLG || source_format == HDRTYPE_CUVA_HLG)
+		sm = 4;
+	else if (source_format == HDRTYPE_HDR10 || source_format == HDRTYPE_CUVA_HDR)
+		sm = 2;
+	else
+		sm = 0;
+
+	spin_lock_irqsave(&nac_hist_lock, flags);
+	memset(nac_rt.last_hist, 0, sizeof(nac_rt.last_hist));
+	if (vdin_gamma64 && vdin_pixel_sum > 0u) {
+		for (i = 0; i < 64; i++)
+			nac_rt.last_hist[i] = (u32)vdin_gamma64[i];
+		nac_rt.last_hist_kind = 2;
+	} else {
+		nac_rt.last_hist_kind = 0;
+	}
+	for (i = 0; i < 65; i++)
+		nac_rt.last_curve_65[i] = (u16)((i * 4095 + 32) / 64);
+	nac_rt.last_hist_sm = sm;
+	nac_rt.last_hist_out_range = (sm == 1 || sm == 6) ? 0 : 1;
+	nac_rt.last_hist_peak_nits = (sm == 1 || sm == 6) ? 100u : (sm == 4 ? 1000u : 10000u);
+	nac_rt.last_hist_avg_nits = 0u;
+	nac_rt.last_hist_jiffies = jiffies;
+	nac_rt.last_hist_seq++;
+	spin_unlock_irqrestore(&nac_hist_lock, flags);
+}
+EXPORT_SYMBOL(nac_vpp_sample_telemetry_vsync);
 
 static void nac_load_lut3d_slot_to_sram_locked(int slot)
 {
@@ -2043,4 +2300,79 @@ ssize_t nac_rpu_raw_show(struct class *cla, struct class_attribute *attr, char *
 	}
 	spin_unlock_irqrestore(&nac_hw_rpu_lock, flags);
 	return (ssize_t)n;
+}
+
+ssize_t nac_vpp_hist_show(struct class *cla, struct class_attribute *attr, char *buf)
+{
+	static const char * const sig_names[] = {
+		"none", "sdr", "hdr10", "hdr10plus", "hlg", "lldv", "sdr2020", "tvled_dv"
+	};
+	u32 hist_snap[128];
+	u16 curve_snap[65];
+	u64 seq_snap, age_ms = 999999ULL;
+	unsigned long flags, j_snap;
+	int kind, sm, out_r, active, nbins, len, i;
+	u32 pk, av, cuts;
+
+	(void)cla;
+	(void)attr;
+	spin_lock_irqsave(&nac_hist_lock, flags);
+	seq_snap = nac_rt.last_hist_seq;
+	j_snap = nac_rt.last_hist_jiffies;
+	kind = nac_rt.last_hist_kind;
+	sm = clamp_t(int, nac_rt.last_hist_sm, 0, 7);
+	out_r = nac_rt.last_hist_out_range;
+	pk = nac_rt.last_hist_peak_nits;
+	av = nac_rt.last_hist_avg_nits;
+	cuts = nac_rt.last_hist_cut_count;
+	memcpy(hist_snap, nac_rt.last_hist, sizeof(hist_snap));
+	memcpy(curve_snap, nac_rt.last_curve_65, sizeof(curve_snap));
+	spin_unlock_irqrestore(&nac_hist_lock, flags);
+
+	if (seq_snap > 0ULL && !time_after(j_snap, jiffies))
+		age_ms = div64_u64((u64)(jiffies - j_snap) * 1000ULL, (u64)HZ);
+
+	active = READ_ONCE(nac_rt.active);
+	if (active && time_after(jiffies, nac_rt.last_vsync_jiffies + HZ / 2))
+		active = 0;
+
+	len = scnprintf(buf, PAGE_SIZE,
+		"seq=%llu\n"
+		"age_ms=%llu\n"
+		"active=%d\n"
+		"hist_kind=%d\n"
+		"signal_mode=%s\n"
+		"out_range=%s\n"
+		"peak_nits=%u\n"
+		"avg_nits=%u\n"
+		"cut_count=%u\n"
+		"genlock_en=%d\n"
+		"genlock_state=%d\n"
+		"genlock_err_lines=%d\n"
+		"walk_delay_ms=%u\n"
+		"bins=",
+		seq_snap,
+		age_ms,
+		active,
+		kind,
+		sig_names[sm],
+		out_r ? "hdr10_peak" : "sdr",
+		pk,
+		av,
+		cuts,
+		READ_ONCE(nac_cfg.genlock_en),
+		READ_ONCE(nac_gl.lock_state),
+		READ_ONCE(nac_gl.err_lines),
+		get_tvin_delay());
+
+	nbins = (kind == 1) ? 128 : ((kind == 2) ? 64 : 0);
+	for (i = 0; i < nbins && len < (int)PAGE_SIZE - 16; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - (size_t)len,
+				 i ? ",%u" : "%u", hist_snap[i]);
+	len += scnprintf(buf + len, PAGE_SIZE - (size_t)len, "\nhw_curve=");
+	for (i = 0; i < 65 && len < (int)PAGE_SIZE - 16; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - (size_t)len,
+				 i ? ",%u" : "%u", curve_snap[i]);
+	len += scnprintf(buf + len, PAGE_SIZE - (size_t)len, "\n");
+	return len;
 }

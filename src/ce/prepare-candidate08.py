@@ -56,6 +56,7 @@ def main() -> None:
         "static struct class_attribute amvecm_class_attrs[] = {\n"
         "\t__ATTR(nac_vpp_cfg, 0644, nac_vpp_cfg_show, nac_vpp_cfg_store),\n"
         "\t__ATTR(nac_vpp_status, 0444, nac_vpp_status_show, NULL),\n"
+        "\t__ATTR(nac_vpp_hist, 0444, nac_vpp_hist_show, NULL),\n"
         "\t__ATTR(nac_rpu_status, 0444, nac_rpu_status_show, NULL),\n"
         "\t__ATTR(nac_rpu_raw, 0444, nac_rpu_raw_show, NULL),\n",
     )
@@ -101,7 +102,9 @@ def main() -> None:
         "\t\tpanel_lumin = (int)nac_vpp_target_peak_nits();\n"
         "\thdr10_plus_ootf_gen(panel_lumin,\n"
         "\t\t\t    force_source_lumin,\n"
-        "\t\t\t    &hdr10pgen_param);\n",
+        "\t\t\t    &hdr10pgen_param);\n"
+        "\tif (vd_path == VD1_PATH)\n"
+        "\t\tnac_vpp_latch_hdr10p_gain(hdr10pgen_param.gain);\n",
     )
     replace_once(
         amvecm / "amcsc.c",
@@ -129,12 +132,17 @@ def main() -> None:
         "\t}\n"
         "\tif (cpu_after_eq(MESON_CPU_MAJOR_ID_G12A) &&\n"
         "\t    get_cpu_type() != MESON_CPU_MAJOR_ID_TL1 &&\n"
-        "\t    vd_path == VD1_PATH &&\n"
-        "\t    (nac_vpp_dtm_enabled() || nac_vpp_sdr_lut3d_enabled() || nac_vpp_post_lut3d_needs_service()))\n"
-        "\t\tnac_vpp_on_vsync_frame(vf, source_format[vd_path],\n"
-        "\t\t\t\t       hdr_process_mode[vd_path],\n"
-        "\t\t\t\t       hdr10_plus_process_mode[vd_path],\n"
-        "\t\t\t\t       vpp_index);\n",
+        "\t    vd_path == VD1_PATH) {\n"
+        "\t\tif (nac_vpp_dtm_enabled() || nac_vpp_sdr_lut3d_enabled() || nac_vpp_post_lut3d_needs_service())\n"
+        "\t\t\tnac_vpp_on_vsync_frame(vf, source_format[vd_path],\n"
+        "\t\t\t\t\t       hdr_process_mode[vd_path],\n"
+        "\t\t\t\t\t       hdr10_plus_process_mode[vd_path],\n"
+        "\t\t\t\t\t       vpp_index);\n"
+        "\t\tnac_vpp_sample_telemetry_vsync(source_format[vd_path],\n"
+        "\t\t\t\t\t       (vf && (vf->type_ext & 0x8000u)) || is_amdv_on(),\n"
+        "\t\t\t\t\t       vf ? vf->prop.hist.gamma : NULL,\n"
+        "\t\t\t\t\t       vf ? (vf->prop.hist.pixel_sum & 0x3fffffu) : 0u);\n"
+        "\t}\n",
     )
     replace_once(
         amvecm / "amcsc.c",

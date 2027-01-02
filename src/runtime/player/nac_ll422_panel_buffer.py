@@ -48,13 +48,19 @@ def track_paint(base, state_fd,shadow=None):
                 fcntl.flock(state_fd,fcntl.LOCK_UN)
 
         def paint(self,im):
-            self.changed(0,super().paint,im,visible=True)
+            v_now = getattr(self, "view", "menu")
+            v_code = 0 if v_now == "hidden" else (2 if v_now == "mini_hud" else 1)
+            self.changed(0,super().paint,im,visible=v_code)
 
         def clear_panel(self):
-            self.changed(0,super().clear_panel,visible=False)
+            self.changed(0,super().clear_panel,visible=0)
 
         def draw_usage(self):
             self.changed(1,super().draw_usage)
+
+        def draw_scope(self):
+            v_code = 2 if getattr(self, "view", "menu") == "mini_hud" else 1
+            self.changed(0,super().draw_scope,visible=v_code)
     return Panel
 
 
@@ -88,6 +94,13 @@ def panel_upload(stack,api,m,drm,geometry,marker,cached=False):
     for key,val in ((0x2800,0x2600),(0x2801,0x2600),(0x8e42,0x1905),(0x8e44,0x1903)):
         api("glTexParameteri",None,U,U,I)(0xde1,key,val)
     bind_panel(m,api,tex.value,(x,y,w,h),width=width,height=height)
+    m.panel_mode=1
+    m.panel_skipped=False
+    mini_w=min(w,576*scale)
+    mini_top_off=min(max(0,h-192*scale),336*scale)
+    mini_h=min(h-mini_top_off,192*scale)
+    mini_rect=(x,y+mini_top_off,mini_w,mini_h)
+    mini_origin=(0,mini_top_off)
     last=versions=None
     store=api("glPixelStorei",None,U,I)
     upload=api("glTexSubImage2D",None,U,I,I,I,I,I,U,U,P)
@@ -100,9 +113,22 @@ def panel_upload(stack,api,m,drm,geometry,marker,cached=False):
             return
         try:
             current=struct.unpack("=3Q",os.pread(state.fileno(),24,0))
-            skip=bool(skip_cleared and not current[2])
-            if skip!=getattr(m,"panel_skipped",False):
-                bind_panel(m,api,tex.value,(0,0,0,0) if skip else (x,y,w,h),width=width,height=height)
+            vis_code=int(current[2])
+            if skip_cleared and vis_code==0:
+                want_mode=0
+            elif vis_code==2:
+                want_mode=2
+            else:
+                want_mode=1
+            skip=(want_mode==0)
+            if want_mode!=getattr(m,"panel_mode",1) or skip!=getattr(m,"panel_skipped",False):
+                if want_mode==0:
+                    bind_panel(m,api,tex.value,(0,0,0,0),width=width,height=height)
+                elif want_mode==2:
+                    bind_panel(m,api,tex.value,mini_rect,origin=mini_origin,width=width,height=height)
+                else:
+                    bind_panel(m,api,tex.value,(x,y,w,h),width=width,height=height)
+                m.panel_mode=want_mode
                 m.panel_skipped=skip
                 last=None
                 versions=None

@@ -410,7 +410,7 @@ for width,height in ((1920,1080),(3840,2160)):
                 screen=Path(scratch)/'screen'
                 with patch.object(settings,'mapping_available',return_value=True), patch.object(backend,'mapping_available',return_value=True), patch.object(settings,'calibration_path',return_value=screen), patch.object(backend,'calibration_path',return_value=screen), patch.object(backend,'MAPPING_REQUEST',Path(scratch)/'map'), patch.object(settings,'display_route',return_value='原生直通'), patch.object(settings,'vpp_engine_active_value',return_value=False), patch.object(backend,'vpp_engine_active',return_value=False), patch.object(backend,'input_hdr_text',return_value='HDR10+（PQ）') as hdr:
                     ui.reload()
-                    assert [row[0] for row in ui.rows]==['映射开关',settings.DEFAULT_MAPPING_SWITCH,settings.VPP_LOW_LATENCY_SWITCH,'映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.LUT3D_SWITCH,settings.LUT3D_FILE_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.BD_COMPAT_SWITCH,settings.SYNC_SWITCH]
+                    assert [row[0] for row in ui.rows]==['映射开关',settings.DEFAULT_MAPPING_SWITCH,settings.VPP_LOW_LATENCY_SWITCH,'映射曲线','Gamma 修正','幕面亮度峰值','幕面黑位亮度',settings.DEPTH_SWITCH,settings.GAMUT_SWITCH,settings.LUT3D_SWITCH,settings.LUT3D_FILE_SWITCH,settings.EDID_SWITCH,*settings.HDR_SWITCHES,settings.BD_COMPAT_SWITCH,settings.SYNC_SWITCH,settings.OSD_SCOPE_SWITCH]
                     with patch.object(backend,"CONFIG_DIR",Path(scratch)/"cec-settings"):
                         ui.key(108)
                         while ui.rows[ui.index][0]!=settings.BD_COMPAT_SWITCH: ui.key(108)
@@ -445,7 +445,7 @@ for width,height in ((1920,1080),(3840,2160)):
                         ui.draw()
                         pixels=Image.frombytes("RGBA",(width,height),ui.fb[:],"raw","BGRA")
                         left=ui.x+(720+22)*z
-                        row_top,height_per_row=(45,25) if len(ui.rows)==17 else (47,27)
+                        row_top,height_per_row=(44,23) if len(ui.rows)>17 else ((45,25) if len(ui.rows)==17 else (47,27))
                         shown=len(ui.rows)
                         if _HAS_REAL_UI_TTF:
                             for j in range(shown):
@@ -658,7 +658,7 @@ for width,height in ((1920,1080),(3840,2160)):
                             assert ui.rows[ui.index][1]=="HDR10+ 自带曲线"
                     assert ui.detail is None
                     def _verify_tvled_osd_rows():
-                        for tv_vpp, tv_route, exp_len in ((False, "97³ RPU 映射", 18), (True, "VPP RPU 映射", 21)):
+                        for tv_vpp, tv_route, exp_len in ((False, "97³ RPU 映射", 19), (True, "VPP RPU 映射", 22)):
                             with patch.object(settings, "display_route", return_value=tv_route), \
                                  patch.object(backend, "display_route", return_value=tv_route), \
                                  patch.object(settings, "vpp_engine_active_value", return_value=tv_vpp), \
@@ -667,23 +667,33 @@ for width,height in ((1920,1080),(3840,2160)):
                                 assert len(ui.rows)==exp_len, (tv_route, len(ui.rows), [r[0] for r in ui.rows])
                                 assert settings.DV_RPU_MODE_SWITCH in [r[0] for r in ui.rows]
                                 assert settings.DV_TRIMS_SWITCH in [r[0] for r in ui.rows]
+                                assert ui.rows[-1][0] == settings.OSD_SCOPE_SWITCH
                                 for loc in ("zh-CN", "en"):
                                     ui.locale = loc
                                     ui.index = 0
                                     ui.draw()
-                                    if exp_len == 21:
+                                    if exp_len == 22:
                                         ui.index = 20
                                         ui.draw()
                                         assert ui.video_scroll == 0
+                                        ui.index = 21
+                                        ui.draw()
+                                        assert ui.video_scroll == 1
                                 if not tv_vpp:
-                                    with patch.dict(os.environ, {
-                                        "NIGHT_ARC_LL422_PLAYBACK": "1",
-                                        "NIGHT_ARC_PRESENT_SOCKET": "/run/night-arc-present/present.sock",
-                                    }), patch.object(backend, "locked_input", side_effect=AssertionError("locked_input called in GPU session")):
+                                    with patch.object(backend, "CONFIG_DIR", Path(scratch) / "scope-settings"), \
+                                         patch.dict(os.environ, {
+                                             "NIGHT_ARC_LL422_PLAYBACK": "1",
+                                             "NIGHT_ARC_PRESENT_SOCKET": "/run/night-arc-present/present.sock",
+                                         }), patch.object(backend, "locked_input", side_effect=AssertionError("locked_input called in GPU session")):
                                         saved_tab = ui.tab
-                                        for t_idx in (0, 1):
-                                            ui.tab = t_idx
-                                            ui.draw()
+                                        for smode in ("off", "status", "mini_hud"):
+                                            backend.set_osd_scope_mode(smode)
+                                            for t_idx in (0, 1):
+                                                ui.tab = t_idx
+                                                ui.draw()
+                                                if hasattr(ui, "draw_scope"):
+                                                    ui.draw_scope()
+                                        backend.set_osd_scope_mode("off")
                                         ui.tab = saved_tab
                                 ui.locale = "zh-CN"
                     _verify_tvled_osd_rows()

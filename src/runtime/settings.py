@@ -64,6 +64,8 @@ LUT3D_TRC_OPTIONS=getattr(backend,"LUT3D_TRC_OPTIONS",{"auto":"自动识别","bt
 LUT3D_TRC_LABELS=getattr(backend,"LUT3D_TRC_LABELS",{"bt1886":"BT.1886","gamma22":"Gamma 2.2","gamma24":"Gamma 2.4"})
 BD_COMPAT_SWITCH="碟机 1080p HDR 兼容"
 SYNC_SWITCH="音画同步（CEC+EDID）"
+OSD_SCOPE_SWITCH="实时光影示波器"
+OSD_SCOPE_OPTIONS=getattr(backend,"OSD_SCOPE_OPTIONS",{"off":"关闭","status":"状态栏展开","mini_hud":"观影迷你浮窗"})
 VPP_LOW_LATENCY_SWITCH="VPP 低延迟模式"
 VPP_OUTPUT_RANGE_SWITCH="VPP 输出动态范围"
 VPP_HIGHLIGHT_COLOR_SWITCH="高光色彩倾向"
@@ -121,6 +123,15 @@ def _backend_bool(name,default=False):
 def vpp_low_latency_mode_value():
     val=_backend_str("vpp_low_latency_mode","auto")
     return val if val in VPP_LOW_LATENCY_OPTIONS else "auto"
+
+def osd_scope_mode_value():
+    val=_backend_str("osd_scope_mode","off")
+    return val if val in OSD_SCOPE_OPTIONS else "off"
+
+def set_osd_scope_mode_value(mode):
+    fn=getattr(backend,"set_osd_scope_mode",None)
+    if not callable(fn): raise ValueError("当前固件不支持实时示波器设置")
+    return fn(mode)
 
 def set_vpp_low_latency_mode_value(mode):
     fn=getattr(backend,"set_vpp_low_latency_mode",None)
@@ -352,6 +363,7 @@ def option_text(key,value,slot_info=None):
     if key=="vpp_output_range": return VPP_OUTPUT_RANGE_OPTIONS.get(value,value)
     if key=="vpp_highlight_color": return VPP_HIGHLIGHT_COLOR_OPTIONS.get(value,value)
     if key=="vpp_adapt_speed": return VPP_ADAPT_SPEED_OPTIONS.get(value,value)
+    if key=="osd_scope_mode": return OSD_SCOPE_OPTIONS.get(value,value)
     if key in LUT3D_TRC_KEYS:
         if value=="auto":
             if slot_info is None:
@@ -548,6 +560,16 @@ def set_vpp_low_latency_request(mode):
         set_vpp_low_latency_mode_value(mode)
         return {"ok": True}
 
+def set_osd_scope_mode_request(mode):
+    if backend.CONFIG_DIR != _DEFAULT_CONFIG_DIR:
+        set_osd_scope_mode_value(mode)
+        return {"ok": True}
+    try:
+        return edid_request(("osd_scope_mode", mode))
+    except OSError:
+        set_osd_scope_mode_value(mode)
+        return {"ok": True}
+
 def toggle_power():
     powered="Powered: yes" in run("bluetoothctl","show")
     return ("蓝牙电源","开启" if powered else "关闭",command("bluetoothctl","power","off" if powered else "on"))
@@ -691,7 +713,8 @@ class Settings:
             elif TABS[self.tab]=="画面处理":
                 rows=video_rows()+[self.edid_control(),*hdr_rows(self.edid_state),
                                    (BD_COMPAT_SWITCH,"开启" if bluray_1080p_hdr_compat_enabled() else "关闭","bluray-1080p-hdr-compat"),
-                                   (SYNC_SWITCH,"开启" if cec_lipsync_enabled() else "关闭","cec-lipsync")]
+                                   (SYNC_SWITCH,"开启" if cec_lipsync_enabled() else "关闭","cec-lipsync"),
+                                   (OSD_SCOPE_SWITCH,OSD_SCOPE_OPTIONS.get(osd_scope_mode_value(),OSD_SCOPE_OPTIONS["off"]),"osd_scope_mode")]
             elif section=="服务":
                 on=subprocess.run(["systemctl","is-active","--quiet","sshd"]).returncode==0
                 rows=[("SSH","开启" if on else "关闭",functools.partial(ssh,not on))]
@@ -701,7 +724,7 @@ class Settings:
         if self.picker and (self.picker[1] in ("ordinary_curve","hdr10plus_choice","sdr_gamut",
                                                "vpp_low_latency_mode","vpp_output_range",
                                                "vpp_highlight_color","vpp_adapt_speed","lut3d_select",
-                                               "dv_rpu_mode","edid_switch")
+                                               "dv_rpu_mode","edid_switch","osd_scope_mode")
                             or self.picker[1] in LUT3D_TRC_KEYS
                             or (isinstance(self.picker[1],str) and self.picker[1].startswith("lut3d_slot:"))):
             if not rows or rows[self.index][2]!=self.picker[1]:
@@ -783,6 +806,8 @@ class Settings:
             elif k in ENTER:
                 if key=="vpp_low_latency_mode":
                     self.start(functools.partial(set_vpp_low_latency_request,options[self.choice]))
+                elif key=="osd_scope_mode":
+                    self.start(functools.partial(set_osd_scope_mode_request,options[self.choice]))
                 elif key=="edid_switch":
                     self.edid_state={}
                     self.edid_poll=None
@@ -990,6 +1015,11 @@ class Settings:
                     current=vpp_low_latency_mode_value()
                     self.choice=options.index(current)
                     self.picker=None,act,options
+                elif act=="osd_scope_mode":
+                    options=list(OSD_SCOPE_OPTIONS)
+                    current=osd_scope_mode_value()
+                    self.choice=options.index(current) if current in options else 0
+                    self.picker=None,act,options
                 elif act=="lut3d_select" or (isinstance(act,str) and act.startswith("lut3d_slot:")):
                     try:
                         screen=calibration_path()
@@ -1108,8 +1138,11 @@ class Settings:
                         try: self.inputs[os.open(p,os.O_RDONLY|os.O_NONBLOCK)]=p
                         except OSError: pass
             if now>=next_refresh:
-                next_refresh=now+.5
-                if not self.prepare_refresh(): continue
+                if not self.prepare_refresh():
+                    next_refresh=now+.5
+                    continue
+                scope_on=bool(callable(getattr(self,"scope_refresh_active",None)) and self.scope_refresh_active())
+                next_refresh=now+(.25 if scope_on else .5)
                 locale=ui_language.language()
                 language_changed=self.locale!=locale
                 if language_changed:
@@ -1117,11 +1150,18 @@ class Settings:
                     self.reload()
                 usage_changed=self.refresh_usage() if hasattr(self,"refresh_usage") else False
                 status_changed=self.refresh_overview() if hasattr(self,"refresh_overview") else False
-                if TABS[self.tab]!="系统设置" and not self.work:
+                if getattr(self,"view","menu")=="mini_hud":
+                    if language_changed:
+                        self.draw()
+                    elif hasattr(self,"draw_scope"):
+                        self.draw_scope()
+                elif TABS[self.tab]!="系统设置" and not self.work:
                     previous=self.rows
                     self.reload()
                     if self.rows!=previous or status_changed or language_changed: self.draw()
-                    elif usage_changed: self.draw_usage()
+                    else:
+                        if usage_changed: self.draw_usage()
+                        if scope_on and hasattr(self,"draw_scope"): self.draw_scope()
                 elif self.refresh_bluetooth(now) or status_changed or language_changed: self.draw()
                 elif usage_changed: self.draw_usage()
             ready=select.select(list(self.inputs),[],[],max(0,min(.2,next_refresh-time.monotonic())))[0]

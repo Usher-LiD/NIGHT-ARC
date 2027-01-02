@@ -329,6 +329,14 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
         rpu_bad_streak = 0
         last_applied_rpu_input = None
         last_published_rpu_key = None
+        last_rpu_bytes = b""
+        last_l5_bars = (0, 0, 0, 0)
+        scope_sampler = None
+        if args.playback:
+            from ui_status import GpuScopeSampler
+            nom_fps = (int(rate_s) / 100.0) if (rate_s.isdecimal() and int(rate_s) > 0) else 24.0
+            scope_sampler = GpuScopeSampler(adapter, W, H, PITCH, nominal_fps=nom_fps, is_tvled=is_tvled)
+            stack.callback(scope_sampler.close)
 
         # The test's explicitly qualified TX format is limited BT.2020 NC;
         # the already player-processed signal is interpreted as PQ, no DRM/RPU injected.
@@ -374,8 +382,9 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
             if update_panel is not None:
                 uploaded=update_panel(cached_panel or bool(stages and stages.fast))
             panel_open=(update_panel is not None) and not getattr(m,"panel_skipped",False)
+            full_panel_open=panel_open and int(getattr(m,"panel_mode",1))==1
             if hasattr(m,"set_tetra_gear"):
-                want_tetra=0 if (W>=3840 and (panel_open or getattr(m,"tetra_budget_backoff",False))) else m.base_use_tetra
+                want_tetra=0 if (W>=3840 and (full_panel_open or getattr(m,"tetra_budget_backoff",False))) else m.base_use_tetra
                 m.set_tetra_gear(want_tetra)
             if profile:
                 row["ui_bytes"]=uploaded or 0
@@ -392,10 +401,13 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                 row["map_queued_ns"]=clock()
                 del m.stage_mark
             with complete() as (_,signal,seen):
-                if (row is not None and report.get("presented",0)>=4 and hasattr(m,"note_frame_gpu_ms")
+                if (row is not None and report.get("presented",0)>=4
                         and "input_done_ns" in row and "gpu_start_ns" in row):
-                    m.note_frame_gpu_ms(((row["input_done_ns"]-row["gpu_start_ns"])+(seen-render_gpu_start_ns))/1e6,
-                                        panel_open=panel_open)
+                    frame_gpu_ms=((row["input_done_ns"]-row["gpu_start_ns"])+(seen-render_gpu_start_ns))/1e6
+                    if hasattr(m,"note_frame_gpu_ms"):
+                        m.note_frame_gpu_ms(frame_gpu_ms,panel_open=full_panel_open)
+                    if scope_sampler is not None:
+                        scope_sampler.note_gpu_ms(frame_gpu_ms)
                 return signal,seen
         # Exercise the real 12-bit program, statistics dispatch, LUT and each
         # AFBC target before the VDIN epoch starts. Release this private carrier
@@ -487,6 +499,7 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
         textures={}
         identities={}
         slot_top_maps={}
+        slot_full_maps={}
         @contextmanager
         def preimport(ctl, vdin_fd):
             nonlocal panel_child
@@ -502,7 +515,11 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         if key in identities.values():
                             raise RuntimeError("duplicate preimported slot")
                         textures[slot]=refs.enter_context(import_native_slot(api,dpy,fd,PITCH,H))
-                        if is_tvled:
+                        if args.playback:
+                            slot_full_maps[slot]=refs.enter_context(mmap.mmap(fd,PITCH*H,access=mmap.ACCESS_READ))
+                            if is_tvled:
+                                slot_top_maps[slot]=slot_full_maps[slot]
+                        elif is_tvled:
                             slot_top_maps[slot]=refs.enter_context(mmap.mmap(fd,top_map_bytes,access=mmap.ACCESS_READ))
                         identities[slot]=key
                         entries.append(dict(slot=slot,inode=stat.st_ino,start_ns=start,end_ns=clock()))
@@ -611,10 +628,14 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                         raise RuntimeError("claimed storage differs from preimported slot")
                 elif slot not in textures:
                     textures[slot]=image_refs.enter_context(import_native_slot(api,dpy,fd,PITCH,H))
-                    if is_tvled:
+                    if args.playback:
+                        slot_full_maps[slot]=image_refs.enter_context(mmap.mmap(fd,PITCH*H,access=mmap.ACCESS_READ))
+                        if is_tvled:
+                            slot_top_maps[slot]=slot_full_maps[slot]
+                    elif is_tvled:
                         slot_top_maps[slot]=image_refs.enter_context(mmap.mmap(fd,top_map_bytes,access=mmap.ACCESS_READ))
                 if is_tvled and slot in slot_top_maps:
-                    nonlocal rpu_ok_cnt, rpu_bad_streak, last_applied_rpu_input, last_published_rpu_key
+                    nonlocal rpu_ok_cnt, rpu_bad_streak, last_applied_rpu_input, last_published_rpu_key, last_rpu_bytes, last_l5_bars
                     fcntl.ioctl(fd, 0x40086200, struct.pack("=Q", 1))
                     try:
                         top_slice = slot_top_maps[slot][:top_read_bytes]
@@ -649,6 +670,8 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                             l5_l = l5_r = 0
                         if l5_t + l5_b >= H - 64:
                             l5_t = l5_b = 0
+                        last_rpu_bytes = rpu_payload_buf.raw[:plen]
+                        last_l5_bars = (l5_l, l5_r, l5_t, l5_b)
                         if hasattr(m, "set_tvled_frame_state"):
                             m.set_tvled_frame_state(True, int(rpu_meta_lines.value), (l5_l, l5_t, W - l5_r, H - l5_b))
                         if getattr(m, "frame_policy", None) is not None:
@@ -700,6 +723,47 @@ def run_trial(m, lib, dpy, fun, target_factory, fences):
                                     pass
                     else:
                         rpu_bad_streak += 1
+                if scope_sampler is not None and (idx % 6) == 0 and slot in slot_full_maps:
+                    pol = getattr(m, "frame_policy", None)
+                    st_pair = getattr(m, "style", None) or ("spline", "1.00")
+                    dr_pair = getattr(m, "display_range", None) or (100.0, 0.005)
+                    p_pq = C.c_float(0.0)
+                    a_pq = C.c_float(0.0)
+                    if not is_tvled and hasattr(m, "peak"):
+                        try:
+                            m.peak(m.ctx, C.byref(p_pq), C.byref(a_pq))
+                        except Exception:
+                            pass
+                    grid_n = 97 if getattr(m, "volume_rgba32f", False) else 81
+                    if not with_stats:
+                        r_lbl = "原生直通"
+                    elif is_tvled:
+                        r_lbl = f"{grid_n}³ RPU 映射"
+                    else:
+                        r_lbl = "81³ 映射"
+                    scope_sampler.maybe_capture(
+                        idx, fd, slot_full_maps[slot],
+                        meta_rows=int(rpu_meta_lines.value) if is_tvled else 0,
+                        l5_bars=last_l5_bars if is_tvled else (0, 0, 0, 0),
+                        rpu_bytes=last_rpu_bytes if is_tvled else None,
+                        rpu_mode=getattr(pol, "dv_rpu_mode", "dv_ref"),
+                        trims_on=(getattr(pol, "dv_trims", "on") != "off"),
+                        shot_hash=int(rpu_shot_hash.value) if is_tvled else 0,
+                        grid=grid_n,
+                        route_label=r_lbl,
+                        curve_name=str(st_pair[0]),
+                        gamma=float(st_pair[1]),
+                        dst_peak=float(dr_pair[0] or 100.0),
+                        dst_black=float(dr_pair[1] if dr_pair[1] is not None else 0.005),
+                        src_peak_pq=float(p_pq.value),
+                        src_avg_pq=float(a_pq.value),
+                        l1_avg_nits=float(rpu_info_arr[3]) if is_tvled else 0.0,
+                        l1_max_nits=float(rpu_info_arr[2]) if is_tvled else 0.0,
+                        dvfix_active=bool(is_tvled and rpu_bad_streak >= 12 and rpu_ok_cnt == 0),
+                        container=live_wire(),
+                        lut_slot=getattr(pol, "gamut_mode", "bt2020"),
+                        lut_active=bool(pol and pol.lut3d_spec[0]),
+                    )
                 row["gpu_start_ns"]=clock()
                 unpack(textures[slot])
                 queue_stats=(not is_tvled) and with_stats and not (stages and stages.probe)

@@ -46,6 +46,7 @@ VPP_HIGHLIGHT_COLOR_OPTIONS = {"vivid": "鲜艳保色", "natural": "电影自然
 VPP_ADAPT_SPEED_OPTIONS = {"normal": "标准", "calm": "沉稳防闪烁", "fast": "敏捷响应"}
 LUT3D_ENABLED_OPTIONS = {"on": "开启", "off": "关闭"}
 LUT3D_TRC_OPTIONS = {"auto": "自动识别", "bt1886": "BT.1886", "gamma22": "Gamma 2.2", "gamma24": "Gamma 2.4"}
+OSD_SCOPE_OPTIONS = {"off": "关闭", "status": "状态栏展开", "mini_hud": "观影迷你浮窗"}
 VPP_SCREEN_OPTIONS = {
     "dv_rpu_mode": DV_RPU_MODES,
     "dv_trims": DV_TRIMS_OPTIONS,
@@ -349,13 +350,17 @@ def snapshot():
     options_payload=dict(OPTIONS)
     options_payload.setdefault("default_mapping",DEFAULT_MAPPING_OPTIONS)
     options_payload.setdefault("vpp_low_latency_mode",VPP_LOW_LATENCY_OPTIONS)
+    options_payload.setdefault("osd_scope_mode",getattr(backend,"OSD_SCOPE_OPTIONS",OSD_SCOPE_OPTIONS))
     for key,mapping in VPP_SCREEN_OPTIONS.items():
         options_payload.setdefault(key,mapping)
+    osd_scope_mode=_backend_str("osd_scope_mode","off")
+    if osd_scope_mode not in OSD_SCOPE_OPTIONS:
+        osd_scope_mode="off"
     test=edid_test_status()
     with USAGE_LOCK:
         usage_sample=resources.sample()
     return dict(language=ui_language.language(), diagnosticsRecording=field_log.recording(), usage=usage_sample, lan=ui_status.network_status(), signal=signal, edid=edid, route=route, ready=attached and backend.mapping_available(),
-                panelVisible=ui_status.panel_visible(), cecLipSync=backend.cec_lipsync_enabled(),
+                panelVisible=ui_status.panel_visible(), osd_scope_mode=osd_scope_mode, cecLipSync=backend.cec_lipsync_enabled(),
                 cecLipSyncStatus=backend.cec_lipsync_status(),
                 lipsyncDelay=backend.lipsync_delay_summary(),
                 bluray1080pHdrCompat=backend.bluray_1080p_hdr_compat_enabled(),
@@ -492,6 +497,14 @@ def apply(data):
             fn(value)
         finally:
             _manual_edid_cache=(None,0,"unknown")
+    elif name in ("osd-scope-mode","osd_scope_mode"):
+        valid_scope=getattr(backend,"OSD_SCOPE_OPTIONS",OSD_SCOPE_OPTIONS)
+        if value not in valid_scope:
+            raise ValueError("无效的实时示波器显示模式")
+        fn=getattr(backend,"set_osd_scope_mode",None)
+        if not callable(fn):
+            raise ValueError("当前固件不支持实时示波器设置")
+        fn(value)
     elif name in ("vpp-genlock","vpp_genlock"):
         if value in ("on","off"):
             value=(value=="on")
@@ -669,11 +682,15 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(200,result)
                     finally:
                         HDMI_RESET.release()
-            elif self.path not in ("/api/state","/api/system","/api/dv-edid","/api/usage"):
+            elif self.path not in ("/api/state","/api/system","/api/dv-edid","/api/usage","/api/scope"):
                 return self.reply(404,{"error":"无此页面"})
             if method=="GET" and self.path=="/api/usage":
                 with USAGE_LOCK:
                     result=resources.sample()
+            elif method=="GET" and self.path=="/api/scope":
+                session()
+                fn=getattr(backend,"read_live_scope_snapshot",None)
+                result=fn(touch_lease=True) if callable(fn) else {"valid":False}
             elif method=="GET" and self.path=="/api/dv-edid":
                 with STATE_LOCK:
                     result=edid_test_status()

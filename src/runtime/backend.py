@@ -28,9 +28,13 @@ ALL_MAPPED_ROUTES = GPU_MAPPED_ROUTES + VPP_MAPPED_ROUTES
 VPP_POLICY_ENV = Path("/run/night-arc/vpp-policy.env")
 VPP_SYSFS_CFG = Path("/sys/class/amvecm/nac_vpp_cfg")
 VPP_SYSFS_STATUS = Path("/sys/class/amvecm/nac_vpp_status")
+VPP_SYSFS_HIST = Path("/sys/class/amvecm/nac_vpp_hist")
 RPU_SYSFS_STATUS = Path("/sys/class/amvecm/nac_rpu_status")
 RPU_SYSFS_RAW = Path("/sys/class/amvecm/nac_rpu_raw")
 LIVE_RPU_JSON = Path("/run/night-arc/rpu-live.json")
+SCOPE_LIVE_JSON = Path("/run/night-arc/scope-live.json")
+OSD_SCOPE_OPTIONS = {"off": "关闭", "status": "状态栏展开", "mini_hud": "观影迷你浮窗"}
+MINI_HUD_SENTINEL = "__mini_hud__"
 DVFIX_OVERRIDE_PATH = Path("/run/night-arc/dvfix-override")
 HDCP_DIAG_SYSFS = Path("/sys/class/hdmirx/hdmirx0/nac_hdcp_diag")
 HDCP_SESSION_LATCH = Path("/run/night-arc/hdcp-session-latched")
@@ -3566,3 +3570,730 @@ def status():
             ("allm",bool(diag.get("allm"))),
             ("vpp_genlock_status",vpp_genlock_status_text()),
             ("sink_hdr10_pq",sink_supports_hdr10_pq())]
+
+
+_DEFAULT_APPLIANCE_CONFIG_DIR = Path("/storage/.config/night-arc")
+_SCOPE_CURVE_SAMPLER_FN = False
+_SCOPE_CUBE_UV6_FN = False
+_CACHED_CUBE_POLY = {}
+_TX_HDR_DIM_CACHE = [0.0, False]
+_VPP_SCOPE_RINGS = {
+    "key": None,
+    "last_mono": 0.0,
+    "genlock": [],
+    "luma": [],
+    "shot_cuts": 0,
+    "last_shot_hash": None,
+    "prev_hist": None,
+}
+
+# Exact 128-bin luminance lookup from Amlogic T7 set_hdr2_v0.c (ST.2084 PQ uniform bins -> nits)
+_AML_HDR2_HIST_NITS = (
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 5,
+    5, 6, 7, 7, 8, 9, 10, 11, 12, 14, 15, 17, 18, 20, 22, 24,
+    26, 29, 31, 34, 37, 41, 44, 48, 52, 57, 62, 67, 72, 78, 85, 92,
+    99, 107, 116, 125, 135, 146, 158, 170, 183, 198, 213, 229, 247, 266, 287, 308,
+    332, 357, 384, 413, 445, 478, 514, 553, 594, 639, 686, 737, 792, 851, 915, 983,
+    1056, 1134, 1219, 1309, 1406, 1511, 1623, 1744, 1873, 2012, 2162, 2323, 2496, 2683, 2883, 3098,
+    3330, 3580, 3849, 4138, 4450, 4786, 5148, 5539, 5959, 6413, 6903, 7431, 8001, 8616, 9281, 10000,
+)
+
+
+def osd_scope_mode():
+    try:
+        mode = (CONFIG_DIR / "osd-scope-mode").read_text().strip()
+        if mode in OSD_SCOPE_OPTIONS:
+            return mode
+    except OSError:
+        pass
+    return "off"
+
+
+def set_osd_scope_mode(mode):
+    if mode not in OSD_SCOPE_OPTIONS:
+        raise ValueError("无效的实时示波器显示模式")
+    _atomic_write_text(CONFIG_DIR / "osd-scope-mode", mode + "\n")
+    env_panel = os.environ.get("NIGHT_ARC_PANEL_STATE")
+    if CONFIG_DIR == _DEFAULT_APPLIANCE_CONFIG_DIR or env_panel:
+        panel_path = Path(env_panel or "/run/night-arc-panel.json")
+        if mode == "mini_hud":
+            if (
+                not panel_path.exists()
+                and not panel_path.with_suffix(".hidden").exists()
+                and not bool(hdcp_diag().get("allm"))
+            ):
+                try:
+                    _atomic_write_text(panel_path, json.dumps([MINI_HUD_SENTINEL, 0, False, None]))
+                except OSError:
+                    pass
+        elif panel_path.is_file():
+            try:
+                cur = json.loads(panel_path.read_text())
+                if isinstance(cur, list) and cur and cur[0] == MINI_HUD_SENTINEL:
+                    _safe_unlink(panel_path)
+            except (OSError, ValueError):
+                pass
+    return mode
+
+
+def tx_hdr_dim_active():
+    now = time.monotonic()
+    if now - _TX_HDR_DIM_CACHE[0] < 0.45:
+        return _TX_HDR_DIM_CACHE[1]
+    eotf = fields("/sys/class/amhdmitx/amhdmitx0/config").get("EOTF", "").upper()
+    dim = eotf.startswith(("HDR", "HLG", "DOLBY", "DV", "PQ"))
+    _TX_HDR_DIM_CACHE[0] = now
+    _TX_HDR_DIM_CACHE[1] = dim
+    return dim
+
+
+def _load_scope_curve_sampler():
+    global _SCOPE_CURVE_SAMPLER_FN
+    if _SCOPE_CURVE_SAMPLER_FN is not False:
+        return _SCOPE_CURVE_SAMPLER_FN
+    for candidate in (Path(__file__).with_name("night-arc-map.so"), Path.cwd() / "night-arc-map.so"):
+        if candidate.is_file():
+            try:
+                pl_cand = candidate.with_name("libplacebo.so.387")
+                if pl_cand.is_file():
+                    ctypes.CDLL(str(pl_cand), mode=ctypes.RTLD_GLOBAL)
+                lib = ctypes.CDLL(str(candidate))
+            except OSError:
+                continue
+            if hasattr(lib, "nac_scope_sample_curve_65"):
+                fn = lib.nac_scope_sample_curve_65
+                fn.argtypes = [
+                    ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_char_p,
+                    ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+                    ctypes.c_double, ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_uint16),
+                    ctypes.POINTER(ctypes.c_uint16),
+                    ctypes.POINTER(ctypes.c_int32),
+                ]
+                fn.restype = ctypes.c_int
+                _SCOPE_CURVE_SAMPLER_FN = fn
+                return fn
+    _SCOPE_CURVE_SAMPLER_FN = None
+    return None
+
+
+def _load_scope_cube_uv6():
+    global _SCOPE_CUBE_UV6_FN
+    if _SCOPE_CUBE_UV6_FN is not False:
+        return _SCOPE_CUBE_UV6_FN
+    for candidate in (Path(__file__).with_name("night-arc-map.so"), Path.cwd() / "night-arc-map.so"):
+        if candidate.is_file():
+            try:
+                pl_cand = candidate.with_name("libplacebo.so.387")
+                if pl_cand.is_file():
+                    ctypes.CDLL(str(pl_cand), mode=ctypes.RTLD_GLOBAL)
+                lib = ctypes.CDLL(str(candidate))
+            except OSError:
+                continue
+            if hasattr(lib, "nac_scope_cube_gamut_uv6"):
+                fn = lib.nac_scope_cube_gamut_uv6
+                fn.argtypes = [
+                    ctypes.c_char_p, ctypes.c_size_t,
+                    ctypes.c_int, ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_uint16),
+                    ctypes.POINTER(ctypes.c_uint16),
+                ]
+                fn.restype = ctypes.c_int
+                _SCOPE_CUBE_UV6_FN = fn
+                return fn
+    _SCOPE_CUBE_UV6_FN = None
+    return None
+
+
+def _rgb_lin_to_cie1976_uv_py(rgb_lin, gamut_slot="bt2020"):
+    mats = {
+        "bt2020": (
+            0.6369580, 0.1446169, 0.1688810,
+            0.2627002, 0.6779981, 0.0593017,
+            0.0000000, 0.0280727, 1.0609851,
+        ),
+        "bt709": (
+            0.4123908, 0.3575843, 0.1804808,
+            0.2126390, 0.7151687, 0.0721923,
+            0.0193308, 0.1191948, 0.9505322,
+        ),
+        "dci_p3": (
+            0.4865709, 0.2656677, 0.1982173,
+            0.2289746, 0.6917385, 0.0792869,
+            0.0000000, 0.0451134, 1.0439444,
+        ),
+    }
+    m = mats.get(gamut_slot, mats["bt2020"])
+    r, g, b = max(0.0, float(rgb_lin[0])), max(0.0, float(rgb_lin[1])), max(0.0, float(rgb_lin[2]))
+    X = m[0] * r + m[1] * g + m[2] * b
+    Y = m[3] * r + m[4] * g + m[5] * b
+    Z = m[6] * r + m[7] * g + m[8] * b
+    den = X + 15.0 * Y + 3.0 * Z
+    if den <= 1e-9:
+        return [0.1978, 0.4683]
+    return [round(min(0.65, max(0.0, 4.0 * X / den)), 4), round(min(0.65, max(0.0, 9.0 * Y / den)), 4)]
+
+
+def _python_cube_gamut_uv6(raw_bytes, trc_code, gamut_slot):
+    """Pure-Python fallback for host x86_64 unit tests where ARM64 night-arc-map.so is not dlopen-able."""
+    text = bytes(raw_bytes).lstrip(b"\xef\xbb\xbf").decode("utf-8", errors="ignore")
+    size_3d = 0
+    dmin = [0.0, 0.0, 0.0]
+    dmax = [1.0, 1.0, 1.0]
+    lines = text.splitlines()
+    data_idx = None
+    for idx, line in enumerate(lines):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s[0] in "0123456789-+.":
+            data_idx = idx
+            break
+        parts = s.split()
+        if parts[0] == "LUT_3D_SIZE" and len(parts) >= 2 and parts[1].isdecimal():
+            size_3d = int(parts[1])
+        elif parts[0] == "DOMAIN_MIN" and len(parts) >= 4:
+            dmin = [float(x) for x in parts[1:4]]
+        elif parts[0] == "DOMAIN_MAX" and len(parts) >= 4:
+            dmax = [float(x) for x in parts[1:4]]
+    if size_3d < 2 or data_idx is None:
+        return None, None
+    toks = " ".join(lines[data_idx:]).split()
+    if len(toks) < size_3d * size_3d * size_3d * 3:
+        return None, None
+    exp = 2.2 if trc_code == 1 else 2.4
+    n1 = size_3d - 1
+
+    def node_rgb(ri, gi, bi):
+        # .cube standard order: R fastest, G middle, B slowest
+        base = ((bi * size_3d + gi) * size_3d + ri) * 3
+        return [
+            min(1.0, max(0.0, (float(toks[base + c]) - dmin[c]) / max(1e-6, dmax[c] - dmin[c])))
+            for c in range(3)
+        ]
+
+    verts_idx = ((n1, 0, 0), (n1, n1, 0), (0, n1, 0), (0, n1, n1), (0, 0, n1), (n1, 0, n1))
+    poly = []
+    for ri, gi, bi in verts_idx:
+        enc = node_rgb(ri, gi, bi)
+        lin = [v ** exp for v in enc]
+        poly.append(_rgb_lin_to_cie1976_uv_py(lin, gamut_slot))
+
+    gray65 = []
+    for k in range(65):
+        pos = (k / 64.0) * n1
+        i0 = min(n1 - 1, int(pos))
+        f = pos - i0
+        c0 = node_rgb(i0, i0, i0)
+        c1 = node_rgb(i0 + 1, i0 + 1, i0 + 1)
+        rgb = [c0[c] + (c1[c] - c0[c]) * f for c in range(3)]
+        y_enc = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+        gray65.append(round(min(1.0, max(0.0, y_enc)), 4))
+    return poly, gray65
+
+
+def lut3d_gamut_polygon(screen=None, slot=None):
+    """Return (6-vertex CIE 1976 u'v' polygon, 65-point neutral gray curve) for an active .cube slot."""
+    if screen is None:
+        try:
+            screen = calibration_path()
+        except (OSError, ValueError):
+            return None, None
+    if slot not in LUT3D_SLOTS:
+        return None, None
+    cpath = lut3d_slot_cube_path(screen, slot)
+    if not cpath.is_file():
+        return None, None
+    try:
+        st = cpath.stat()
+    except OSError:
+        return None, None
+    if not (0 < st.st_size <= LUT3D_MAX_BYTES):
+        return None, None
+    eff_trc = effective_lut3d_trc(screen, slot=slot)
+    trc_code = {"bt1886": 0, "gamma22": 1, "gamma24": 2}.get(eff_trc, 0)
+    # DCI-P3 mapped output rides in a BT.2020 container except when constrained to BT.709;
+    # the .cube in slot `dci_p3` or `bt2020` or `bt709` encodes primaries of that slot's gamut.
+    gamut_code = {"bt2020": 0, "bt709": 1, "dci_p3": 2}.get(slot, 0)
+    cache_key = (str(cpath), st.st_mtime_ns, st.st_size, trc_code, gamut_code)
+    cached = _CACHED_CUBE_POLY.get(slot)
+    if cached and cached[0] == cache_key:
+        return cached[1], cached[2]
+    try:
+        raw = cpath.read_bytes()
+    except OSError:
+        return None, None
+    fn = _load_scope_cube_uv6()
+    poly, gray65 = None, None
+    if fn is not None:
+        uv12 = (ctypes.c_uint16 * 12)()
+        g65 = (ctypes.c_uint16 * 65)()
+        try:
+            if fn(raw, len(raw), trc_code, gamut_code, uv12, g65) == 1:
+                poly = [[round(int(uv12[i * 2]) / 10000.0, 4), round(int(uv12[i * 2 + 1]) / 10000.0, 4)] for i in range(6)]
+                gray65 = [round(int(g65[k]) / 4095.0, 4) for k in range(65)]
+        except Exception:
+            poly, gray65 = None, None
+    if poly is None:
+        try:
+            poly, gray65 = _python_cube_gamut_uv6(raw, trc_code, slot)
+        except Exception:
+            poly, gray65 = None, None
+    if poly is not None:
+        _CACHED_CUBE_POLY[slot] = (cache_key, poly, gray65)
+    return poly, gray65
+
+
+def _nits_to_pq_py(nits):
+    v = min(1.0, max(0.0, float(nits) / 10000.0))
+    if v <= 0.0:
+        return 0.0
+    m1 = 2610.0 / 16384.0
+    m2 = 2523.0 / 4096.0 * 128.0
+    c1 = 3424.0 / 4096.0
+    c2 = 2413.0 / 4096.0 * 32.0
+    c3 = 2392.0 / 4096.0 * 32.0
+    ym = v ** m1
+    return ((c1 + c2 * ym) / (1.0 + c3 * ym)) ** m2
+
+
+def _nits_to_hlg_py(nits):
+    e = min(1.0, max(0.0, float(nits) / 1000.0))
+    if e <= 1.0 / 12.0:
+        return (3.0 * e) ** 0.5
+    return 0.17883277 * (12.0 * e - 0.28466892 if False else 0.0)
+
+
+def _hlg_oetf_01(norm_0_1000):
+    import math
+    e = min(1.0, max(0.0, float(norm_0_1000)))
+    if e <= 1.0 / 12.0:
+        return math.sqrt(3.0 * e)
+    return 0.17883277 * math.log(max(1e-9, 12.0 * e - 0.28466892)) + 0.55991073
+
+
+def vpp_hist_sysfs():
+    data = {
+        "seq": 0,
+        "active": 0,
+        "hist_kind": 0,
+        "signal_mode": "none",
+        "out_range": "sdr",
+        "is_hlg": 0,
+        "is_hdr10p": 0,
+        "is_tvled": 0,
+        "age_ms": 999999,
+        "peak_nits": 0,
+        "avg_nits": 0,
+        "dst_peak": 100,
+        "cut_count": 0,
+        "genlock_en": 0,
+        "genlock_state": 0,
+        "genlock_err_lines": 0,
+        "walk_delay_ms": 0,
+        "bins": [],
+        "curve65": [],
+    }
+    try:
+        raw = VPP_SYSFS_HIST.read_text()
+    except OSError:
+        return data
+    for tok in raw.split():
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        if k in ("bins", "hw_curve", "curve65"):
+            arr = [int(x) for x in v.split(",") if x.strip().lstrip("-").isdigit()]
+            data["bins" if k == "bins" else "curve65"] = arr
+        elif k in ("signal_mode", "out_range"):
+            data[k] = v.strip()
+        elif k in data:
+            try:
+                data[k] = int(v, 0)
+            except ValueError:
+                pass
+    sm = data["signal_mode"]
+    if sm == "hlg":
+        data["is_hlg"] = 1
+    elif sm == "hdr10plus":
+        data["is_hdr10p"] = 1
+    elif sm == "tvled":
+        data["is_tvled"] = 1
+    return data
+
+
+def _sample_fallback_curve_py(curve_name, src_peak, dst_peak, dst_black, gamma, out_hdr10_peak=False):
+    """Lightweight host-test fallback curve sampler when night-arc-map.so is unavailable."""
+    sp = max(float(dst_peak), float(src_peak or 1000.0), 100.0)
+    dp = max(20.0, float(dst_peak or 100.0))
+    db = max(0.0, float(dst_black or 0.005))
+    gm = max(0.5, min(2.0, float(gamma or 1.0)))
+    p_sp = max(0.05, _nits_to_pq_py(sp))
+    p_dp = _nits_to_pq_py(dp)
+    p_db = _nits_to_pq_py(max(db, 1e-4))
+    knee_pq = p_dp * 0.82
+    pts = []
+    for k in range(65):
+        x = k / 64.0
+        if curve_name == "clip":
+            yp = min(x, p_dp)
+        elif x <= knee_pq or p_sp <= p_dp:
+            yp = min(x, p_dp)
+        else:
+            t = min(1.0, (x - knee_pq) / max(1e-5, p_sp - knee_pq))
+            roll = t * (2.0 - t) if curve_name != "reinhard" else (t / (0.35 + 0.65 * t))
+            yp = knee_pq + (p_dp - knee_pq) * roll
+        if out_hdr10_peak:
+            pts.append(round(min(1.0, max(0.0, yp)), 4))
+        else:
+            # Normalize PQ [p_db .. p_dp] -> SDR code [0..1] with gamma adjustment
+            u = min(1.0, max(0.0, (yp - p_db) / max(1e-5, p_dp - p_db)))
+            if gm != 1.0 and u > 0.0:
+                u = u ** (1.0 / gm)
+            pts.append(round(u, 4))
+    return pts
+
+
+def read_live_scope_snapshot(*, touch_lease=False):
+    """Unified 4 Hz telemetry payload for Web Console (/api/scope) and 4K TV OSD.
+
+    CRITICAL SAFETY INVARIANT:
+    Never calls `locked_input()` inside an active GPU film session (`_in_gpu_film_session()`),
+    where VDIN/HDMIRX sysfs polling from the OSD/Web thread is prohibited.
+    """
+    from ui_status import touch_scope_lease
+    if touch_lease:
+        touch_scope_lease()
+
+    tx_dim = tx_hdr_dim_active()
+    route = display_route()
+    in_gpu_sess = _in_gpu_film_session()
+
+    # 1. GPU 97^3 / 81^3 session: consume atomic /run/night-arc/scope-live.json published by Cortex-A53 worker
+    if in_gpu_sess or is_gpu_mapped_route(route):
+        snap = None
+        try:
+            if SCOPE_LIVE_JSON.is_file():
+                cand = json.loads(SCOPE_LIVE_JSON.read_text(encoding="utf-8"))
+                age_ms = (time.monotonic_ns() // 1_000_000) - int(cand.get("ts_mono_ms") or 0)
+                if isinstance(cand, dict) and -500 <= age_ms <= 2200:
+                    snap = cand
+        except (OSError, ValueError, TypeError):
+            snap = None
+
+        if snap is not None:
+            snap["tx_hdr_dim"] = tx_dim
+            snap["route"] = route
+            cie = snap.setdefault("cie_uv", {})
+            l_slot = cie.get("lut_slot") or ""
+            if cie.get("lut_active") and l_slot in LUT3D_SLOTS:
+                poly, _ = lut3d_gamut_polygon(slot=l_slot)
+                cie["lut_polygon_uv"] = poly
+            else:
+                cie["lut_polygon_uv"] = None
+            return snap
+
+        # GPU session warming up or first 250 ms after lease activation
+        rpu_ov = live_rpu_telemetry()
+        is_tvl = route in ("97³ RPU 映射", "81³ RPU 映射") or bool(rpu_ov.get("active"))
+        grid_n = 97 if route == "97³ RPU 映射" else 81
+        lin_id = [round(k / 64.0, 4) for k in range(65)]
+        return {
+            "ts_mono_ms": time.monotonic_ns() // 1_000_000,
+            "valid": False,
+            "route": route,
+            "engine": "gpu",
+            "domain": "pq",
+            "tx_hdr_dim": tx_dim,
+            "hdcp_protected": False,
+            "dvfix_active": bool(rpu_ov.get("dvfix_active")),
+            "hdr10plus_active": False,
+            "grid": grid_n,
+            "fps_nominal": 24.0,
+            "period_ms": 41.67,
+            "budget_ms": 40.17,
+            "hyst_ms": 30.47,
+            "gpu_ms_ring": [],
+            "genlock_lines_ring": [],
+            "luma_timeline_ring": [],
+            "hist_128": [0.0] * 128,
+            "parade_64": {"avail": False},
+            "cie_uv": {"avail": False, "container": "bt2020", "lut_slot": "", "lut_active": False, "lut_polygon_uv": None, "samples": []},
+            "curve": {
+                "mode": str(rpu_ov.get("rpu_mode") or "dv_ref") if is_tvl else "spline",
+                "curve_name": "spline",
+                "trims_enabled": bool(rpu_ov.get("trims_enabled", True)),
+                "gamma": 1.0,
+                "target_peak_nits": 100.0,
+                "target_black_nits": 0.005,
+                "l1_min_nits": 0.005,
+                "l1_avg_nits": float(rpu_ov.get("l1_avg_nits") or 0.0),
+                "l1_max_nits": float(rpu_ov.get("l1_peak_nits") or 1000.0),
+                "knee_nits": 65.0,
+                "shot_cuts": 0,
+                "frame0_sync": is_tvl,
+                "l5_bars": list(rpu_ov.get("l5_bars") or [0, 0, 0, 0]),
+                "l5_clamp_active": False,
+                "rpu_math": [0] * 12,
+                "pts_active_65": lin_id,
+                "pts_ref_65": lin_id,
+            },
+        }
+
+    # 2. VPP Hardware Engine (R07-R10) & Native Passthrough (R11 SDR / R12 HDR) & Waiting
+    rx = locked_input()
+    hdr_lbl = input_hdr_text(rx) if rx else "—"
+    rate_s = (rx or {}).get("Frame Rate", "")
+    fps = (int(rate_s) / 100.0) if (rate_s.isdecimal() and int(rate_s) > 0) else 60.0
+    has_signal = bool(rx) and rate_s.isdecimal() and int(rate_s) > 0
+    diag = hdcp_diag()
+    hdcp_on = bool(diag.get("hdcp_sts") or diag.get("handshake_active"))
+    vst = vpp_status()
+    vhist = vpp_hist_sysfs()
+    rpu_ov = live_rpu_telemetry()
+
+    screen = None
+    edid = None
+    try:
+        edid = downstream_edid()
+        screen = CONFIG_DIR / "screens" / hashlib.sha256(edid).hexdigest()
+    except (OSError, ValueError):
+        screen = None
+
+    if screen is not None:
+        plus_c, ord_c = curve_settings(screen)
+        _, gamma_s = mapping_style(screen, (plus_c, ord_c))
+        is_hdr10p_sig = (hdr_lbl == "HDR10+（PQ）") or bool(vhist.get("is_hdr10p"))
+        curve_name = ("st2094-40" if plus_c == "source" else plus_c) if is_hdr10p_sig else ord_c
+        if curve_name not in TONE_CURVES:
+            curve_name = ord_c if ord_c in TONE_CURVES else "spline"
+        gamma_val = float(gamma_s)
+        pk_s = calibration_value(screen, "peak")
+        bk_s = calibration_value(screen, "black")
+        dst_peak = float(pk_s) if pk_s else 100.0
+        dst_black = float(bk_s) if bk_s else 0.005
+        rpu_mode = calibration_value(screen, "dv_rpu_mode") or "dv_ref"
+        trims_on = (calibration_value(screen, "dv_trims") or "on") != "off"
+        out_range_str = effective_vpp_output_range(screen, edid)
+    else:
+        curve_name = "spline"
+        gamma_val = 1.0
+        dst_peak = float(vhist.get("dst_peak") or 100.0)
+        dst_black = 0.005
+        rpu_mode = "dv_ref"
+        trims_on = True
+        out_range_str = "sdr"
+
+    vpp_mapped = is_vpp_mapped_route(route)
+    is_tvled = (route == "VPP RPU 映射") or bool(vhist.get("is_tvled")) or (hdr_lbl == "Dolby Vision（TV-LED）")
+    is_hlg = (hdr_lbl == "HLG") or bool(vhist.get("is_hlg"))
+    is_hdr10p = (hdr_lbl == "HDR10+（PQ）") or bool(vhist.get("is_hdr10p"))
+    is_sdr_sig = has_signal and (hdr_lbl in ("SDR", "—", "")) and not vpp_mapped
+    domain = "sdr" if is_sdr_sig else ("hlg" if is_hlg else "pq")
+
+    l_slot, route_stage = resolve_active_lut3d_slot(screen, edid=edid, rx=rx, route=route)
+    l_slot = l_slot or ""
+    lut_master_on = (screen is not None) and ((calibration_value(screen, "lut3d_enabled") or "on") != "off")
+    lut_active = (
+        lut_master_on
+        and route_stage in ("vpp_hybrid_17", "vpp_direct_17", "gpu_65")
+        and l_slot in LUT3D_SLOTS
+        and lut3d_slot_cube_path(screen, l_slot).is_file()
+    )
+    poly_uv, cube_gray65 = (lut3d_gamut_polygon(screen, l_slot) if lut_active else (None, None))
+    container = "bt2020" if (out_range_str == "hdr10_peak" or l_slot in ("bt2020", "dci_p3") or (_is_sdr2020_passthrough(rx) if is_sdr_sig else not vpp_mapped)) else "bt709"
+    if vpp_mapped and out_range_str != "hdr10_peak":
+        det_m = mapped_route_details()
+        if isinstance(det_m, dict) and det_m.get("wire_primaries") in ("bt709", "bt2020"):
+            container = det_m["wire_primaries"]
+
+    # Reset temporal rings cleanly on route/signal change or stale gap
+    now_mono = time.monotonic()
+    ring_key = (route, hdr_lbl, domain)
+    if _VPP_SCOPE_RINGS["key"] != ring_key or (now_mono - _VPP_SCOPE_RINGS["last_mono"]) > 3.5:
+        _VPP_SCOPE_RINGS["key"] = ring_key
+        _VPP_SCOPE_RINGS["genlock"] = []
+        _VPP_SCOPE_RINGS["luma"] = []
+        _VPP_SCOPE_RINGS["shot_cuts"] = 0
+        _VPP_SCOPE_RINGS["last_shot_hash"] = None
+        _VPP_SCOPE_RINGS["prev_hist"] = None
+    _VPP_SCOPE_RINGS["last_mono"] = now_mono
+
+    hist_norm = [0.0] * 128
+    h_kind = int(vhist.get("hist_kind") or 0)
+    raw_bins = vhist.get("bins") or []
+    age_val = vhist.get("age_ms")
+    age_ms_i = int(age_val) if isinstance(age_val, int) else 999999
+    hist_fresh = has_signal and (0 <= age_ms_i <= 1200) and len(raw_bins) >= 64
+    if hist_fresh:
+        if h_kind == 1 and len(raw_bins) >= 128:
+            if is_hlg:
+                remapped = [0.0] * 128
+                for bi in range(128):
+                    cnt = float(raw_bins[bi])
+                    if cnt <= 0:
+                        continue
+                    hv = _hlg_oetf_01(_AML_HDR2_HIST_NITS[bi] / 1000.0)
+                    ti = min(127, max(0, int(round(hv * 127.0))))
+                    remapped[ti] += cnt
+                mx = max(remapped) or 1.0
+                hist_norm = [round(v / mx, 4) for v in remapped]
+            else:
+                mx = max(raw_bins[:128]) or 1
+                hist_norm = [round(raw_bins[i] / mx, 4) for i in range(128)]
+        elif len(raw_bins) >= 64:
+            exp128 = []
+            for k in range(64):
+                v0 = float(raw_bins[k])
+                v1 = float(raw_bins[min(63, k + 1)])
+                exp128.append(v0)
+                exp128.append(0.5 * (v0 + v1))
+            mx = max(exp128) or 1.0
+            hist_norm = [round(v / mx, 4) for v in exp128]
+
+    src_peak = float(vhist.get("peak_nits") or vst.get("peak_nits") or 0.0)
+    src_avg = float(vhist.get("avg_nits") or vst.get("avg_nits") or 0.0)
+    if is_tvled and rpu_ov.get("active"):
+        if float(rpu_ov.get("l1_peak_nits") or 0) > 0:
+            src_peak = float(rpu_ov["l1_peak_nits"])
+        if float(rpu_ov.get("l1_avg_nits") or 0) > 0:
+            src_avg = float(rpu_ov["l1_avg_nits"])
+    if src_peak <= 0.0:
+        src_peak = 100.0 if is_sdr_sig else 1000.0
+    if src_avg <= 0.0:
+        src_avg = 35.0 if is_sdr_sig else 120.0
+
+    if has_signal:
+        if is_tvled and rpu_ov.get("shot_hash"):
+            sh = rpu_ov.get("shot_hash")
+            if _VPP_SCOPE_RINGS["last_shot_hash"] is not None and sh != _VPP_SCOPE_RINGS["last_shot_hash"]:
+                _VPP_SCOPE_RINGS["shot_cuts"] += 1
+            _VPP_SCOPE_RINGS["last_shot_hash"] = sh
+        elif hist_fresh:
+            tot = sum(hist_norm)
+            prev_h = _VPP_SCOPE_RINGS["prev_hist"]
+            if prev_h is not None and tot > 0:
+                if sum(abs(a - b) for a, b in zip(hist_norm, prev_h)) >= tot * 0.42:
+                    _VPP_SCOPE_RINGS["shot_cuts"] += 1
+            _VPP_SCOPE_RINGS["prev_hist"] = hist_norm
+
+        gl_err = int(vst.get("genlock_err_lines") or 0)
+        _VPP_SCOPE_RINGS["genlock"].append(gl_err)
+        if len(_VPP_SCOPE_RINGS["genlock"]) > 60:
+            _VPP_SCOPE_RINGS["genlock"] = _VPP_SCOPE_RINGS["genlock"][-60:]
+        _VPP_SCOPE_RINGS["luma"].append([int(round(src_peak)), int(round(src_avg))])
+        if len(_VPP_SCOPE_RINGS["luma"]) > 60:
+            _VPP_SCOPE_RINGS["luma"] = _VPP_SCOPE_RINGS["luma"][-60:]
+
+    lin_id = [round(k / 64.0, 4) for k in range(65)]
+    pts_act = list(lin_id)
+    pts_ref = list(lin_id)
+    rpu_math_list = [0] * 12
+    knee_nits = round(dst_peak * 0.65, 1)
+    l1_min_nits = 0.005
+    out_hdr10_pk = 1 if (vpp_mapped and out_range_str == "hdr10_peak") else 0
+
+    if vpp_mapped:
+        raw_c65 = vhist.get("curve65") or []
+        have_hw_c65 = bool(vhist.get("active")) and len(raw_c65) == 65 and any(v > 0 for v in raw_c65)
+        if have_hw_c65:
+            pts_act = [round(min(4095, max(0, int(v))) / 4095.0, 4) for v in raw_c65]
+
+        c_sampler = _load_scope_curve_sampler()
+        if c_sampler is not None:
+            rpu_bytes = b""
+            if is_tvled and RPU_SYSFS_RAW.exists():
+                rst = rpu_sysfs_status()
+                if rst.get("valid") == 1 and 71 <= int(rst.get("len") or 0) <= 1024:
+                    try:
+                        rpu_bytes = RPU_SYSFS_RAW.read_bytes()[: int(rst["len"])]
+                    except OSError:
+                        rpu_bytes = b""
+            rmode_i = {"dv_ref": 1, "custom": 2, "hybrid": 3}.get(rpu_mode, 1) if (is_tvled and rpu_bytes) else 0
+            c_act_buf = (ctypes.c_uint16 * 65)()
+            c_ref_buf = (ctypes.c_uint16 * 65)()
+            r_math_buf = (ctypes.c_int32 * 12)()
+            try:
+                ok = c_sampler(
+                    ctypes.c_char_p(rpu_bytes) if rpu_bytes else None,
+                    len(rpu_bytes),
+                    rmode_i,
+                    1 if trims_on else 0,
+                    curve_name.encode("ascii", "ignore") or b"spline",
+                    float(src_peak), float(src_avg),
+                    float(dst_peak), float(dst_black),
+                    float(gamma_val), out_hdr10_pk,
+                    c_act_buf, c_ref_buf, r_math_buf,
+                )
+            except Exception:
+                ok = 0
+            if ok == 1:
+                if not have_hw_c65:
+                    pts_act = [round(int(c_act_buf[k]) / 4095.0, 4) for k in range(65)]
+                pts_ref = [round(int(c_ref_buf[k]) / 4095.0, 4) for k in range(65)]
+                rpu_math_list = [int(r_math_buf[k]) for k in range(12)]
+                knee_nits = round(rpu_math_list[11] / 10.0, 1)
+                if rmode_i > 0 and rpu_math_list[0] >= 0:
+                    from ui_status import pq_to_nits
+                    l1_min_nits = pq_to_nits(rpu_math_list[0] / 4095.0)
+        elif not have_hw_c65:
+            pts_act = _sample_fallback_curve_py(curve_name, src_peak, dst_peak, dst_black, gamma_val, bool(out_hdr10_pk))
+            pts_ref = list(pts_act)
+    elif is_sdr_sig and lut_active and cube_gray65:
+        pts_act = list(cube_gray65)
+        pts_ref = list(lin_id)
+
+    period_ms = round(1000.0 / max(1.0, fps), 2)
+    return {
+        "ts_mono_ms": time.monotonic_ns() // 1_000_000,
+        "valid": has_signal,
+        "route": route if has_signal else "等待信号",
+        "engine": "vpp" if vpp_mapped else "passthrough",
+        "domain": domain,
+        "output_range": out_range_str if vpp_mapped else ("sdr" if is_sdr_sig else "hdr_passthrough"),
+        "tx_hdr_dim": tx_dim,
+        "hdcp_protected": hdcp_on,
+        "dvfix_active": bool(rpu_ov.get("dvfix_active")),
+        "hdr10plus_active": is_hdr10p,
+        "grid": 17 if (vpp_mapped or lut_active) else 0,
+        "fps_nominal": round(fps, 3),
+        "period_ms": period_ms,
+        "budget_ms": round(period_ms - 1.5, 2),
+        "hyst_ms": round(period_ms - 11.2, 2),
+        "gpu_ms_ring": [],
+        "genlock_lines_ring": list(_VPP_SCOPE_RINGS["genlock"]),
+        "genlock_ppm": int(vst.get("genlock_ppm") or 0),
+        "genlock_locked": bool(vst.get("genlock_locked")),
+        "luma_timeline_ring": list(_VPP_SCOPE_RINGS["luma"]),
+        "hist_128": hist_norm,
+        "parade_64": {"avail": False},
+        "cie_uv": {
+            "avail": False,
+            "container": container,
+            "lut_slot": l_slot,
+            "lut_active": lut_active,
+            "lut_polygon_uv": poly_uv,
+            "samples": [],
+        },
+        "curve": {
+            "mode": (rpu_mode if is_tvled else ("st2094-40" if (is_hdr10p and screen and curve_settings(screen)[0] == "source") else curve_name)) if vpp_mapped else ("lut3d_sdr" if (is_sdr_sig and lut_active) else "passthrough"),
+            "curve_name": curve_name,
+            "trims_enabled": trims_on,
+            "gamma": round(gamma_val, 3),
+            "target_peak_nits": round(dst_peak, 1),
+            "target_black_nits": round(dst_black, 4),
+            "l1_min_nits": round(l1_min_nits, 4),
+            "l1_avg_nits": round(src_avg, 1),
+            "l1_max_nits": round(src_peak, 1),
+            "knee_nits": knee_nits,
+            "shot_cuts": int(_VPP_SCOPE_RINGS["shot_cuts"]),
+            "frame0_sync": bool(vpp_mapped and is_tvled and rpu_ov.get("active")),
+            "l5_bars": list(rpu_ov.get("l5_bars") or [0, 0, 0, 0]),
+            "l5_clamp_active": False,
+            "rpu_math": rpu_math_list,
+            "pts_active_65": pts_act,
+            "pts_ref_65": pts_ref,
+        },
+    }

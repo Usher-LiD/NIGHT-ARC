@@ -7,7 +7,11 @@
 <main><div id="console"><nav aria-label="主导航"><button data-tab="status">当前状态</button><button data-tab="picture">画面处理</button><button data-tab="system">系统设置</button></nav>
 <div class="head"><h1 id="title"></h1><div class="head-tools"><small id="online"></small><label class="osd-control"><input id="tvOsd" type="checkbox" role="switch" disabled><span>显示电视 OSD</span></label></div></div>
 <section class="signal" aria-label="实际信号链"><div class="cell"><span class="label">HDMI 输入</span><strong id="inTiming"></strong><small id="inFormat"></small></div><div class="cell"><span class="label">当前处理</span><strong id="route"></strong><small id="processInfo"></small></div><div class="cell"><span class="label">HDMI 输出</span><strong id="outTiming"></strong><small id="outFormat"></small></div></section>
-<section id="status"><div class="panel"><h2>局域网</h2><p id="lan">—</p><div id="usage">
+<section id="status"><div class="scope-deck" id="nacScopeDeck" aria-label="实时光影遥测示波器">
+<div class="panel scope-card"><div class="scope-head"><h3>亮度直方图 &amp; 动态曲线</h3><small id="scopeHistMeta">等待信号</small></div><canvas id="scopeHistCanvas" width="380" height="210"></canvas></div>
+<div class="panel scope-card"><div class="scope-head"><h3 id="scopeParadeTitle">RGB 三通道分量示波器</h3><small id="scopeParadeMeta">Parade</small></div><canvas id="scopeParadeCanvas" width="380" height="210"></canvas></div>
+<div class="panel scope-card"><div class="scope-head"><h3 id="scopeCieTitle">色域矢量 &amp; 帧预算示波器</h3><small id="scopeCieMeta">CIE 1976 u'v'</small></div><div class="scope-dual"><canvas id="scopeCieCanvas" width="180" height="210"></canvas><canvas id="scopeTimingCanvas" width="190" height="210"></canvas></div></div>
+</div><div class="panel"><h2>局域网</h2><p id="lan">—</p><div id="usage">
 <label for="cpuMeter"><span id="cpuLabel">CPU (A73 — / A53 —)</span> <progress id="cpuMeter" max="100" value="0"></progress> <output id="cpuValue">—</output></label>
 <label for="gpuMeter"><span id="gpuLabel">GPU (—)</span> <progress id="gpuMeter" max="100" value="0"></progress> <output id="gpuValue">—</output></label>
 <label for="memoryMeter"><span id="memoryLabel">内存</span> <progress id="memoryMeter" max="100" value="0"></progress> <output id="memoryValue">—</output></label>
@@ -16,7 +20,15 @@
 </details><div class="panel"><div class="line"><div><h3>HDCP 状态</h3><small id="allmBadge" hidden>ALLM 游戏低延迟</small></div><strong id="hdcpStatus">—</strong></div><div class="line row-sep" id="genlockStatusRow" hidden><div><h3>Genlock 锁相与延迟</h3></div><strong id="genlockStatus">—</strong></div><div class="line row-sep" id="rpuStatusRow" hidden><div><h3>杜比 RPU 动态元数据</h3><small id="rpuStatusHint"></small></div><strong id="rpuStatus">—</strong></div></div><div class="panel"><div class="line"><div><h3>建议前端音频延迟</h3><small>无功放场景可直接参考此值设置播放器音频延迟</small></div><strong id="statusDelay">—</strong></div></div><div class="panel"><div class="line"><div><h3>幕面标定</h3><p id="summaryCal"></p></div><button data-tab="picture">调整画面</button></div></div>
 <details><summary>现场诊断</summary><p id="recorderState" role="status"></p><div class="row"><label for="incidentNote">现象（可选）</label><input id="incidentNote" type="text" maxlength="160"></div>
 <div class="actions"><button id="incidentMark">标记刚才的问题</button><button id="diagnosticDownload">下载诊断日志</button></div><p id="incidentReceipt" role="status"></p></details></section>
-<section id="picture" hidden><div class="grid"><div class="panel"><h2>映射</h2><div class="row"><span>处理模式</span><div class="switch"><button id="bypass">原生直通</button><button id="map">逐帧映射</button></div></div><p class="hint" id="mapHint"></p>
+<section id="picture" hidden><div class="panel curve-inspector" id="nacCurveInspector" aria-label="动态色调曲线与高光滚降检视窗">
+<div class="line curve-head"><div><h2>动态色调曲线 &amp; 高光滚降检视</h2><small id="curveInspectorSub">实时叠加片源亮度分布 · 切换下方参数零延迟预览</small></div><div class="actions"><button type="button" id="scopeFreezeBtn" aria-pressed="false">冻结镜头直方图</button></div></div>
+<canvas id="curveInspectorCanvas" width="820" height="248"></canvas>
+<div class="kpi-grid">
+<div class="kpi-item"><span class="label">源帧峰值 / 平均</span><strong id="kpiSrcLuma">—</strong></div>
+<div class="kpi-item"><span class="label">目标峰值 / 滚降拐点</span><strong id="kpiDstKnee">—</strong></div>
+<div class="kpi-item"><span class="label">镜头切镜同步</span><strong id="kpiShotSync">—</strong></div>
+<div class="kpi-item"><span class="label">画幅黑边 &amp; 链路状态</span><strong id="kpiLinkGuard">—</strong></div>
+</div></div><div class="grid"><div class="panel"><h2>映射</h2><div class="row"><span>处理模式</span><div class="switch"><button id="bypass">原生直通</button><button id="map">逐帧映射</button></div></div><p class="hint" id="mapHint"></p>
 <div class="row"><div><label for="default_mapping">默认处理模式</label><small>入片自动套用（按显示设备记忆）</small></div><select id="default_mapping" disabled><option value="passthrough">原生直通</option><option value="mapped">自动映射</option></select></div>
 <div class="row"><label for="vppLowLatency">VPP 低延迟模式</label><select id="vppLowLatency"><option value="auto">自动（97³ / 81³ 优先）</option><option value="auto_allm">自动（含 ALLM 游戏联动）</option><option value="force">强制开启</option></select></div><p class="hint" id="vppModeHint"></p>
 <div class="row" id="dvRpuModeRow" hidden><div><label for="dv_rpu_mode">杜比 RPU 模式</label><small>TV-LED 内嵌 RPU 逐帧/逐镜头映射策略</small></div><select id="dv_rpu_mode" disabled><option value="dv_ref">杜比基准</option><option value="custom">自选曲线</option><option value="hybrid">混合旗舰</option></select></div>
@@ -24,7 +36,8 @@
 <div class="row"><label for="curve">映射曲线</label><select id="curve" aria-describedby="curveHelp"></select></div><p class="hint" id="curveHelp" aria-live="polite"></p>
 <div class="row"><label for="gamma">Gamma 修正</label><select id="gamma"></select></div>
 <div class="row"><div><label for="cecLipSync">音画同步（CEC+EDID）</label><small id="cecLipSyncStatus"></small></div><input id="cecLipSync" type="checkbox" role="switch" aria-describedby="cecLipSyncStatus" disabled></div>
-<div class="row"><div><span>建议前端音频延迟</span><small>无功放场景可直接参考此值设置播放器音频延迟</small></div><strong id="pictureDelay">—</strong></div></div>
+<div class="row"><div><span>建议前端音频延迟</span><small>无功放场景可直接参考此值设置播放器音频延迟</small></div><strong id="pictureDelay">—</strong></div>
+<div class="row"><div><label for="osd_scope_mode">实时光影示波器</label><small>网页控制台始终常驻显示；可配置电视端 OSD 示波器形态</small></div><select id="osd_scope_mode"><option value="off">关闭</option><option value="status">状态栏展开</option><option value="mini_hud">观影迷你浮窗</option></select></div></div>
 <div class="panel"><h2>幕面标定</h2><p>—</p><div class="row"><label for="peak">幕面亮度峰值</label><select id="peak"></select></div><div class="row"><label for="black">幕面黑位亮度</label><select id="black"></select></div>
 <div class="lut-group"><div class="line"><h2>3D-LUT 物理校色</h2><span class="lut-badge" id="lut3dBadge">未启用</span></div>
 <div class="row"><div><label for="lut3d_enabled">3D-LUT 校色开关</label><small id="lut3dRouteHint">实时对比校色前后画面（支持 SDR 直通与动态映射）</small></div><select id="lut3d_enabled" disabled><option value="on">开启</option><option value="off">关闭</option></select></div>

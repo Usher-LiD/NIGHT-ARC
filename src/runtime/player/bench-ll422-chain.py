@@ -44,6 +44,7 @@ READER_HASHES = {
     'a345172819f70b150cbabe294d3d4475884621571e3c64a7f270620df60e50b3',  # candidate-09.0-beta 3-slot dual-engine 3D-LUT live hot-reload
     'c5475c094ee2bcf782e90c0d2e5fc39e3bb068edf9d01acc359834f0bd13e54a',  # full-chain TV-Led RPU 97³ RGBA32F / 81³ RGBA16F + L5 + parity mask
     'e3965d4237cb86f5a4281b7f43d3c38e2242b137d902399bff0201f53cfbef43',  # TV-LED RPU + passthrough toggle finish_frame_stats guard
+    '8a5502e1c1584f40c6e023f70d84fbf805b7bcc96278d1cb521a79b1c2cbb477',  # candidate-09.3 on-demand Cortex-A53 scope sampler
 }
 LIB_SHA = 'fd1c47e6cf77595d14b02eaf0e2716e78b37b476ec29bd9a5e2d32b434ec8fc7'
 CLOCK = Path('/sys/kernel/debug/clk/mali/clk_rate')
