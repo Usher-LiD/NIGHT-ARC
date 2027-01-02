@@ -250,6 +250,7 @@ with tempfile.TemporaryDirectory() as scratch:
 
 def _enter_host_mocks():
     stack = ExitStack()
+    stack.enter_context(patch.object(backend, "CONFIG_DIR", Path(stack.enter_context(tempfile.TemporaryDirectory()))))
     if not _ON_APPLIANCE:
         mock_edid = _build_host_mock_edid()
         stack.enter_context(patch.object(backend, "downstream_edid", return_value=mock_edid))

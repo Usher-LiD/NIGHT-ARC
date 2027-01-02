@@ -568,6 +568,7 @@
   "全画幅 · 正常": "Full Frame · OK",
   "按返回键隐藏浮窗": "Press Back to Hide HUD",
   "确定: 菜单 · 返回: 隐藏": "OK: Menu · Back: Hide",
+  "1:1 线性直通": "1:1 Identity",
   "无效的实时示波器显示模式": "Invalid live scope display mode",
   "当前固件不支持实时示波器设置": "Live scope setting is not supported on this firmware"
 }

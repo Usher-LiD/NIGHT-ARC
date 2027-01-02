@@ -1128,7 +1128,7 @@ class Settings:
 
     def input_loop(self):
         print("NIGHT_ARC_SETTINGS_READY",flush=True)
-        next_check=next_refresh=0
+        next_check=next_refresh=next_menu_refresh=0
         while True:
             now=time.monotonic()
             if now>=next_check:
@@ -1139,31 +1139,39 @@ class Settings:
                         except OSError: pass
             if now>=next_refresh:
                 if not self.prepare_refresh():
-                    next_refresh=now+.5
+                    next_refresh=next_menu_refresh=now+.5
                     continue
                 scope_on=bool(callable(getattr(self,"scope_refresh_active",None)) and self.scope_refresh_active())
                 next_refresh=now+(.25 if scope_on else .5)
-                locale=ui_language.language()
-                language_changed=self.locale!=locale
-                if language_changed:
-                    self.locale=locale
-                    self.reload()
-                usage_changed=self.refresh_usage() if hasattr(self,"refresh_usage") else False
-                status_changed=self.refresh_overview() if hasattr(self,"refresh_overview") else False
                 if getattr(self,"view","menu")=="mini_hud":
-                    if language_changed:
+                    locale=ui_language.language()
+                    if self.locale!=locale:
+                        self.locale=locale
+                        self.reload()
                         self.draw()
                     elif hasattr(self,"draw_scope"):
                         self.draw_scope()
-                elif TABS[self.tab]!="系统设置" and not self.work:
-                    previous=self.rows
-                    self.reload()
-                    if self.rows!=previous or status_changed or language_changed: self.draw()
-                    else:
-                        if usage_changed: self.draw_usage()
-                        if scope_on and hasattr(self,"draw_scope"): self.draw_scope()
-                elif self.refresh_bluetooth(now) or status_changed or language_changed: self.draw()
-                elif usage_changed: self.draw_usage()
+                    next_menu_refresh=now+.5
+                elif now>=next_menu_refresh:
+                    next_menu_refresh=now+.5
+                    locale=ui_language.language()
+                    language_changed=self.locale!=locale
+                    if language_changed:
+                        self.locale=locale
+                        self.reload()
+                    usage_changed=self.refresh_usage() if hasattr(self,"refresh_usage") else False
+                    status_changed=self.refresh_overview() if hasattr(self,"refresh_overview") else False
+                    if TABS[self.tab]!="系统设置" and not self.work:
+                        previous=self.rows
+                        self.reload()
+                        if self.rows!=previous or status_changed or language_changed: self.draw()
+                        else:
+                            if usage_changed: self.draw_usage()
+                            if scope_on and hasattr(self,"draw_scope"): self.draw_scope()
+                    elif self.refresh_bluetooth(now) or status_changed or language_changed: self.draw()
+                    elif usage_changed: self.draw_usage()
+                elif scope_on and hasattr(self,"draw_scope"):
+                    self.draw_scope()
             ready=select.select(list(self.inputs),[],[],max(0,min(.2,next_refresh-time.monotonic())))[0]
             for fd in ready:
                 try: data=os.read(fd,EVENT.size*32)
@@ -1177,10 +1185,12 @@ class Settings:
                     elif value==1:
                         if not self.key(k): return
                         self.draw()
+                        next_menu_refresh=time.monotonic()+.5
             if self.work and self.work.done():
                 try: self.work.result(); self.message="操作完成"
                 except Exception as exc: self.message=str(exc)
                 self.work=None; self.reload(); self.draw()
+                next_menu_refresh=time.monotonic()+.5
 
 if __name__=="__main__":
     Settings(*map(int,sys.argv[1:])).loop()

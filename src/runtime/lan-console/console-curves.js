@@ -41,38 +41,66 @@ const NacScopes=(()=>{
     return 10000*Math.pow(num/den,1/PQ_M1);
   }
 
-  function evalRpuRefPq(x,rm,applyTrims){
-    const sMin=rm[0]/4095, sMid=rm[1]/4095, sMax=rm[2]/4095;
-    const tMin=rm[3]/4095, tMid=rm[4]/4095, tMax=rm[5]/4095;
-    if(!(sMax>sMin+1e-4))return clamp01(x);
+  function hlgToNits(u){
+    const v=clamp01(Number(u||0));
+    const e=v<=0.5?(v*v)/3:((Math.exp((v-0.55991073)/0.17883277)+0.28466892)/12);
+    return Math.min(1000,Math.max(0,1000*e));
+  }
+
+  function buildRpuAnchors(rm,dstPeakNits,dstBlackNits,liveDstPeakNits){
+    const x0Raw=clamp01((rm[2]||0)/4096);
+    const x2=Math.min(1,Math.max(3e-4,(rm[4]||3079)/4096));
+    const x1=Math.min(x2-1e-4,Math.max(2e-4,(rm[9]>0?rm[9]/4095:(rm[3]||1600)/4096)));
+    const x0=Math.max(0,Math.min(0.9,x0Raw,x1-1e-4));
+    const blackPq=nitsToPq(Math.max(0.0005,dstBlackNits||0.005));
+    const topPq=nitsToPq(Math.max(20,dstPeakNits||100));
+    const liveTopPq=nitsToPq(Math.max(20,liveDstPeakNits||100));
+    const liveY1=rm[10]>0?(rm[10]/4095):Math.min(x1,liveTopPq*0.82);
+    const liveComp=Math.max(0,x1-liveY1);
+    let midComp=0;
+    if(x2>topPq+1e-5){
+      const ratio=(x2>liveTopPq+1e-3)?((x2-topPq)/(x2-liveTopPq)):clamp01((x2-topPq)/Math.max(0.08,x2-x1));
+      midComp=Math.min(Math.max(0,x1-blackPq-0.01),liveComp>1e-4?(liveComp*ratio):((x2-topPq)*0.32));
+    }
+    const y1=Math.min(topPq,Math.max(blackPq,x1-midComp));
+    const y2=Math.min(y1+(x2-x1),topPq);
+    const y0=Math.max(y1-(x1-x0),blackPq);
+    const r0=Math.max(0,(y1-y0)/Math.max(1e-5,x1-x0));
+    const r2=Math.max(0,(y2-y1)/Math.max(1e-5,x2-x1));
+    return {x:[x0,x1,x2],y:[y0,y1,y2],s:[r0*r0,Math.max(0,1-(x1-y1)),r2*r2],blackPq,topPq};
+  }
+
+  function sampleRpuHermitePq(x,anc){
+    const X=anc.x, Y=anc.y, S=anc.s;
     let y;
-    if(x<=sMin){
-      y=tMin*(sMin>1e-5?(x/sMin):1);
-    }else if(x>=sMax){
-      y=tMax;
-    }else if(x<=sMid){
-      const u=(x-sMin)/Math.max(1e-5,sMid-sMin);
-      const slopeEnd=(tMax-tMin)/Math.max(1e-4,sMax-sMin)*(sMid-sMin);
-      const dy=tMid-tMin;
-      const m0=dy, m1=Math.min(dy*1.35,Math.max(0,slopeEnd));
-      const u2=u*u, u3=u2*u;
-      y=tMin+(2*u3-3*u2+1)*0+(u3-2*u2+u)*m0+(-2*u3+3*u2)*dy+(u3-u2)*m1;
+    if(x<=X[0]){
+      y=Y[0]+S[0]*(x-X[0]);
+    }else if(x>=X[2]){
+      y=Y[2]+S[2]*(x-X[2]);
     }else{
-      const u=(x-sMid)/Math.max(1e-5,sMax-sMid);
-      const dy=tMax-tMid;
-      const m0=Math.min(dy*1.8,Math.max(dy*0.5,(tMax-tMin)/Math.max(1e-4,sMax-sMin)*(sMax-sMid)));
-      const u2=u*u, u3=u2*u;
-      y=tMid+(u3-2*u2+u)*m0+(-2*u3+3*u2)*dy;
+      const g=x>X[1]?1:0;
+      const xa=X[g], xb=X[g+1], ya=Y[g], yb=Y[g+1], ma=S[g], mb=S[g+1];
+      const h=xb-xa, t=h>1e-9?((x-xa)/h):0;
+      const t2=t*t, t3=t2*t;
+      y=ya*(2*t3-3*t2+1)+h*(t-2*t2+t3)*ma+yb*(3*t2-2*t3)+h*(t3-t2)*mb;
     }
-    if(applyTrims){
-      const slope=rm[6]/1000, offs=rm[7]/1000, power=rm[8]/1000;
-      const span=Math.max(1e-4,tMax-tMin);
-      let yn=clamp01((y-tMin)/span);
-      yn=clamp01(yn*(1+slope)+offs*0.5);
-      if(Math.abs(power)>1e-4)yn=Math.pow(yn,Math.max(0.35,1/(1+power)));
-      y=tMin+yn*span;
+    return clamp01(y);
+  }
+
+  function applyRpuTrimPq(yPq,rm,anc,applyTrims){
+    let y=yPq;
+    if(applyTrims && rm[5]){
+      const slope=(rm[6]||10000)/10000, offs=(rm[7]||0)/10000, power=(rm[8]||10000)/10000;
+      if(Math.abs(slope-1)>1e-4 || Math.abs(offs)>1e-4 || Math.abs(power-1)>1e-4){
+        const isCm4=rm[1]>=40;
+        const lo=isCm4?anc.blackPq:0;
+        const range=isCm4?Math.max(1e-6,anc.topPq-lo):1;
+        const tx=((y-lo)/range)*slope+offs;
+        const tp=tx>0?Math.pow(Math.min(tx,1),power):0;
+        y=lo+range*tp;
+      }
     }
-    return clamp01(Math.min(tMax,Math.max(0,y)));
+    return Math.min(anc.topPq,Math.max(anc.blackPq,y));
   }
 
   function evalPlaceboCurvePq(x,curveKey,srcPeakNits,srcAvgNits,dstPeakNits,dstBlackNits){
@@ -138,12 +166,14 @@ const NacScopes=(()=>{
 
   function pqToDisplayCode(yPq,dstPeakNits,dstBlackNits,gammaVal,hdr10Peak){
     if(hdr10Peak)return clamp01(yPq);
-    const nits=pqToNits(yPq);
-    const b=Math.max(0,dstBlackNits||0.005);
-    const p=Math.max(b+1,dstPeakNits||100);
-    const lin=clamp01((nits-b)/(p-b));
-    const gm=Math.max(0.5,Math.min(2.0,Number(gammaVal||1)));
-    return lin<=0?0:clamp01(Math.pow(lin,1/(2.4*gm)));
+    const bPq=nitsToPq(Math.max(0.0001,dstBlackNits||0.005));
+    const pPq=nitsToPq(Math.max(20,dstPeakNits||100));
+    const span=Math.max(1e-6,pPq-bPq);
+    let u=clamp01((yPq-bPq)/span);
+    let gm=Number(gammaVal||1);
+    if(gm>1.6 && gm<=3.2)gm/=2.2;
+    if(!(gm>=0.8 && gm<=1.2))gm=1.0;
+    return (gm!==1.0 && u>0)?clamp01(Math.pow(u,1/gm)):u;
   }
 
   function evalPreviewCurve65(snap,ui){
@@ -152,6 +182,7 @@ const NacScopes=(()=>{
     if(!ui||snap?.engine==='passthrough'){
       return act||Array.from({length:65},(_,k)=>k/64);
     }
+    const domain=snap?.domain||'pq';
     const dstPeak=Number(ui.peak)||Number(cv.target_peak_nits)||100;
     const dstBlack=ui.black!==''&&ui.black!=null?Number(ui.black):Number(cv.target_black_nits??0.005);
     const gamma=Number(ui.gamma)||Number(cv.gamma)||1;
@@ -170,26 +201,49 @@ const NacScopes=(()=>{
     if(matchesLive)return act;
 
     const rm=Array.isArray(cv.rpu_math)&&cv.rpu_math.length>=12?cv.rpu_math:null;
-    const hasRpu=Boolean(ui.isTvled && !snap?.dvfix_active && rm && rm[2]>rm[0]);
-    const srcPeak=Number(cv.l1_max_nits)||1000;
+    const hasRpu=Boolean(domain==='pq' && ui.isTvled && !snap?.dvfix_active && rm && rm[0]===1 && rm[4]>rm[2]);
+    const anc=hasRpu?buildRpuAnchors(rm,dstPeak,dstBlack,Number(cv.target_peak_nits)||100):null;
+    const srcPeak=Number(cv.l1_max_nits)||(domain==='hlg'?1000:1000);
     const srcAvg=Number(cv.l1_avg_nits)||120;
     const pts=new Array(65);
+    let prev=0;
     for(let k=0;k<65;k++){
-      const x=k/64;
+      const uAxis=k/64;
+      const x=domain==='hlg'?nitsToPq(hlgToNits(uAxis)):uAxis;
       let yPq;
       if(hasRpu && rpuMode==='dv_ref'){
-        yPq=evalRpuRefPq(x,rm,trimsOn);
+        yPq=applyRpuTrimPq(sampleRpuHermitePq(x,anc),rm,anc,trimsOn);
       }else if(hasRpu && rpuMode==='hybrid'){
-        const yRef=evalRpuRefPq(x,rm,trimsOn);
-        const yPl=evalPlaceboCurvePq(x,curveKey,srcPeak,srcAvg,dstPeak,dstBlack);
-        const sMid=rm[1]/4095, sMax=Math.max(sMid+0.02,rm[2]/4095);
-        const u=clamp01((x-sMid)/(sMax-sMid));
-        const w=u*u*(3-2*u);
-        yPq=yRef*(1-w)+yPl*w;
+        const yDv=sampleRpuHermitePq(x,anc);
+        const xA=anc.x[1], xB=xA+0.55*Math.max(1e-3,anc.x[2]-xA);
+        let yUntrimmed;
+        if(x<=xA){
+          yUntrimmed=yDv;
+        }else{
+          let yUsr=evalPlaceboCurvePq(x,curveKey,srcPeak,srcAvg,dstPeak,dstBlack);
+          const yDvAtA=sampleRpuHermitePq(xA,anc);
+          const yUsrAtA=evalPlaceboCurvePq(xA,curveKey,srcPeak,srcAvg,dstPeak,dstBlack);
+          if(anc.topPq>yUsrAtA+1e-5){
+            yUsr=yDvAtA+(yUsr-yUsrAtA)*Math.max(0,(anc.topPq-yDvAtA)/(anc.topPq-yUsrAtA));
+          }else{
+            yUsr=Math.max(yUsr,yDvAtA);
+          }
+          if(x>=xB){
+            yUntrimmed=Math.max(yUsr,yDvAtA);
+          }else{
+            const t=(x-xA)/(xB-xA), w=t*t*(3-2*t);
+            yUntrimmed=yDv*(1-w)+yUsr*w;
+          }
+        }
+        yPq=applyRpuTrimPq(yUntrimmed,rm,anc,trimsOn);
+      }else if(hasRpu && rpuMode==='custom'){
+        yPq=applyRpuTrimPq(evalPlaceboCurvePq(x,curveKey,srcPeak,srcAvg,dstPeak,dstBlack),rm,anc,trimsOn);
       }else{
         yPq=evalPlaceboCurvePq(x,curveKey,srcPeak,srcAvg,dstPeak,dstBlack);
       }
-      pts[k]=pqToDisplayCode(yPq,dstPeak,dstBlack,gamma,hdr10Peak);
+      const code=Math.max(prev,pqToDisplayCode(yPq,dstPeak,dstBlack,gamma,hdr10Peak));
+      prev=code;
+      pts[k]=code;
     }
     return pts;
   }

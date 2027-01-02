@@ -390,6 +390,36 @@ class LiveScopes093Tests(unittest.TestCase):
                         self.assertEqual(live_snap["gpu_ms_ring"], [16.8])
                         self.assertTrue(live_snap["parade_64"]["avail"])
                         self.assertTrue(live_snap["cie_uv"]["avail"])
+
+                        # Unmapped GPU passthrough (LLDV / HDR10 manual passthrough):
+                        # must report 1:1 linear curve & engine='passthrough' while keeping real histogram/Parade
+                        live_p.unlink(missing_ok=True)
+                        with frame_file.open("r+b") as ff, mmap.mmap(ff.fileno(), len(raw_frame), access=mmap.ACCESS_READ) as mm:
+                            with patch("ui_status.fcntl.ioctl", return_value=0):
+                                ok2 = sampler.maybe_capture(
+                                    6, ff.fileno(), mm,
+                                    grid=81, route_label="原生直通", curve_name="spline",
+                                    gamma=1.0, dst_peak=100.0, dst_black=0.005,
+                                    src_peak=1000.0, src_avg=120.0,
+                                )
+                                self.assertTrue(ok2)
+                        deadline = time.monotonic() + 1.5
+                        while time.monotonic() < deadline and not live_p.is_file():
+                            time.sleep(0.02)
+                        self.assertTrue(live_p.is_file())
+                        pass_snap = backend.read_live_scope_snapshot(touch_lease=True)
+                        self.assertEqual(pass_snap["engine"], "passthrough")
+                        self.assertEqual(pass_snap["curve"]["mode"], "passthrough")
+                        self.assertEqual(pass_snap["curve"]["pts_active_65"], [round(k / 64.0, 4) for k in range(65)])
+                        self.assertTrue(pass_snap["parade_64"]["avail"])
+
+                    # Even when TV OSD is closed (no NIGHT_ARC_LL422_PLAYBACK / NIGHT_ARC_MANUAL_TRIAL in env),
+                    # a fresh scope-live.json MUST still be consumed without calling locked_input()!
+                    with patch.object(backend, "locked_input", side_effect=AssertionError("Must not call locked_input while scope-live.json is fresh!")), \
+                         patch.object(backend, "display_route", return_value="未知"):
+                        osd_closed_snap = backend.read_live_scope_snapshot(touch_lease=True)
+                        self.assertTrue(osd_closed_snap["valid"])
+                        self.assertEqual(osd_closed_snap["route"], "原生直通")
                 finally:
                     sampler.close()
 
@@ -490,12 +520,56 @@ class LiveScopes093Tests(unittest.TestCase):
                             self.assertEqual(m.panel_mode, 0)
                             self.assertTrue(m.panel_skipped)
 
+        # Also verify 1920x1080 and 2560x1440 wire12 cached=True shadow size parity
+        for sub_w, sub_h in ((1920, 1080), (2560, 1440)):
+            with tempfile.TemporaryDirectory() as sub_td:
+                sub_p = Path(sub_td)
+                sub_marker = sub_p / "present.damage"
+                sub_panel = sub_p / "panel.json"
+                sub_fb = sub_p / "fb.bin"
+                sub_fb.write_bytes(b"\x00" * (sub_w * sub_h * 4))
+                sub_m = FakeM()
+                sub_m.carrier_width, sub_m.carrier_height = sub_w, sub_h
+                from contextlib import ExitStack
+                import nac_ll422_carrier as carrier
+                with ExitStack() as st2, sub_fb.open("r+b") as fbf2, \
+                     patch.object(backend, "CONFIG_DIR", sub_p), \
+                     patch.object(overlay.ctypes, "CDLL", return_value=type("_D", (), {"settings_input_gamut": staticmethod(lambda _: b"BT.2020")})()), \
+                     patch.dict(os.environ, {"NIGHT_ARC_PANEL_STATE": str(sub_panel)}):
+                    upd2 = pbuf.panel_upload(st2, fake_api, sub_m, fbf2.fileno(), (sub_w, sub_h, sub_w * 4, 0), sub_marker, cached=True)
+                    _, _, sw, sh = pshadow.shadow_geometry(sub_w, sub_h)
+                    self.assertEqual(sub_marker.stat().st_size, pshadow.PIXELS + 4 * sw * sh)
+                    dmg2 = st2.enter_context(sub_marker.open("r+b", buffering=0))
+                    shd2 = st2.enter_context(mmap.mmap(dmg2.fileno(), pshadow.PIXELS + 4 * sw * sh))
+                    Trk2 = pbuf.track_paint(overlay.WaitingOverlay, dmg2.fileno(), shd2)
+                    ui2 = Trk2(fbf2.fileno(), sub_w, sub_h, sub_w * 4, 0)
+                    st2.callback(ui2.fb.close)
+                    st2.callback(ui2.pool.shutdown)
+                    backend.set_osd_scope_mode("mini_hud")
+                    ui2.locale = "en"
+                    ui2.view = "mini_hud"
+                    ui2.draw()
+                    ui2.draw_scope()
+                    upd2(True)
+                    self.assertEqual(sub_m.panel_mode, 2)
+
     def test_05_hdr_tx_anti_glare_clamp_allm_autohide_and_multires_osd(self):
         """Verify <= 0x94 (148) RGB clamp under HDR TX, ALLM auto-hide, and 720p..4096x2160 OSD rendering."""
         pal_hdr = overlay.scope_ink(True)
         for k, val in pal_hdr.items():
             if isinstance(val, tuple) and len(val) >= 3:
                 self.assertLessEqual(max(val[:3]), 148, (k, val))
+
+        # Verify Dolby Vision VSIF passthrough (where amhdmitx0/config EOTF is SDR while hdmi_hdr_status is DolbyVision-Std)
+        # triggers tx_hdr_dim_active() so OSD/scopes never glare on DV TVs!
+        with tempfile.TemporaryDirectory() as tx_td:
+            tx_p = Path(tx_td)
+            (tx_p / "hdmi_hdr_status").write_text("DolbyVision-Std\n", encoding="utf-8")
+            backend._TX_HDR_DIM_CACHE[:] = [0.0, False]
+            with patch.object(backend, "HDMITX", tx_p), \
+                 patch.object(backend, "fields", return_value={"EOTF": "SDR"}):
+                self.assertTrue(backend.tx_hdr_dim_active())
+            backend._TX_HDR_DIM_CACHE[:] = [0.0, False]
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -512,7 +586,15 @@ class LiveScopes093Tests(unittest.TestCase):
                             ui.view = "menu"
                             ui.tab = 0
                             ui.draw()
-                            ui.draw_scope()
+                            if (w, h) in ((1920, 1080), (3840, 2160)):
+                                ui.fb.seek(0)
+                                after_draw = ui.fb.read(w * h * 4)
+                                ui.draw_scope()
+                                ui.fb.seek(0)
+                                after_scope = ui.fb.read(w * h * 4)
+                                self.assertEqual(after_draw, after_scope, f"Alpha/pixel mismatch between draw() and draw_scope() at {w}x{h}")
+                            else:
+                                ui.draw_scope()
                             # Collapse to mini_hud
                             ui.key(1)
                             self.assertEqual(ui.view, "mini_hud")
@@ -541,13 +623,16 @@ class LiveScopes093Tests(unittest.TestCase):
         if node_bin:
             for js_name in ("console-curves.js", "console-live.js"):
                 subprocess.run([node_bin, "--check", str(WEB_DIR / js_name)], check=True)
-            # Run NacScopes.evalPreviewCurve65 across all 12 libplacebo curves + 3 RPU modes in Node!
+            # Run NacScopes.evalPreviewCurve65 across all 12 libplacebo curves + 3 RPU modes + HLG domain in Node!
+            # Notice rpu_math uses mapper.c's exact schema:
+            # [has_rpu=1, cm_version=40, eff_min=16, eff_avg=1950, eff_max=3450, has_trims=1,
+            #  slope*10000=10800, offs*10000=-250, power*10000=9400, dvc_x1=1950, dvc_y1=1650, knee*10=650]
             eval_script = (
                 (WEB_DIR / "console-curves.js").read_text(encoding="utf-8")
                 + "\nconst snap={engine:'gpu',domain:'pq',output_range:'sdr',curve:{"
                 + "mode:'dv_ref',curve_name:'spline',trims_enabled:true,gamma:1.0,"
                 + "target_peak_nits:100,target_black_nits:0.005,l1_max_nits:2000,l1_avg_nits:150,"
-                + "rpu_math:[64,1950,3450,40,1650,2081,120,-30,80,1000,0,650],"
+                + "rpu_math:[1,40,16,1950,3450,1,10800,-250,9400,1950,1650,650],"
                 + "pts_active_65:Array.from({length:65},(_,k)=>k/64)}};"
                 + "for(const c of ['spline','bt2390','mobius','bt2446a','st2094-40','st2094-10','reinhard','hable','gamma','linear','linearlight','clip']){"
                 + "  const p=NacScopes.evalPreviewCurve65(snap,{isTvled:false,curve:c,gamma:1.05,peak:120,black:0.005});"
@@ -557,8 +642,12 @@ class LiveScopes093Tests(unittest.TestCase):
                 + "  const p1=NacScopes.evalPreviewCurve65(snap,{isTvled:true,rpuMode:rm,trimsOn:true,curve:'bt2390',gamma:1.0,peak:150,black:0.005});"
                 + "  const p0=NacScopes.evalPreviewCurve65(snap,{isTvled:true,rpuMode:rm,trimsOn:false,curve:'bt2390',gamma:1.0,peak:150,black:0.005});"
                 + "  if(p1.length!==65||p0.length!==65)throw Error('bad rpu '+rm);"
+                + "  if(p1[64]<0.85||p0[64]<0.85)throw Error('rpu highlight collapsed '+rm+' '+p1[64]);"
                 + "  if(rm==='dv_ref' && JSON.stringify(p1)===JSON.stringify(p0))throw Error('trims had no effect');"
                 + "}"
+                + "const hlgSnap={...snap,domain:'hlg'};"
+                + "const ph=NacScopes.evalPreviewCurve65(hlgSnap,{isTvled:false,curve:'bt2390',gamma:1.0,peak:150,black:0.005});"
+                + "if(ph.length!==65||ph[0]>0.02||ph[64]<0.95)throw Error('bad hlg preview');"
             )
             subprocess.run([node_bin, "-e", eval_script], check=True)
 

@@ -476,11 +476,12 @@ class GpuScopeSampler:
             for k in range(min(256, uv_n))
         ]
 
+        is_passthrough = (route_label == "原生直通")
         pts_act = [round(k / 64.0, 4) for k in range(65)]
         pts_ref = list(pts_act)
         knee_nits = round(dst_peak * 0.65, 1)
         rpu_math_list = [0] * 12
-        if self._curve_fn is not None:
+        if not is_passthrough and self._curve_fn is not None:
             cname_b = (curve_name or "spline").encode("ascii", "ignore") or b"spline"
             ok = self._curve_fn(
                 rpu_ptr if (self.is_tvled and not dvfix_active) else None,
@@ -494,8 +495,8 @@ class GpuScopeSampler:
                 pts_ref = [round(int(c_ref65[k]) / 4095.0, 4) for k in range(65)]
                 rpu_math_list = [int(rpu_math[k]) for k in range(12)]
                 knee_nits = round(rpu_math_list[11] / 10.0, 1)
-                if self.is_tvled and not dvfix_active and rpu_math_list[0] >= 0:
-                    l1_min_nits = pq_to_nits(rpu_math_list[0] / 4095.0)
+                if self.is_tvled and not dvfix_active and rpu_math_list[0] == 1 and rpu_math_list[2] >= 0:
+                    l1_min_nits = pq_to_nits(rpu_math_list[2] / 4095.0)
 
         period_ms = round(1000.0 / self.nominal_fps, 2)
         budget_ms = round(period_ms - 1.5, 2)
@@ -505,17 +506,17 @@ class GpuScopeSampler:
             "ts_mono_ms": time.monotonic_ns() // 1_000_000,
             "valid": True,
             "route": route_label,
-            "engine": "gpu",
+            "engine": "passthrough" if is_passthrough else "gpu",
             "domain": "pq",
             "hdcp_protected": False,
             "dvfix_active": dvfix_active,
             "hdr10plus_active": hdr10plus_active,
-            "grid": grid,
+            "grid": 0 if is_passthrough else grid,
             "fps_nominal": round(self.nominal_fps, 3),
             "period_ms": period_ms,
             "budget_ms": budget_ms,
             "hyst_ms": hyst_ms,
-            "gpu_ms_ring": list(self.gpu_ms_ring),
+            "gpu_ms_ring": [] if is_passthrough else list(self.gpu_ms_ring),
             "genlock_lines_ring": [],
             "luma_timeline_ring": list(self.luma_ring),
             "hist_128": hist_norm,
@@ -523,12 +524,12 @@ class GpuScopeSampler:
             "cie_uv": {
                 "avail": True,
                 "container": container,
-                "lut_slot": lut_slot,
-                "lut_active": lut_active,
+                "lut_slot": "" if is_passthrough else lut_slot,
+                "lut_active": False if is_passthrough else lut_active,
                 "samples": samples,
             },
             "curve": {
-                "mode": rpu_mode if (self.is_tvled and not dvfix_active) else curve_name,
+                "mode": "passthrough" if is_passthrough else (rpu_mode if (self.is_tvled and not dvfix_active) else curve_name),
                 "curve_name": curve_name,
                 "trims_enabled": trims_on,
                 "gamma": round(gamma, 3),
@@ -539,7 +540,7 @@ class GpuScopeSampler:
                 "l1_max_nits": round(eff_peak, 1),
                 "knee_nits": knee_nits,
                 "shot_cuts": self.shot_cuts,
-                "frame0_sync": bool(self.is_tvled and not dvfix_active),
+                "frame0_sync": bool(not is_passthrough and self.is_tvled and not dvfix_active),
                 "l5_bars": list(l5_bars),
                 "l5_clamp_active": bool(self.is_tvled and any(v > 0 for v in l5_bars)),
                 "rpu_math": rpu_math_list,

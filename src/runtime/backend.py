@@ -3643,6 +3643,12 @@ def tx_hdr_dim_active():
         return _TX_HDR_DIM_CACHE[1]
     eotf = fields("/sys/class/amhdmitx/amhdmitx0/config").get("EOTF", "").upper()
     dim = eotf.startswith(("HDR", "HLG", "DOLBY", "DV", "PQ"))
+    if not dim:
+        try:
+            tx_hdr = (HDMITX / "hdmi_hdr_status").read_text().strip().upper()
+            dim = tx_hdr.startswith(("HDR", "HLG", "DOLBY", "DV"))
+        except OSError:
+            pass
     _TX_HDR_DIM_CACHE[0] = now
     _TX_HDR_DIM_CACHE[1] = dim
     return dim
@@ -3859,11 +3865,28 @@ def _nits_to_pq_py(nits):
     return ((c1 + c2 * ym) / (1.0 + c3 * ym)) ** m2
 
 
-def _nits_to_hlg_py(nits):
-    e = min(1.0, max(0.0, float(nits) / 1000.0))
-    if e <= 1.0 / 12.0:
-        return (3.0 * e) ** 0.5
-    return 0.17883277 * (12.0 * e - 0.28466892 if False else 0.0)
+def _hlg_to_nits_py(hlg_val):
+    import math
+    u = min(1.0, max(0.0, float(hlg_val)))
+    if u <= 0.5:
+        e = (u * u) / 3.0
+    else:
+        e = (math.exp((u - 0.55991073) / 0.17883277) + 0.28466892) / 12.0
+    return min(1000.0, max(0.0, 1000.0 * e))
+
+
+def _remap_pq65_to_hlg65(pq_pts65):
+    if not pq_pts65 or len(pq_pts65) != 65:
+        return pq_pts65
+    out = []
+    for k in range(65):
+        pq_x = min(1.0, max(0.0, _nits_to_pq_py(_hlg_to_nits_py(k / 64.0))))
+        pos = pq_x * 64.0
+        i0 = min(63, max(0, int(pos)))
+        f = pos - i0
+        v = float(pq_pts65[i0]) * (1.0 - f) + float(pq_pts65[i0 + 1]) * f
+        out.append(round(min(1.0, max(0.0, v)), 4))
+    return out
 
 
 def _hlg_oetf_01(norm_0_1000):
@@ -3919,7 +3942,7 @@ def vpp_hist_sysfs():
         data["is_hlg"] = 1
     elif sm == "hdr10plus":
         data["is_hdr10p"] = 1
-    elif sm == "tvled":
+    elif sm in ("tvled", "tvled_dv"):
         data["is_tvled"] = 1
     return data
 
@@ -3971,21 +3994,25 @@ def read_live_scope_snapshot(*, touch_lease=False):
     route = display_route()
     in_gpu_sess = _in_gpu_film_session()
 
-    # 1. GPU 97^3 / 81^3 session: consume atomic /run/night-arc/scope-live.json published by Cortex-A53 worker
-    if in_gpu_sess or is_gpu_mapped_route(route):
-        snap = None
-        try:
-            if SCOPE_LIVE_JSON.is_file():
-                cand = json.loads(SCOPE_LIVE_JSON.read_text(encoding="utf-8"))
-                age_ms = (time.monotonic_ns() // 1_000_000) - int(cand.get("ts_mono_ms") or 0)
-                if isinstance(cand, dict) and -500 <= age_ms <= 2200:
-                    snap = cand
-        except (OSError, ValueError, TypeError):
-            snap = None
+    # 1. GPU 97^3 / 81^3 session: consume atomic /run/night-arc/scope-live.json published by Cortex-A53 worker.
+    # Always inspect SCOPE_LIVE_JSON freshness first so Web /api/scope never calls locked_input()
+    # even if the user closed the TV OSD during an HDR10/HDR10+ 81^3 GPU session.
+    fresh_gpu_snap = None
+    try:
+        if SCOPE_LIVE_JSON.is_file():
+            cand = json.loads(SCOPE_LIVE_JSON.read_text(encoding="utf-8"))
+            age_ms = (time.monotonic_ns() // 1_000_000) - int(cand.get("ts_mono_ms") or 0)
+            if isinstance(cand, dict) and -500 <= age_ms <= 2200:
+                fresh_gpu_snap = cand
+    except (OSError, ValueError, TypeError):
+        fresh_gpu_snap = None
 
-        if snap is not None:
+    if fresh_gpu_snap is not None or in_gpu_sess or is_gpu_mapped_route(route):
+        if fresh_gpu_snap is not None:
+            snap = fresh_gpu_snap
             snap["tx_hdr_dim"] = tx_dim
-            snap["route"] = route
+            if route not in ("未知", "尚未确认", "送显状态待确认", ""):
+                snap["route"] = route
             cie = snap.setdefault("cie_uv", {})
             l_slot = cie.get("lut_slot") or ""
             if cie.get("lut_active") and l_slot in LUT3D_SLOTS:
@@ -4230,16 +4257,22 @@ def read_live_scope_snapshot(*, touch_lease=False):
             except Exception:
                 ok = 0
             if ok == 1:
+                c_act_pq = [round(int(c_act_buf[k]) / 4095.0, 4) for k in range(65)]
+                c_ref_pq = [round(int(c_ref_buf[k]) / 4095.0, 4) for k in range(65)]
+                if domain == "hlg":
+                    c_act_pq = _remap_pq65_to_hlg65(c_act_pq)
+                    c_ref_pq = _remap_pq65_to_hlg65(c_ref_pq)
                 if not have_hw_c65:
-                    pts_act = [round(int(c_act_buf[k]) / 4095.0, 4) for k in range(65)]
-                pts_ref = [round(int(c_ref_buf[k]) / 4095.0, 4) for k in range(65)]
+                    pts_act = c_act_pq
+                pts_ref = c_ref_pq
                 rpu_math_list = [int(r_math_buf[k]) for k in range(12)]
                 knee_nits = round(rpu_math_list[11] / 10.0, 1)
-                if rmode_i > 0 and rpu_math_list[0] >= 0:
+                if rmode_i > 0 and rpu_math_list[0] == 1 and rpu_math_list[2] >= 0:
                     from ui_status import pq_to_nits
-                    l1_min_nits = pq_to_nits(rpu_math_list[0] / 4095.0)
+                    l1_min_nits = pq_to_nits(rpu_math_list[2] / 4095.0)
         elif not have_hw_c65:
-            pts_act = _sample_fallback_curve_py(curve_name, src_peak, dst_peak, dst_black, gamma_val, bool(out_hdr10_pk))
+            fb_pq = _sample_fallback_curve_py(curve_name, src_peak, dst_peak, dst_black, gamma_val, bool(out_hdr10_pk))
+            pts_act = _remap_pq65_to_hlg65(fb_pq) if domain == "hlg" else fb_pq
             pts_ref = list(pts_act)
     elif is_sdr_sig and lut_active and cube_gray65:
         pts_act = list(cube_gray65)

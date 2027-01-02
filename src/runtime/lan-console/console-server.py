@@ -102,7 +102,12 @@ def _overlay_rank(proc):
 def session(proc_root=Path("/proc")):
     # The overlay inherits the current movie socket and readiness flags.
     # Re-read on each snapshot, since entering/leaving a film replaces it.
+    # When the user closes the TV OSD during HDR10 81^3 or VPP/passthrough
+    # playback, fall back to foreground-reader.py / foreground.py so Web
+    # controls and /api/scope remain attached to the active session.
     overlays = []
+    readers = []
+    supervisors = []
     for proc in proc_root.glob("[0-9]*"):
         if script_path(proc, "overlay.py") == RELEASE:
             try:
@@ -110,7 +115,20 @@ def session(proc_root=Path("/proc")):
                 overlays.append((_overlay_rank(proc), env_map))
             except OSError:
                 pass
-    env = max(overlays, key=lambda item: item[0])[1] if overlays else {}
+        elif script_path(proc, "foreground-reader.py") == RELEASE:
+            try:
+                env_map = dict(s.split(b"=",1) for s in (proc/"environ").read_bytes().split(b"\0") if b"=" in s)
+                readers.append((_overlay_rank(proc), env_map))
+            except OSError:
+                pass
+        elif script_path(proc, "foreground.py") == RELEASE:
+            try:
+                env_map = dict(s.split(b"=",1) for s in (proc/"environ").read_bytes().split(b"\0") if b"=" in s)
+                supervisors.append((_overlay_rank(proc), env_map))
+            except OSError:
+                pass
+    chosen = overlays or readers or supervisors
+    env = max(chosen, key=lambda item: item[0])[1] if chosen else {}
     for k in SESSION_KEYS:
         if k.encode() in env:
             os.environ[k]=os.fsdecode(env[k.encode()])
@@ -120,7 +138,7 @@ def session(proc_root=Path("/proc")):
                 os.environ[k]="-1 "+os.environ[k].partition(" ")[2]
         else:
             os.environ.pop(k,None)
-    return bool(overlays)
+    return bool(chosen)
 
 
 def active_release():
@@ -688,7 +706,11 @@ class Handler(BaseHTTPRequestHandler):
                 with USAGE_LOCK:
                     result=resources.sample()
             elif method=="GET" and self.path=="/api/scope":
-                session()
+                if STATE_LOCK.acquire(blocking=False):
+                    try:
+                        session()
+                    finally:
+                        STATE_LOCK.release()
                 fn=getattr(backend,"read_live_scope_snapshot",None)
                 result=fn(touch_lease=True) if callable(fn) else {"valid":False}
             elif method=="GET" and self.path=="/api/dv-edid":

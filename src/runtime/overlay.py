@@ -79,7 +79,14 @@ def _safe_compound_cut(s,idx,floor=1):
 
 def output_ink():
     eotf=fields("/sys/class/amhdmitx/amhdmitx0/config").get("EOTF","").upper()
-    if eotf.startswith(("HDR","HLG","DOLBY","DV","PQ")):
+    hdr_tx=eotf.startswith(("HDR","HLG","DOLBY","DV","PQ"))
+    if not hdr_tx:
+        try:
+            st=Path("/sys/class/amhdmitx/amhdmitx0/hdmi_hdr_status").read_text().strip().upper()
+            hdr_tx=st.startswith(("HDR","HLG","DOLBY","DV"))
+        except OSError:
+            pass
+    if hdr_tx:
         return {"#e7f0fb":"#858c94","#97dbff":"#7194a6","#c3d0da":"#78828a",
                 "#b7d3e4":"#788c98","#7bd1ff":"#63889d"}
     return {}
@@ -671,6 +678,33 @@ class Overlay(Settings):
             foot = tr("直通零帧缓冲延迟")
         d.text((bx + 8 * z, by + bh - 16 * z), foot, font=self.font[13], fill=pal["txt_dim"])
 
+    def _clamp_px(self, value, font, max_px):
+        s = str(value)
+        if max_px <= 0 or font.getlength(s) <= max_px:
+            return s
+        while s and font.getlength(s + "…") > max_px:
+            s = s[:-1]
+        return (s + "…") if s else ""
+
+    def _scope_mode_label(self, snap, *, with_gamma=False):
+        tr = lambda s: translate(s, self.locale)
+        cv = snap.get("curve") or {}
+        m_key = str(cv.get("mode") or "")
+        if m_key == "passthrough" or snap.get("engine") == "passthrough":
+            if m_key == "lut3d_sdr":
+                l_slot = ((snap.get("cie_uv") or {}).get("lut_slot") or "SDR").upper().replace("BT", "BT.")
+                return f"3D-LUT {l_slot}"
+            return tr("1:1 线性直通")
+        if m_key == "lut3d_sdr":
+            l_slot = ((snap.get("cie_uv") or {}).get("lut_slot") or "SDR").upper().replace("BT", "BT.")
+            return f"3D-LUT {l_slot}"
+        if m_key in DV_RPU_MODE_OPTIONS:
+            return tr(DV_RPU_MODE_OPTIONS[m_key]) + (" + L2/L8" if cv.get("trims_enabled") else "")
+        m_lbl = TONE_CURVES.get(m_key) or tr(m_key or "—")
+        if with_gamma and cv.get("gamma"):
+            m_lbl = f"{m_lbl} · γ{float(cv['gamma']):.2f}"
+        return m_lbl
+
     def _build_status_scope_image(self, snap):
         z = self.scale
         tr = lambda s: translate(s, self.locale)
@@ -680,19 +714,30 @@ class Overlay(Settings):
         d = ImageDraw.Draw(im)
         cv = snap.get("curve") or {}
         rt_txt = tr(str(snap.get("route") or "等待信号"))
-        m_key = str(cv.get("mode") or "")
-        m_lbl = DV_RPU_MODE_OPTIONS.get(m_key) or TONE_CURVES.get(m_key) or tr(m_key or "—")
-        if m_key in DV_RPU_MODE_OPTIONS:
-            m_lbl = tr(m_lbl) + (" + L2/L8" if cv.get("trims_enabled") else "")
+        m_lbl = self._scope_mode_label(snap, with_gamma=False)
         head_l = f"{rt_txt}  ·  {m_lbl}"
-        head_r = (
-            f"Peak {int(round(float(cv.get('l1_max_nits') or 0)))} / "
-            f"Avg {int(round(float(cv.get('l1_avg_nits') or 0)))} -> "
-            f"{int(round(float(cv.get('target_peak_nits') or 100)))} nit  ·  "
-            f"Cut #{int(cv.get('shot_cuts') or 0)}"
-        )
-        d.text((6 * z, 2 * z), head_l, font=self.font[16], fill=pal["txt_pri"])
+        if not snap.get("valid"):
+            head_r = tr("等待输入锁定")
+        elif snap.get("engine") == "passthrough":
+            if snap.get("domain") == "sdr":
+                head_r = f"SDR  ·  Cut #{int(cv.get('shot_cuts') or 0)}"
+            else:
+                head_r = (
+                    f"Peak {int(round(float(cv.get('l1_max_nits') or 0)))} / "
+                    f"Avg {int(round(float(cv.get('l1_avg_nits') or 0)))} nit  ·  "
+                    f"Cut #{int(cv.get('shot_cuts') or 0)}"
+                )
+        else:
+            head_r = (
+                f"Peak {int(round(float(cv.get('l1_max_nits') or 0)))} / "
+                f"Avg {int(round(float(cv.get('l1_avg_nits') or 0)))} -> "
+                f"{int(round(float(cv.get('target_peak_nits') or 100)))} nit  ·  "
+                f"Cut #{int(cv.get('shot_cuts') or 0)}"
+            )
         rw = int(self.font[14].getlength(head_r))
+        max_left_px = max(80 * z, w - rw - 22 * z)
+        head_l = self._clamp_px(head_l, self.font[16], max_left_px)
+        d.text((6 * z, 2 * z), head_l, font=self.font[16], fill=pal["txt_pri"])
         d.text((max(6 * z, w - rw - 8 * z), 4 * z), head_r, font=self.font[14], fill=pal["txt_acc"])
 
         self._render_hist_curve_plot(d, 4 * z, 26 * z, 468 * z, 214 * z, snap, pal)
@@ -713,22 +758,22 @@ class Overlay(Settings):
 
         cv = snap.get("curve") or {}
         rt_txt = tr(str(snap.get("route") or "等待信号"))
-        m_key = str(cv.get("mode") or "")
-        m_lbl = DV_RPU_MODE_OPTIONS.get(m_key) or TONE_CURVES.get(m_key) or tr(m_key or "—")
-        if m_key in DV_RPU_MODE_OPTIONS:
-            m_lbl = tr(m_lbl) + (" + L2/L8" if cv.get("trims_enabled") else "")
-        elif cv.get("gamma"):
-            m_lbl = f"{m_lbl} · γ{float(cv['gamma']):.2f}"
+        m_lbl = self._scope_mode_label(snap, with_gamma=True)
         tx = 364 * z
+        max_col_px = 202 * z
         d.text((tx, 14 * z), "NIGHT ARC SCOPE", font=self.font[13], fill=pal["txt_acc"])
-        d.text((tx, 38 * z), rt_txt, font=self.font[17], fill=pal["txt_pri"])
-        d.text((tx, 66 * z), str(m_lbl)[:24], font=self.font[14], fill=pal["txt_acc"])
-        d.text((tx, 94 * z),
-               f"Src {int(round(float(cv.get('l1_max_nits') or 0)))} / {int(round(float(cv.get('l1_avg_nits') or 0)))} nit",
-               font=self.font[14], fill=pal["txt_pri"])
-        d.text((tx, 118 * z),
-               f"Dst {int(round(float(cv.get('target_peak_nits') or 100)))} nit · Cut #{int(cv.get('shot_cuts') or 0)}",
-               font=self.font[14], fill=pal["txt_dim"])
+        d.text((tx, 38 * z), self._clamp_px(rt_txt, self.font[17], max_col_px), font=self.font[17], fill=pal["txt_pri"])
+        d.text((tx, 66 * z), self._clamp_px(m_lbl, self.font[14], max_col_px), font=self.font[14], fill=pal["txt_acc"])
+        src_line = (
+            tr("等待输入锁定") if not snap.get("valid")
+            else f"Src {int(round(float(cv.get('l1_max_nits') or 0)))} / {int(round(float(cv.get('l1_avg_nits') or 0)))} nit"
+        )
+        dst_line = (
+            f"1:1 · Cut #{int(cv.get('shot_cuts') or 0)}" if snap.get("engine") == "passthrough"
+            else f"Dst {int(round(float(cv.get('target_peak_nits') or 100)))} nit · Cut #{int(cv.get('shot_cuts') or 0)}"
+        )
+        d.text((tx, 94 * z), self._clamp_px(src_line, self.font[14], max_col_px), font=self.font[14], fill=pal["txt_pri"])
+        d.text((tx, 118 * z), self._clamp_px(dst_line, self.font[14], max_col_px), font=self.font[14], fill=pal["txt_dim"])
         gring = snap.get("gpu_ms_ring") or []
         glring = snap.get("genlock_lines_ring") or []
         if snap.get("engine") == "gpu" and gring:
@@ -737,8 +782,8 @@ class Overlay(Settings):
             perf = f"Genlock {int(glring[-1]):+d} ln"
         else:
             perf = tr("按返回键隐藏浮窗")
-        d.text((tx, 144 * z), perf, font=self.font[13], fill=pal["txt_acc"])
-        d.text((tx, 166 * z), tr("确定: 菜单 · 返回: 隐藏"), font=self.font[13], fill=pal["txt_dim"])
+        d.text((tx, 144 * z), self._clamp_px(perf, self.font[13], max_col_px), font=self.font[13], fill=pal["txt_acc"])
+        d.text((tx, 166 * z), self._clamp_px(tr("确定: 菜单 · 返回: 隐藏"), self.font[13], max_col_px), font=self.font[13], fill=pal["txt_dim"])
         return im
 
     def draw_scope(self):
@@ -749,7 +794,15 @@ class Overlay(Settings):
             return
         z = self.scale
         snap = self._read_scope_snapshot()
-        if getattr(self, "view", "menu") == "mini_hud":
+        v_now = getattr(self, "view", "menu")
+        if not snap.get("valid"):
+            idle_key = (v_now, self.tab, snap.get("route"), bool(snap.get("tx_hdr_dim")), self.locale)
+            if idle_key == getattr(self, "_last_idle_scope_key", None):
+                return
+            self._last_idle_scope_key = idle_key
+        else:
+            self._last_idle_scope_key = None
+        if v_now == "mini_hud":
             sub = self._build_mini_hud_image(snap)
             x_off, y_off = 0, 336 * z
         elif self.tab == 0:
@@ -1050,7 +1103,7 @@ class Overlay(Settings):
             im.paste(self.usage_row(*values_in_row,ink),(0,(self.usage_top+i*self.usage_row_height)*z))
         if status_scope_on:
             snap=self._read_scope_snapshot()
-            im.alpha_composite(self._build_status_scope_image(snap),(724*z,48*z))
+            im.paste(self._build_status_scope_image(snap),(724*z,48*z))
         origin_x=720
         if TABS[self.tab]=="画面处理":
             in_lut_detail=bool(self.detail and self.detail[0]=="lut3d")
@@ -1192,6 +1245,7 @@ class Overlay(Settings):
                 cell_text(content_x+14,203,pane-content_x-32,40,"确定 / 返回" if self.pending else ("•"*len(self.value) if self.edit=="password" else self.value))
             draw_hint(19,self.message,pane-40,"#97dbff")
         self.paint(im)
+        self._last_idle_scope_key=None
         self.painted_usage,self.painted_usage_ink=usage,ink
         if os.environ.get("NIGHT_ARC_OUTPUT_PROFILE")=="sdr-bt2020":
             snapshot={k:values.get(k,"—") for k in ("HDMI 输入","输入色域","HDMI 输出","输出格式","输出色域","画面处理")}
@@ -1258,6 +1312,8 @@ def waiting_display():
     return 0
 
 if __name__=="__main__":
+    import signal as _signal
+    _signal.signal(_signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         os.sched_setaffinity(0, {0, 1, 2, 3})
     except (AttributeError, OSError):

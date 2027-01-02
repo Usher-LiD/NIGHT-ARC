@@ -28,8 +28,9 @@ if __name__=="__main__":
             damage=resources.enter_context(open(marker,"r+b",buffering=0))
             shadow=None
             if os.environ.get("NAC_LL422_CACHED_PANEL")=="1":
-                from nac_ll422_panel_shadow import SIZE
-                shadow=resources.enter_context(mmap.mmap(damage.fileno(),SIZE))
+                from nac_ll422_panel_shadow import PIXELS, shadow_geometry
+                _, _, sw, sh = shadow_geometry(int(width), int(height))
+                shadow=resources.enter_context(mmap.mmap(damage.fileno(),PIXELS + 4 * sw * sh))
             WaitingOverlay=track_paint(WaitingOverlay,damage.fileno(),shadow)
         ui=WaitingOverlay(*map(int,(drm,width,height,pitch,offset)))
         if not ui.resume_panel():
